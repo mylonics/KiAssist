@@ -6,6 +6,8 @@ import tempfile
 from pathlib import Path
 from unittest import mock
 
+import sys
+
 import pytest
 
 from kiassist_utils.kicad_ipc import (
@@ -80,6 +82,7 @@ class TestDiscoverSocketFiles:
 class TestSocketPathToUri:
     """Tests for socket_path_to_uri function."""
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX path semantics")
     def test_linux_uri_format(self):
         """Test URI format on Linux."""
         socket_file = Path("/tmp/kicad/api.sock")

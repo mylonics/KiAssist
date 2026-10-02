@@ -1,6 +1,6 @@
 name: Build and Test
-# NOTE: Version numbers in artifact names should be kept in sync with python-lib/pyproject.toml
-# Search for "0.1.0" in this file to find all version references that need updating
+# The version is read from python-lib/pyproject.toml (single source of truth)
+# and used for artifact names and the Windows installer.
 
 on:
   push:
@@ -30,9 +30,18 @@ jobs:
     - name: Setup Python
       uses: actions/setup-python@v5
       with:
-        python-version: '3.11'
+        # pyproject.toml requires Python 3.12 exactly.
+        python-version: '3.12'
         cache: 'pip'
         cache-dependency-path: 'python-lib/pyproject.toml'
+
+    - name: Read version
+      id: version
+      shell: bash
+      run: |
+        VERSION=$(python -c "import tomllib; print(tomllib.load(open('python-lib/pyproject.toml','rb'))['project']['version'])")
+        echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+        echo "Building KiAssist $VERSION"
 
     - name: Install system dependencies (Ubuntu)
       if: matrix.platform == 'ubuntu-latest'
@@ -49,24 +58,23 @@ jobs:
           gir1.2-gtk-3.0
 
     - name: Install frontend dependencies
-      run: npm install
+      run: npm ci --no-audit --no-fund
 
-    - name: Build frontend
+    - name: Type-check and build frontend
       run: npm run build
 
-    - name: Install Python package with dev dependencies
+    - name: Install Python package with dev and AI dependencies
       run: |
         cd python-lib
-        pip install -e ".[dev]"
+        pip install -e ".[dev,ai]"
 
     - name: Run Python tests
       run: |
         cd python-lib
-        python -m pytest tests/ -v
+        python -m pytest tests/ -q
 
     - name: Build distributable with PyInstaller
-      run: |
-        pyinstaller kiassist.spec --clean
+      run: python -m PyInstaller kiassist.spec --clean --noconfirm
 
     - name: Install Inno Setup (Windows)
       if: matrix.platform == 'windows-latest'
@@ -75,7 +83,7 @@ jobs:
     - name: Create Windows Installer
       if: matrix.platform == 'windows-latest'
       run: |
-        & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
+        & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=${{ steps.version.outputs.version }}" installer.iss
 
     - name: Install create-dmg (macOS)
       if: matrix.platform == 'macos-latest'
@@ -84,8 +92,8 @@ jobs:
     - name: Create macOS DMG
       if: matrix.platform == 'macos-latest'
       run: |
-        # create-dmg may fail if KiAssist.app is already signed or in certain edge cases
-        # Using || true allows the workflow to continue and upload the app bundle as a fallback
+        # create-dmg may fail if KiAssist.app is already signed or in certain edge cases;
+        # the app bundle is uploaded as a portable zip in that case.
         create-dmg \
           --volname "KiAssist" \
           --window-pos 200 120 \
@@ -94,7 +102,7 @@ jobs:
           --icon "KiAssist.app" 175 190 \
           --hide-extension "KiAssist.app" \
           --app-drop-link 425 190 \
-          "KiAssist-0.1.0-macos.dmg" \
+          "KiAssist-${{ steps.version.outputs.version }}-macos.dmg" \
           "dist/KiAssist.app" || echo "Warning: DMG creation failed, app bundle will still be available"
 
     - name: Install AppImage dependencies (Ubuntu)
@@ -106,47 +114,35 @@ jobs:
     - name: Create Linux AppImage
       if: matrix.platform == 'ubuntu-latest'
       run: |
-        # Download appimagetool
         wget -q https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
         chmod +x appimagetool-x86_64.AppImage
-        
-        # Create AppDir structure
         mkdir -p KiAssist.AppDir/usr/bin
         cp -r dist/KiAssist KiAssist.AppDir/usr/bin/kiassist
-        
-        # Convert SVG icon to PNG
-        rsvg-convert -w 256 -h 256 kiassist.svg -o kiassist.png
-        
-        # Create desktop file and icon
+        rsvg-convert -w 256 -h 256 kiassist.svg -o KiAssist.AppDir/kiassist.png
         cp kiassist.desktop KiAssist.AppDir/
-        cp kiassist.png KiAssist.AppDir/
-        
-        # Create AppRun symlink
         ln -s usr/bin/kiassist/KiAssist KiAssist.AppDir/AppRun
-        
-        # Build AppImage
-        ARCH=x86_64 ./appimagetool-x86_64.AppImage KiAssist.AppDir KiAssist-0.1.0-x86_64.AppImage
+        ARCH=x86_64 ./appimagetool-x86_64.AppImage KiAssist.AppDir "KiAssist-${{ steps.version.outputs.version }}-x86_64.AppImage"
 
     - name: Prepare Linux portable archive
       if: matrix.platform == 'ubuntu-latest'
       run: |
         cd dist
         mv KiAssist KiAssist_Portable
-        tar -czvf KiAssist_Portable-0.1.0-linux-x86_64.tar.gz KiAssist_Portable
+        tar -czf "KiAssist_Portable-${{ steps.version.outputs.version }}-linux-x86_64.tar.gz" KiAssist_Portable
 
     - name: Upload Linux Portable
       if: matrix.platform == 'ubuntu-latest'
       uses: actions/upload-artifact@v4
       with:
-        name: KiAssist_Portable-0.1.0-linux-x86_64.tar.gz
-        path: dist/KiAssist_Portable-0.1.0-linux-x86_64.tar.gz
+        name: KiAssist_Portable-${{ steps.version.outputs.version }}-linux-x86_64.tar.gz
+        path: dist/KiAssist_Portable-*-linux-x86_64.tar.gz
         compression-level: 0
 
     - name: Upload Linux AppImage
       if: matrix.platform == 'ubuntu-latest'
       uses: actions/upload-artifact@v4
       with:
-        name: KiAssist-0.1.0-x86_64.AppImage
+        name: KiAssist-${{ steps.version.outputs.version }}-x86_64.AppImage
         path: KiAssist-*-x86_64.AppImage
         compression-level: 0
 
@@ -154,26 +150,25 @@ jobs:
       if: matrix.platform == 'macos-latest'
       uses: actions/upload-artifact@v4
       with:
-        name: KiAssist-0.1.0-macos.dmg
-        path: KiAssist-0.1.0-macos.dmg
+        name: KiAssist-${{ steps.version.outputs.version }}-macos.dmg
+        path: KiAssist-*-macos.dmg
         compression-level: 0
         if-no-files-found: ignore
 
     - name: Prepare macOS portable archive (fallback)
       if: matrix.platform == 'macos-latest'
       run: |
-        # Only create portable if DMG was not created
-        if [ ! -f "KiAssist-0.1.0-macos.dmg" ]; then
+        if ! ls KiAssist-*-macos.dmg >/dev/null 2>&1; then
           cd dist
-          zip -r KiAssist_Portable-0.1.0-macos.zip KiAssist.app
+          zip -r "KiAssist_Portable-${{ steps.version.outputs.version }}-macos.zip" KiAssist.app
         fi
 
     - name: Upload macOS Portable (fallback)
       if: matrix.platform == 'macos-latest'
       uses: actions/upload-artifact@v4
       with:
-        name: KiAssist_Portable-0.1.0-macos.zip
-        path: dist/KiAssist_Portable-0.1.0-macos.zip
+        name: KiAssist_Portable-${{ steps.version.outputs.version }}-macos.zip
+        path: dist/KiAssist_Portable-*-macos.zip
         compression-level: 0
         if-no-files-found: ignore
 
@@ -182,20 +177,20 @@ jobs:
       run: |
         cd dist
         Rename-Item -Path "KiAssist" -NewName "KiAssist_Portable"
-        Compress-Archive -Path "KiAssist_Portable" -DestinationPath "KiAssist_Portable-0.1.0-windows-x86_64.zip"
+        Compress-Archive -Path "KiAssist_Portable" -DestinationPath "KiAssist_Portable-${{ steps.version.outputs.version }}-windows-x86_64.zip"
 
     - name: Upload Windows Portable
       if: matrix.platform == 'windows-latest'
       uses: actions/upload-artifact@v4
       with:
-        name: KiAssist_Portable-0.1.0-windows-x86_64.zip
-        path: dist/KiAssist_Portable-0.1.0-windows-x86_64.zip
+        name: KiAssist_Portable-${{ steps.version.outputs.version }}-windows-x86_64.zip
+        path: dist/KiAssist_Portable-*-windows-x86_64.zip
         compression-level: 0
 
     - name: Upload Windows Installer
       if: matrix.platform == 'windows-latest'
       uses: actions/upload-artifact@v4
       with:
-        name: KiAssist-Setup-0.1.0-windows.exe
+        name: KiAssist-Setup-${{ steps.version.outputs.version }}-windows.exe
         path: installer-output/KiAssist-Setup-*.exe
         compression-level: 0

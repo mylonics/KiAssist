@@ -239,13 +239,12 @@ class TestSchematicEditPipeline:
         assert calls[0] == "kicad_save_schematic"
         assert calls[-1] == "kicad_reload_schematic"
 
-    def test_rollback_on_error_result(self, tmp_sch: Path):
-        """A tool returning status=error triggers rollback from .bak backup."""
-        bak = Path(str(tmp_sch) + ".bak")
+    def test_rollback_restores_file_changed_by_failed_edit(self, tmp_sch: Path):
+        """A tool that writes and then fails is undone to the pre-edit state."""
         original = tmp_sch.read_text(encoding="utf-8")
-        bak.write_text(original, encoding="utf-8")
 
         async def fake_ipc(tool_name: str, args: dict) -> Any:
+            tmp_sch.write_text("(half-written garbage", encoding="utf-8")
             return {"status": "error", "message": "something broke"}
 
         async def _run():
@@ -263,6 +262,60 @@ class TestSchematicEditPipeline:
         result = asyncio.run(_run())
         assert result["status"] == "error"
         assert result["rolled_back"] is True
+        assert tmp_sch.read_text(encoding="utf-8") == original
+
+    def test_failed_edit_never_restores_stale_backup(self, tmp_sch: Path):
+        """Regression: a failed edit that wrote nothing must not apply an old .bak.
+
+        Previously the pipeline restored ``<file>.bak`` (left by an *earlier*
+        edit) over the file KiCad had just saved, silently discarding the
+        user's work.
+        """
+        Path(str(tmp_sch) + ".bak").write_text("(stale backup from an earlier edit)", encoding="utf-8")
+        saved_by_kicad = tmp_sch.read_text(encoding="utf-8")
+
+        async def fake_ipc(tool_name: str, args: dict) -> Any:
+            if tool_name == "kicad_save_schematic":
+                return {"status": "ok", "data": {}}
+            return {"status": "error", "message": "symbol not found"}  # validation failure
+
+        async def _run():
+            pipeline = SchematicEditPipeline(
+                str(tmp_sch), save_before_edit=True, reload_after_edit=True,
+                save_wait=0, reload_wait=0,
+            )
+            with mock.patch.object(wf, "is_file_open_in_kicad", return_value=True):
+                with mock.patch.object(wf, "in_process_call", fake_ipc):
+                    return await pipeline.run("schematic_add_symbol", {})
+
+        result = asyncio.run(_run())
+        assert result["rolled_back"] is False
+        assert tmp_sch.read_text(encoding="utf-8") == saved_by_kicad
+
+    def test_no_revert_when_kicad_save_failed(self, tmp_sch: Path):
+        """If KiCad could not save first, don't RevertDocument (it would drop unsaved work)."""
+        calls: list = []
+
+        async def fake_ipc(tool_name: str, args: dict) -> Any:
+            calls.append(tool_name)
+            if tool_name == "kicad_save_schematic":
+                return {"status": "error", "message": "no handler"}
+            return {"status": "ok", "data": {}}
+
+        async def _run():
+            pipeline = SchematicEditPipeline(
+                str(tmp_sch), save_before_edit=True, reload_after_edit=True,
+                save_wait=0, reload_wait=0,
+            )
+            with mock.patch.object(wf, "is_file_open_in_kicad", return_value=True):
+                with mock.patch.object(wf, "in_process_call", fake_ipc):
+                    return await pipeline.run("my_edit_tool", {})
+
+        result = asyncio.run(_run())
+        assert result["status"] == "ok"
+        assert "kicad_reload_schematic" not in calls
+        assert "Revert" in result["warning"]
+        assert result["pipeline"]["reload_triggered"] is False
 
     def test_no_reload_when_edit_fails(self, tmp_sch: Path):
         """When the edit fails, reload must NOT be triggered (to avoid reloading bad state)."""

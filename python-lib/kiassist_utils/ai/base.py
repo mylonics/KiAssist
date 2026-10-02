@@ -112,12 +112,15 @@ class AIChunk:
         tool_calls: Tool calls accumulated so far (populated only on the
                     final chunk, if any).
         usage:      Token usage (populated only on the final chunk, if any).
+        thinking:   Incremental reasoning text reported separately from the
+                    answer (e.g. ``reasoning_content`` from llama-server).
     """
 
     text: str = ""
     is_final: bool = False
     tool_calls: List[AIToolCall] = field(default_factory=list)
     usage: Dict[str, int] = field(default_factory=dict)
+    thinking: str = ""
 
 
 # ---------------------------------------------------------------------------

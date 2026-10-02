@@ -46,9 +46,18 @@ export interface StreamToolEntry {
 }
 
 export interface StreamPollResult extends ApiResult {
+  stream_id?: string | null;
+  /** New answer text since `text_from` (buffers are append-only). */
   text?: string;
+  text_from?: number;
+  text_len?: number;
+  /** New reasoning text since `thinking_from`. */
   thinking?: string;
+  thinking_from?: number;
+  thinking_len?: number;
   done?: boolean;
+  /** The stream was stopped by the user (partial reply kept). */
+  cancelled?: boolean;
   tool_activity?: string;
   /** Append-only list of tool calls executed so far in this stream. */
   tool_history?: StreamToolEntry[];
@@ -56,11 +65,21 @@ export interface StreamPollResult extends ApiResult {
   log_id?: string | null;
   /** Most recent token usage reported by the provider. */
   usage?: Record<string, number>;
+  /** Context window of the model serving this stream (tokens). */
+  context_window?: number;
+  session_id?: string;
+  /** History entry ids (for regenerate / edit rewinds). */
+  user_message_id?: string | null;
+  assistant_message_id?: string | null;
 }
 
 export interface StartStreamResult extends ApiResult {
-  /** LLM log entry id for the just-started stream. */
-  log_id?: string;
+  stream_id?: string;
+  session_id?: string;
+  user_message_id?: string;
+  /** "busy" when another stream is still running. */
+  code?: string;
+  log_id?: string | null;
 }
 
 export interface LLMLogEntry {
@@ -168,6 +187,8 @@ export interface InjectTestNoteResult extends ApiResult {
 export interface ProviderModel {
   id: string;
   name: string;
+  /** gemma4 only: whether the GGUF is on disk. */
+  downloaded?: boolean;
 }
 
 export interface ProviderInfo {
@@ -187,6 +208,8 @@ export interface ProviderInfo {
   base_url?: string;
   /** Server status for Gemma 4 provider (id === 'gemma4') */
   server_status?: GemmaServerStatus;
+  /** gemma4 only: whether the llama.cpp engine is installed. */
+  engine_installed?: boolean;
 }
 
 export interface ModelSelection {
@@ -230,9 +253,55 @@ export interface GemmaModelInfo {
 
 export interface GemmaServerStatus {
   running: boolean;
+  /** stopped | starting | running */
+  state?: 'stopped' | 'starting' | 'running';
   url: string | null;
   model_id: string | null;
+  starting_model_id?: string | null;
   port: number;
+  /** Effective context size of the running server (tokens). */
+  n_ctx?: number | null;
+  /** Server was started by an earlier KiAssist session and adopted. */
+  adopted?: boolean;
+  /** Why the most recent start failed. */
+  last_error?: string | null;
+  /** A foreign process occupying the default port. */
+  stray?: { pid: number | null; name: string | null } | null;
+}
+
+export interface LlamaInstallProgress {
+  status: 'idle' | 'downloading' | 'extracting' | 'completed' | 'error' | 'cancelled';
+  backend: string;
+  build: string;
+  asset: string;
+  asset_index: number;
+  asset_count: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  speed_bytes_per_sec: number;
+  percent: number;
+  error: string;
+}
+
+export interface LlamaEngineStatus extends ApiResult {
+  installed: boolean;
+  active: { binary: string; source: 'env' | 'installed' | 'path'; build?: string; backend?: string } | null;
+  pinned_build: string;
+  preferred_backend: string;
+  recommended_backend: string;
+  planned_assets: string[];
+  plan_error: string;
+  update_available: boolean;
+  gpu: { nvidia: boolean; nvidia_name: string; cuda_driver_version: string | null; vulkan: boolean };
+  platform: string;
+  install: LlamaInstallProgress;
+}
+
+export interface LocalModelSettings extends ApiResult {
+  backend: string;
+  /** null = default (32K), 0 = let llama.cpp fit it to memory. */
+  n_ctx: number | null;
+  tools_enabled: boolean;
 }
 
 export interface GemmaModelsResult extends ApiResult {
@@ -255,6 +324,9 @@ export interface GemmaDownloadProgress {
 export interface GemmaServerResult extends ApiResult {
   url?: string;
   model_id?: string;
+  /** Returned by the non-blocking start: poll get_gemma_server_status. */
+  starting?: boolean;
+  code?: string;
 }
 
 // Session management types
@@ -263,15 +335,46 @@ export interface SessionInfo {
   started_at: string;
   last_at: string;
   message_count: number;
+  /** First user message (truncated). */
+  title?: string;
 }
 
 export interface SessionsResult extends ApiResult {
   sessions: SessionInfo[];
+  current_session_id?: string | null;
+}
+
+/** Display metadata persisted with an assistant turn. */
+export interface SessionMessageMeta {
+  provider?: string;
+  model?: string;
+  log_id?: string | null;
+  usage?: Record<string, number>;
+  thinking?: string;
+  tool_history?: StreamToolEntry[];
+  display_text?: string;
+  cancelled?: boolean;
+  error?: string;
+  /** UI-created note (context Q&A, notices). */
+  note?: boolean;
+  error_card?: { title: string; body: string; openSettingsFor?: string; retryable?: boolean };
+  retry_text?: string;
+}
+
+export interface SessionMessage {
+  /** History entry id (used to rewind for regenerate / edit). */
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  timestamp: string | null;
+  meta: SessionMessageMeta;
+  ui_only: boolean;
 }
 
 export interface ResumeSessionResult extends ApiResult {
-  session_id?: string;
-  messages?: Array<{ role: string; content: string }>;
+  session_id?: string | null;
+  messages?: SessionMessage[];
+  project_path?: string | null;
 }
 
 export interface ExportSessionResult extends ApiResult {
@@ -395,15 +498,24 @@ export interface PyWebViewAPI {
   cancel_gemma_download: () => Promise<ApiResult>;
   get_gemma_download_progress: () => Promise<GemmaDownloadProgress>;
   delete_gemma_model: (modelId: string) => Promise<ApiResult>;
-  start_gemma_server: (modelId: string, nCtx?: number, nGpuLayers?: number) => Promise<GemmaServerResult>;
+  start_gemma_server: (modelId: string, nCtx?: number | null, nGpuLayers?: number | null, wait?: boolean) => Promise<GemmaServerResult>;
   stop_gemma_server: () => Promise<ApiResult>;
   get_gemma_server_status: () => Promise<GemmaServerStatus>;
+  stop_stray_server: () => Promise<ApiResult & { pid?: number }>;
+  // llama.cpp engine
+  get_llama_engine_status: () => Promise<LlamaEngineStatus>;
+  install_llama_engine: (backend?: string | null) => Promise<ApiResult & { backend?: string; assets?: string[] }>;
+  get_llama_engine_install_progress: () => Promise<LlamaInstallProgress>;
+  cancel_llama_engine_install: () => Promise<ApiResult>;
+  get_local_model_settings: () => Promise<LocalModelSettings>;
+  set_local_model_settings: (backend?: string | null, nCtx?: number | null, toolsEnabled?: boolean | null) => Promise<LocalModelSettings>;
   // Chat API
   send_message: (message: string, model?: string) => Promise<SendMessageResult>;
   // Streaming API
-  start_stream_message: (message: string, model?: string, raw_mode?: boolean) => Promise<StartStreamResult>;
-  poll_stream: () => Promise<StreamPollResult>;
+  start_stream_message: (message: string, model?: string | null, raw_mode?: boolean, replaceFromId?: string | null) => Promise<StartStreamResult>;
+  poll_stream: (streamId?: string | null, textFrom?: number, thinkingFrom?: number) => Promise<StreamPollResult>;
   steer_stream: (message: string, model?: string) => Promise<StartStreamResult>;
+  cancel_stream: (streamId?: string | null) => Promise<ApiResult>;
   // LLM interaction log
   get_llm_log: (sinceId?: string | null) => Promise<LLMLogResult>;
   clear_llm_log: () => Promise<ApiResult>;
@@ -434,11 +546,15 @@ export interface PyWebViewAPI {
   browse_for_project: () => Promise<BrowseProjectResult>;
   get_open_project_paths: () => Promise<string[]>;
   get_projects_list: () => Promise<ProjectsListResult>;
-  set_project_path: (path: string) => Promise<ApiResult>;
+  set_project_path: (path: string) => Promise<ApiResult & { changed?: boolean }>;
   // Session management
   get_sessions: (projectPath?: string) => Promise<SessionsResult>;
   resume_session: (sessionId: string, projectPath?: string) => Promise<ResumeSessionResult>;
+  get_active_session: () => Promise<ResumeSessionResult>;
+  rewind_session: (messageId: string) => Promise<ApiResult & { removed?: number }>;
+  add_ui_note: (role: 'user' | 'assistant', content: string, meta?: SessionMessageMeta) => Promise<ApiResult & { id?: string }>;
   export_session: (sessionId: string, projectPath?: string) => Promise<ExportSessionResult>;
+  save_session_export: (sessionId: string) => Promise<ApiResult & { path?: string }>;
   // Requirements Wizard API
   get_wizard_questions: () => Promise<WizardQuestionsResult>;
   check_requirements_file: (projectDir: string) => Promise<RequirementsFileResult>;
@@ -450,6 +566,7 @@ export interface PyWebViewAPI {
   start_context_lifecycle: () => Promise<ContextLifecycleState>;
   get_context_lifecycle_state: () => Promise<ContextLifecycleState>;
   submit_context_answer: (answer: string) => Promise<ContextLifecycleState>;
+  cancel_context_lifecycle: () => Promise<ContextLifecycleState>;
   // Schematic API
   inject_schematic_test_note: (projectPath: string) => Promise<InjectTestNoteResult>;
   is_schematic_api_available: () => Promise<boolean>;

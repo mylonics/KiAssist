@@ -20,8 +20,10 @@ from kiassist_utils.recent_projects import (
 class TestGetConfigDir:
     """Tests for get_config_dir function."""
 
-    def test_linux_config_dir(self):
+    @pytest.mark.skipif(os.name == 'nt', reason="cannot fake a POSIX os.name on Windows")
+    def test_linux_config_dir(self, monkeypatch):
         """Test config directory on Linux."""
+        monkeypatch.delenv('KIASSIST_HOME', raising=False)
         with mock.patch('os.name', 'posix'):
             with mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': '/home/user/.config'}, clear=False):
                 with tempfile.TemporaryDirectory() as tmpdir:
@@ -30,12 +32,17 @@ class TestGetConfigDir:
                         assert 'kiassist' in str(result)
 
     @pytest.mark.skipif(os.name != 'nt', reason="Windows-only test")
-    def test_windows_config_dir(self):
+    def test_windows_config_dir(self, monkeypatch):
         """Test config directory on Windows."""
+        monkeypatch.delenv('KIASSIST_HOME', raising=False)
         with tempfile.TemporaryDirectory() as tmpdir:
             with mock.patch.dict(os.environ, {'APPDATA': tmpdir}):
                 result = get_config_dir()
                 assert 'KiAssist' in str(result)
+
+    def test_kiassist_home_override(self, _isolated_kiassist_home):
+        """KIASSIST_HOME keeps app data with the rest of KiAssist's files."""
+        assert get_config_dir() == _isolated_kiassist_home / 'appdata'
 
 
 class TestRecentProjectsStore:

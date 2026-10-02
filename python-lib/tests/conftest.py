@@ -37,3 +37,20 @@ if "webview" not in sys.modules:
 # via sys.modules at collection time).
 import kiassist_utils  # noqa: E402 -- must come after stub setup
 _ = kiassist_utils.KiAssistAPI  # trigger lazy load
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _isolated_kiassist_home(tmp_path_factory, monkeypatch):
+    """Never let a test read or write the developer's real ~/.kiassist.
+
+    KIASSIST_HOME redirects config.json, models, the llama.cpp engine, logs,
+    the global chat history and the app-data dir (see
+    kiassist_utils.config_store and recent_projects.get_config_dir).
+    """
+    home = tmp_path_factory.mktemp("kiassist-home")
+    monkeypatch.setenv("KIASSIST_HOME", str(home))
+    for var in ("KIASSIST_MODELS_DIR", "KIASSIST_ENGINE_DIR", "KIASSIST_LLAMA_SERVER"):
+        monkeypatch.delenv(var, raising=False)
+    yield home

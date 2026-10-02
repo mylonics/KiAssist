@@ -6,8 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
-    "preview": "vite preview",
-    "start:python": "cd python-lib && python -m kiassist_utils.main"
+    "build:ui": "vite build",
+    "typecheck": "vue-tsc --noEmit",
+    "preview": "vite preview"
   },
   "dependencies": {
     "dompurify": "^3.3.3",

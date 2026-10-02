@@ -11,7 +11,10 @@ export default defineConfig({
     },
   },
   server: {
+    // The desktop shell (python -m kiassist_utils.main --dev) loads this
+    // exact URL, so fail loudly instead of silently moving to another port.
     port: 1420,
+    strictPort: true,
   },
   worker: {
     format: 'es',

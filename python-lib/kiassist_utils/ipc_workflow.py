@@ -22,6 +22,7 @@ Typical usage::
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import platform
@@ -241,6 +242,54 @@ def _advisory_file_lock(path: Path) -> Generator[None, None, None]:
                 pass
 
 
+@contextlib.asynccontextmanager
+async def _async_advisory_file_lock(path: Path):
+    """Async wrapper around :func:`_advisory_file_lock`.
+
+    Acquisition may wait up to 30 s for another *process*; doing that in a
+    worker thread keeps the shared event loop (chat streams, other tools)
+    running meanwhile.
+    """
+    cm = _advisory_file_lock(path)
+    await asyncio.to_thread(cm.__enter__)
+    try:
+        yield
+    finally:
+        await asyncio.to_thread(cm.__exit__, None, None, None)
+
+
+def _read_snapshot(path: Path) -> Optional[bytes]:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _restore_snapshot(path: Path, snapshot: Optional[bytes]) -> bool:
+    """Put *snapshot* back if the file changed since it was taken.
+
+    Returns ``True`` when the file was restored.  Unlike
+    :func:`rollback_from_backup` this never applies an older backup: a
+    failed edit that did not touch the file leaves it exactly as it is.
+    """
+    if snapshot is None:
+        return False
+    current = _read_snapshot(path)
+    if current == snapshot:
+        return False
+    tmp = path.with_name(path.name + ".kiassist-restore")
+    tmp.write_bytes(snapshot)
+    os.replace(tmp, path)
+    return True
+
+
+_UNSAVED_WARNING = (
+    "KiCad has this file open but could not save it before the edit, so it was "
+    "not reloaded automatically (reloading would discard unsaved changes in "
+    "KiCad). Save your work in KiCad, then use File \u2192 Revert to see the edit."
+)
+
+
 def rollback_from_backup(path: str | os.PathLike) -> bool:
     """Restore *path* from its ``.bak`` backup file.
 
@@ -364,6 +413,7 @@ class SchematicEditPipeline:
 
         # Step 1 — save KiCad before editing
         save_result: Optional[Dict[str, Any]] = None
+        save_failed = False
         if self.save_before_edit and file_open:
             logger.info("Triggering KiCad save before editing %s.", path.name)
             try:
@@ -373,17 +423,21 @@ class SchematicEditPipeline:
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("kicad_save_schematic failed: %s", exc)
+            save_failed = not (isinstance(save_result, dict) and save_result.get("status") == "ok")
             if self.save_wait > 0:
                 # Extra settle delay to allow KiCad to finish flushing disk I/O
                 # after the synchronous IPC save before we write to the file.
                 await asyncio.sleep(self.save_wait)
 
-        # Step 2 & 3 — acquire lock and run the edit tool
+        # Step 2 & 3 — acquire lock, snapshot, run the edit tool
         async_lock = _get_async_lock(norm)
         async with async_lock:
             edit_result: Any = None
             edit_ok = False
-            with _advisory_file_lock(path):
+            async with _async_advisory_file_lock(path):
+                # Snapshot *after* KiCad's save: this is the state to return
+                # to if the edit fails part-way.
+                snapshot = _read_snapshot(path)
                 try:
                     edit_result = await ipc(tool_name, tool_args)
                     # A dict result with status == "ok" indicates success;
@@ -397,9 +451,13 @@ class SchematicEditPipeline:
                     logger.error("Edit tool %r raised: %s", tool_name, exc)
                     edit_result = {"status": "error", "message": str(exc)}
 
-                # Step 4 — rollback on failure
+                # Step 4 — undo a failed edit, but only if it changed the file
                 if not edit_ok:
-                    rolled_back = rollback_from_backup(path)
+                    try:
+                        rolled_back = _restore_snapshot(path, snapshot)
+                    except OSError as exc:
+                        logger.error("Could not restore %s: %s", path, exc)
+                        rolled_back = False
                     if isinstance(edit_result, dict):
                         edit_result["rolled_back"] = rolled_back
                     logger.warning(
@@ -409,9 +467,14 @@ class SchematicEditPipeline:
                         rolled_back,
                     )
 
-        # Step 6 — reload KiCad after editing
+        # Step 6 — reload KiCad after editing.  Never revert KiCad's copy if
+        # it could not be saved first: that would throw away the user's
+        # unsaved changes.
         reload_result: Optional[Dict[str, Any]] = None
-        if self.reload_after_edit and edit_ok:
+        if self.reload_after_edit and edit_ok and save_failed:
+            if isinstance(edit_result, dict):
+                edit_result["warning"] = _UNSAVED_WARNING
+        elif self.reload_after_edit and edit_ok:
             # Re-check whether the file is still open; KiCad may have been
             # closed or the document closed during the edit.
             file_still_open = is_file_open_in_kicad(self.file_path)
@@ -485,7 +548,8 @@ async def run_edit_pipeline(
 
     # Save before the batch; capture the result to accurately report success.
     save_triggered = False
-    if save_before_first and file_open:
+    save_attempted = save_before_first and file_open
+    if save_attempted:
         try:
             save_res = await ipc(
                 "kicad_save_schematic",
@@ -504,7 +568,8 @@ async def run_edit_pipeline(
     async_lock = _get_async_lock(norm)
 
     async with async_lock:
-        with _advisory_file_lock(path):
+        async with _async_advisory_file_lock(path):
+            snapshot = _read_snapshot(path)
             for edit in edits:
                 tool_name: str = edit["tool"]
                 tool_args: Dict[str, Any] = edit.get("args", {})
@@ -522,7 +587,13 @@ async def run_edit_pipeline(
 
                 if not edit_ok:
                     all_ok = False
-                    rolled_back = rollback_from_backup(path)
+                    # Undo the whole batch (all-or-nothing), only if the
+                    # file actually changed.
+                    try:
+                        rolled_back = _restore_snapshot(path, snapshot)
+                    except OSError as exc:
+                        logger.error("Could not restore %s: %s", path, exc)
+                        rolled_back = False
                     if isinstance(edit_result, dict):
                         edit_result["rolled_back"] = rolled_back
                         edit_result["pipeline"] = {
@@ -551,7 +622,10 @@ async def run_edit_pipeline(
 
     # Reload after the batch; capture result to accurately report success.
     reload_triggered = False
-    if reload_after_last and all_ok:
+    if reload_after_last and all_ok and save_attempted and not save_triggered:
+        if results and isinstance(results[-1], dict):
+            results[-1]["warning"] = _UNSAVED_WARNING
+    elif reload_after_last and all_ok:
         # Re-check whether the file is still open; KiCad may have been closed
         # or the document closed during the batch.
         file_still_open = is_file_open_in_kicad(file_path)

@@ -1,42 +1,36 @@
 @echo off
-REM Build script for creating KiAssist distributable packages (Windows)
+REM Build the KiAssist distributable (Windows) -> dist\KiAssist\KiAssist.exe
+REM Then package it with Inno Setup:  ISCC.exe installer.iss
+setlocal
+cd /d "%~dp0"
 
-echo Building KiAssist for distribution...
-
-REM Step 1: Setup environment (Python venv + npm deps)
-echo Step 1: Setting up environment...
-if not exist "venv\" (
-    call setup_env.bat
-    if errorlevel 1 (
-        echo ERROR: Environment setup failed.
-        exit /b 1
-    )
-) else (
-    call venv\Scripts\activate.bat
-    echo Checking Python dependencies...
-    cd python-lib
-    python -m pip install -e ".[dev,ai]" >nul
-    cd ..
-    call npm install
+if not exist "venv\Scripts\python.exe" (
+    call setup_env.bat --skip-npm
+    if errorlevel 1 goto :fail
 )
+set "VPY=%CD%\venv\Scripts\python.exe"
 
-REM Step 2: Build the frontend
-echo Step 2: Building frontend...
+echo Step 1: Python and Node dependencies...
+"%VPY%" scripts\dev_env.py ensure-python --dev
+if errorlevel 1 goto :fail
+"%VPY%" scripts\dev_env.py ensure-node
+if errorlevel 1 goto :fail
+
+echo Step 2: Type-checking and building the frontend...
 call npm run build
-if errorlevel 1 (
-    echo ERROR: Frontend build failed.
-    exit /b 1
-)
+if errorlevel 1 goto :fail
 
-REM Step 3: Build the executable with PyInstaller
-echo Step 3: Building executable...
-pyinstaller kiassist.spec --clean
-if errorlevel 1 (
-    echo ERROR: PyInstaller build failed.
-    exit /b 1
-)
+echo Step 3: Building the executable with PyInstaller...
+"%VPY%" -m PyInstaller kiassist.spec --clean --noconfirm
+if errorlevel 1 goto :fail
 
 echo.
-echo Build complete!
+echo Build complete: dist\KiAssist\KiAssist.exe
+echo To create the installer run:
+echo   "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
+exit /b 0
+
+:fail
 echo.
-echo Distributable files are in the 'dist' directory
+echo ERROR: The build failed. See the messages above.
+exit /b 1

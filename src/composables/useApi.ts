@@ -43,24 +43,39 @@ export const MAX_DISPLAY_LENGTH = 120;
  * Uses the global type declaration from `types/pywebview.ts` — no `any` cast.
  */
 export function getApi(): PyWebViewAPI | null {
-  return window.pywebview?.api ?? null;
+  return isApiReady() ? window.pywebview!.api : null;
+}
+
+/**
+ * Whether the backend methods are callable.  pywebview creates
+ * `window.pywebview.api` *before* it binds the Python methods, so checking
+ * the object alone is not enough.
+ */
+export function isApiReady(): boolean {
+  return typeof window.pywebview?.api?.echo_message === 'function';
 }
 
 /**
  * Wait for the pywebview API bridge to become available.
  * Resolves `true` when ready, `false` on timeout.
  */
-export function waitForApi(timeoutMs = 5_000): Promise<boolean> {
-  if (window.pywebview?.api) return Promise.resolve(true);
+export function waitForApi(timeoutMs = 10_000): Promise<boolean> {
+  if (isApiReady()) return Promise.resolve(true);
   return new Promise((resolve) => {
-    const onReady = () => resolve(!!window.pywebview?.api);
-    window.addEventListener('pywebviewready', onReady, { once: true });
-    const timer = setTimeout(() => {
+    let settled = false;
+    const finish = (value: boolean) => {
+      if (settled) return;
+      settled = true;
       window.removeEventListener('pywebviewready', onReady);
-      resolve(!!window.pywebview?.api);
-    }, timeoutMs);
-    // Clean up timer if event fires first
-    window.addEventListener('pywebviewready', () => clearTimeout(timer), { once: true });
+      clearInterval(poll);
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const onReady = () => { if (isApiReady()) finish(true); };
+    window.addEventListener('pywebviewready', onReady);
+    // The event may already have fired; also poll.
+    const poll = setInterval(() => { if (isApiReady()) finish(true); }, 100);
+    const timer = setTimeout(() => finish(isApiReady()), timeoutMs);
   });
 }
 

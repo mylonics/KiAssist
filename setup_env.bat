@@ -1,262 +1,97 @@
 @echo off
 REM =============================================================
-REM  KiAssist – Python environment bootstrap (Windows)
+REM  KiAssist - development environment setup (Windows)
 REM
-REM  This script:
-REM   1. Locates a compatible Python (3.10 – 3.12).
-REM   2. Creates / re-uses a venv in .\venv.
-REM   3. Installs all project dependencies (core + ai + local-llm).
-REM   4. If the NVIDIA CUDA Toolkit is available (nvcc) it builds
-REM      llama-cpp-python with GPU (CUDA) support; otherwise it
-REM      installs the CPU-only wheel from PyPI.
-REM   5. Installs npm / Node dependencies and builds the frontend.
+REM   1. Finds Python 3.12 (py launcher, or python on PATH).
+REM   2. Creates .\venv and installs python-lib (editable) with the
+REM      AI-provider and developer extras.
+REM   3. Installs Node dependencies and builds the frontend.
+REM   4. Optionally downloads the llama.cpp engine used for local
+REM      models (otherwise KiAssist offers it in Settings).
 REM
 REM  Usage:
-REM    setup_env.bat          – full setup (default)
-REM    setup_env.bat --skip-npm   – skip npm install / frontend build
+REM    setup_env.bat                  full setup
+REM    setup_env.bat --skip-npm       skip Node install / frontend build
+REM    setup_env.bat --with-engine    also download llama-server now
 REM =============================================================
 setlocal enabledelayedexpansion
+cd /d "%~dp0"
 
 set "SKIP_NPM=0"
-if "%~1"=="--skip-npm" set "SKIP_NPM=1"
+set "WITH_ENGINE=0"
+for %%A in (%*) do (
+    if /i "%%~A"=="--skip-npm" set "SKIP_NPM=1"
+    if /i "%%~A"=="--with-engine" set "WITH_ENGINE=1"
+)
 
 echo.
 echo ============================================
-echo  KiAssist – Environment Setup
+echo  KiAssist - Environment Setup
 echo ============================================
 echo.
 
-REM -------------------------------------------------------
-REM  1. Find a compatible Python interpreter (3.10 – 3.12)
-REM -------------------------------------------------------
+REM ---- 1. Find Python 3.12 --------------------------------------
 set "PY="
+py -3.12 -c "import sys" >nul 2>&1
+if !errorlevel!==0 set "PY=py -3.12"
+if not defined PY (
+    python -c "import sys; sys.exit(0 if sys.version_info[:2]==(3,12) else 1)" >nul 2>&1
+    if !errorlevel!==0 set "PY=python"
+)
+if not defined PY (
+    echo ERROR: Python 3.12 was not found.
+    echo        Install it from https://www.python.org/downloads/ and run this script again.
+    exit /b 1
+)
+echo Using Python: %PY%
 
-REM Prefer the Python Launcher (py.exe) which ships with
-REM the official Windows installer and lets us pick a version.
-where py >nul 2>&1
-if %errorlevel%==0 (
-    py -3.12 --version >nul 2>&1
-    if !errorlevel!==0 (
-        set "PY=py -3.12"
-        echo Found Python 3.12 via py launcher.
+REM ---- 2. Virtual environment + Python dependencies -------------
+if not exist "venv\Scripts\python.exe" (
+    echo Creating virtual environment in .\venv ...
+    %PY% -m venv venv
+    if errorlevel 1 (
+        echo ERROR: Failed to create the virtual environment.
+        exit /b 1
     )
 )
+set "VPY=%CD%\venv\Scripts\python.exe"
 
-REM Fallback: plain "python" on PATH if it happens to be 3.12.
-if not defined PY (
-    python --version >nul 2>&1
-    if %errorlevel%==0 (
-        for /f "tokens=2 delims= " %%A in ('python --version 2^>^&1') do (
-            for /f "tokens=1,2 delims=." %%M in ("%%A") do (
-                if %%M==3 if %%N==12 (
-                    set "PY=python"
-                    echo Found Python 3.12 on PATH.
-                )
-            )
-        )
-    )
+"%VPY%" -m pip install --upgrade pip setuptools wheel --disable-pip-version-check -q
+if errorlevel 1 (
+    echo ERROR: Failed to upgrade pip.
+    exit /b 1
 )
-
-if not defined PY (
-    echo ERROR: Python 3.12 not found.
-    echo        Install Python 3.12 from https://www.python.org/downloads/
+"%VPY%" scripts\dev_env.py ensure-python --dev --force
+if errorlevel 1 (
+    echo ERROR: Failed to install the Python dependencies - see the errors above.
+    exit /b 1
+)
+"%VPY%" -c "from kiassist_utils.main import KiAssistAPI"
+if errorlevel 1 (
+    echo ERROR: kiassist_utils failed to import - see the errors above.
     exit /b 1
 )
 
-echo Using: %PY%
-%PY% --version
-
-REM -------------------------------------------------------
-REM  2. Create virtual environment
-REM -------------------------------------------------------
-if not exist "venv\" (
-    echo.
-    echo Creating virtual environment...
-    %PY% -m venv venv
+REM ---- 3. Node dependencies + frontend --------------------------
+if "%SKIP_NPM%"=="1" (
+    echo Skipping Node dependencies and the frontend build.
+) else (
+    "%VPY%" scripts\dev_env.py ensure-node
     if errorlevel 1 (
-        echo ERROR: Failed to create venv.
+        echo ERROR: npm install failed. Is Node.js 20 or newer installed?
+        exit /b 1
+    )
+    "%VPY%" scripts\dev_env.py ensure-frontend --force
+    if errorlevel 1 (
+        echo ERROR: The frontend build failed.
         exit /b 1
     )
 )
 
-call venv\Scripts\activate.bat
-if errorlevel 1 (
-    echo ERROR: Failed to activate venv.
-    exit /b 1
-)
-
-echo.
-echo Activated venv – Python executable:
-python --version
-python -c "import sys; print(sys.executable)"
-
-REM -------------------------------------------------------
-REM  3. Upgrade pip / setuptools / wheel
-REM -------------------------------------------------------
-echo.
-echo Upgrading pip...
-python -m pip install --upgrade pip setuptools wheel >nul
-
-REM -------------------------------------------------------
-REM  4. Install project dependencies (core + ai extras)
-REM -------------------------------------------------------
-echo.
-echo Installing project dependencies...
-cd python-lib
-python -m pip install -e ".[dev,ai]"
-if errorlevel 1 (
-    echo ERROR: Failed to install project dependencies.
-    cd ..
-    exit /b 1
-)
-cd ..
-
-REM -------------------------------------------------------
-REM  5. Install llama-cpp-python (with CUDA if available)
-REM -------------------------------------------------------
-echo.
-echo Detecting GPU / CUDA support...
-
-set "HAS_CUDA=0"
-set "CUDA_VER="
-
-REM Check for NVIDIA GPU via nvidia-smi
-where nvidia-smi >nul 2>&1
-if %errorlevel%==0 (
-    echo   NVIDIA GPU detected (nvidia-smi found^)
-    REM Check for CUDA Toolkit (nvcc)
-    where nvcc >nul 2>&1
-    if !errorlevel!==0 (
-        echo   CUDA Toolkit detected (nvcc found^)
-        set "HAS_CUDA=1"
-        for /f "tokens=5 delims= " %%V in ('nvcc --version 2^>^&1 ^| findstr /C:"release"') do (
-            set "CUDA_VER=%%V"
-        )
-        echo   CUDA version: !CUDA_VER!
-    ) else (
-        echo   nvcc not found – will try pre-built CUDA wheel
-        REM Even without nvcc, we can use pre-built CUDA wheels if GPU present
-        set "HAS_CUDA=1"
-    )
-) else (
-    echo   No NVIDIA GPU detected – installing CPU-only wheel.
-)
-
-if "%HAS_CUDA%"=="1" (
-    echo.
-    echo Installing llama-cpp-python with CUDA GPU support...
-
-    REM Detect GPU architecture and Python version for pre-built wheel selection
-    set "GPU_ARCH="
-    set "WHEEL_ARCH="
-    for /f "tokens=*" %%G in ('nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2^>nul') do (
-        set "GPU_CAP=%%G"
-    )
-    if defined GPU_CAP (
-        REM Map compute capability to architecture
-        echo   GPU compute capability: !GPU_CAP!
-        if "!GPU_CAP:~0,3!"=="8.9" ( set "GPU_ARCH=sm89" & set "WHEEL_ARCH=sm89.ada" )
-        if "!GPU_CAP:~0,3!"=="8.6" ( set "GPU_ARCH=sm86" & set "WHEEL_ARCH=sm86.ampere" )
-        if "!GPU_CAP:~0,3!"=="7.5" ( set "GPU_ARCH=sm75" & set "WHEEL_ARCH=sm75.turing" )
-        if "!GPU_CAP:~0,4!"=="10.0" ( set "GPU_ARCH=sm100" & set "WHEEL_ARCH=sm100.blackwell" )
-    )
-
-    REM Detect Python version (e.g., cp312)
-    for /f "tokens=2 delims=." %%M in ('python --version 2^>^&1') do (
-        for /f "tokens=1 delims=." %%m in ("%%M") do set "PY_MINOR=%%m"
-    )
-    for /f "tokens=1-2 delims=." %%a in ('python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"') do (
-        set "PY_TAG=cp%%a%%b"
-    )
-
-    REM Strategy 1: Build from source with CUDA + Ninja (parallel, fast)
-    where nvcc >nul 2>&1
-    if !errorlevel!==0 (
-        echo   Building from source with CUDA support using Ninja (parallel build^)...
-        echo   This may take 10-20 minutes on first build.
-
-        REM Set up MSVC environment for Ninja (cl.exe must be in PATH)
-        set "MSVC_ENV="
-        for /f "delims=" %%V in ('dir /b /s "C:\Program Files ^(x86^)\Microsoft Visual Studio\*vcvarsall.bat" 2^>nul') do (
-            set "MSVC_ENV=%%V"
-        )
-        if defined MSVC_ENV (
-            echo   Initializing MSVC environment...
-            call "!MSVC_ENV!" x64 >nul 2>&1
-        )
-
-        REM Install build dependencies
-        python -m pip install scikit-build-core cmake ninja >nul 2>&1
-
-        REM Detect GPU arch for targeted build
-        set "CUDA_ARCH_FLAG="
-        if defined GPU_CAP (
-            set "GPU_CAP_CLEAN=!GPU_CAP:.=!"
-            set "CUDA_ARCH_FLAG=-DCMAKE_CUDA_ARCHITECTURES=!GPU_CAP_CLEAN!"
-        )
-
-        set "CMAKE_ARGS=-DGGML_CUDA=on !CUDA_ARCH_FLAG!"
-        set "CMAKE_GENERATOR=Ninja"
-        set "FORCE_CMAKE=1"
-        python -m pip install "llama-cpp-python[server]>=0.3.20" --force-reinstall --no-binary llama-cpp-python --no-cache-dir --no-build-isolation
-        if !errorlevel!==0 (
-            echo   CUDA source build completed!
-            set "CMAKE_ARGS="
-            set "CMAKE_GENERATOR="
-            set "FORCE_CMAKE="
-            goto :llama_done
-        )
-        echo   WARNING: CUDA build failed.
-        set "CMAKE_ARGS="
-        set "CMAKE_GENERATOR="
-        set "FORCE_CMAKE="
-    )
-
-    REM Strategy 2: Fall back to CPU wheel
-    echo   Falling back to CPU-only wheel...
-    python -m pip install "llama-cpp-python[server]>=0.3.20"
-    if errorlevel 1 (
-        echo WARNING: llama-cpp-python installation failed.
-        echo          Local LLM features will not be available.
-    )
-) else (
-    echo.
-    echo Installing llama-cpp-python (CPU-only^)...
-    python -m pip install "llama-cpp-python[server]>=0.3.20"
-    if errorlevel 1 (
-        echo WARNING: llama-cpp-python installation failed.
-        echo          Local LLM features will not be available.
-    )
-)
-:llama_done
-
-REM -------------------------------------------------------
-REM  6. Verify critical imports
-REM -------------------------------------------------------
-echo.
-echo Verifying imports...
-python -c "from kiassist_utils.main import KiAssistAPI; print('  kiassist_utils  OK')"
-if errorlevel 1 (
-    echo WARNING: kiassist_utils import failed – check errors above.
-)
-python -c "import llama_cpp; print('  llama_cpp       OK  (version %%s, GPU offload: %%s)' %% (llama_cpp.__version__, llama_cpp.llama_supports_gpu_offload()))" 2>nul
-if errorlevel 1 (
-    echo WARNING: llama_cpp not available – local LLM features disabled.
-)
-
-REM -------------------------------------------------------
-REM  7. npm / frontend (unless --skip-npm)
-REM -------------------------------------------------------
-if "%SKIP_NPM%"=="1" (
-    echo.
-    echo Skipping npm install / frontend build (--skip-npm).
-) else (
-    echo.
-    echo Installing npm dependencies...
-    call npm install
-    if errorlevel 1 (
-        echo WARNING: npm install failed.
-    )
+REM ---- 4. Optional: llama.cpp engine for local models -----------
+if "%WITH_ENGINE%"=="1" (
+    "%VPY%" -m kiassist_utils.llama_engine install
+    if errorlevel 1 echo WARNING: The engine download failed; you can install it later from Settings.
 )
 
 echo.
@@ -264,12 +99,10 @@ echo ============================================
 echo  Setup complete.
 echo ============================================
 echo.
-echo  To activate the environment later:
-echo    call venv\Scripts\activate.bat
+echo  Run the app:            start.bat
+echo  Live-reload dev mode:   start_dev.bat
+echo  Verbose logs/DevTools:  start_debug.bat
+echo  Build the executable:   build.bat
 echo.
-echo  To start in dev mode:
-echo    npm run dev          (in one terminal)
-echo    python -m kiassist_utils.main --dev
-echo.
-
 endlocal
+exit /b 0

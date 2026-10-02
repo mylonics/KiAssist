@@ -13,6 +13,7 @@ import AppSettingsDialog from './components/AppSettings.vue';
 import ImporterDetails from './components/ImporterDetails.vue';
 import { useAppSettings } from './composables/useAppSettings';
 import { useLibraryScanner } from './composables/useLibraryScanner';
+import { waitForApi } from './composables/useApi';
 import type { ImportedComponent, ImportedFields } from './types/importer';
 
 const activityPanel = ref<InstanceType<typeof ApiActivityPanel> | null>(null);
@@ -22,6 +23,8 @@ const symbolImporter = ref<InstanceType<typeof SymbolImporter> | null>(null);
 const rightPanelCollapsed = ref(true);
 const rightPanelTab = ref<'context' | 'llm' | 'api'>('context');
 const showSettings = ref(false);
+const settingsTab = ref<'models' | 'fields' | 'libraries' | 'variants'>('models');
+const settingsProvider = ref<string | undefined>(undefined);
 const { hasResults: scannerHasResults } = useLibraryScanner();
 
 // Load settings from backend on startup
@@ -42,14 +45,33 @@ function handleOpenLlmLog(event: Event) {
   }, 0);
 }
 
+function openSettings(tab: typeof settingsTab.value = 'models', provider?: string) {
+  settingsTab.value = tab;
+  settingsProvider.value = provider;
+  showSettings.value = true;
+}
+
+// Components (chat header, error cards, onboarding) ask for Settings via a
+// window event so they don't need a reference to App.
+function handleOpenSettings(event: Event) {
+  const detail = (event as CustomEvent<{ tab?: typeof settingsTab.value; provider?: string }>).detail ?? {};
+  openSettings(detail.tab ?? 'models', detail.provider);
+}
+
 onMounted(async () => {
-  await loadFieldDefaultsFromBackend();
-  await loadLibraryDefaultsFromBackend();
   window.addEventListener('kiassist-open-llm-log', handleOpenLlmLog);
+  window.addEventListener('kiassist-open-settings', handleOpenSettings);
+  // The pywebview bridge is injected after the page loads; calling it
+  // earlier silently skipped these loads.
+  if (await waitForApi(10_000)) {
+    await loadFieldDefaultsFromBackend();
+    await loadLibraryDefaultsFromBackend();
+  }
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener('kiassist-open-llm-log', handleOpenLlmLog);
+  window.removeEventListener('kiassist-open-settings', handleOpenSettings);
 });
 
 // Importer details overlay state
@@ -114,7 +136,8 @@ function handleImporterClose() {
 }
 
 function handleContextQuestionsReady(questions: Array<{ question: string; suggestions: string[] }>) {
-  console.log('[App] handleContextQuestionsReady, questions:', questions.length, 'chatBox ref:', !!chatBox.value);
+  // The questions are answered in the chat, so make sure it's visible.
+  if (importedComponent.value) handleImporterClose();
   chatBox.value?.startContextQA(questions);
 }
 </script>
@@ -138,7 +161,7 @@ function handleContextQuestionsReady(questions: Array<{ question: string; sugges
         <div class="left-panel-divider"></div>
         <LibraryScanner />
         <div class="left-panel-divider"></div>
-        <button class="settings-btn" @click="showSettings = true">
+        <button class="settings-btn" @click="openSettings('models')">
           <span class="material-icons settings-btn-icon">settings</span>
           <span class="settings-btn-text">Settings</span>
         </button>
@@ -152,7 +175,14 @@ function handleContextQuestionsReady(questions: Array<{ question: string; sugges
         @close="handleImporterClose"
       />
       <LibraryScanResults v-else-if="scannerHasResults" />
-      <ChatBox v-else ref="chatBox" :activityPanel="activityPanel" />
+      <!-- Kept mounted (v-show) so an in-progress reply keeps streaming and
+           the conversation survives while the importer or scan results
+           are shown. -->
+      <ChatBox
+        v-show="!importedComponent && !scannerHasResults"
+        ref="chatBox"
+        :activityPanel="activityPanel"
+      />
     </main>
     <button
       class="panel-toggle-btn"
@@ -190,13 +220,22 @@ function handleContextQuestionsReady(questions: Array<{ question: string; sugges
       </div>
       <div class="right-panel-content">
         <ProjectContextPanel v-show="rightPanelTab === 'context'" />
-        <LlmActivityPanel v-show="rightPanelTab === 'llm'" ref="llmActivityPanel" />
+        <LlmActivityPanel
+          v-show="rightPanelTab === 'llm'"
+          ref="llmActivityPanel"
+          :active="!rightPanelCollapsed && rightPanelTab === 'llm'"
+        />
         <ApiActivityPanel v-show="rightPanelTab === 'api'" ref="activityPanel" />
       </div>
     </aside>
 
     <!-- Settings dialog -->
-    <AppSettingsDialog v-if="showSettings" @close="showSettings = false" />
+    <AppSettingsDialog
+      v-if="showSettings"
+      :initial-tab="settingsTab"
+      :initial-provider="settingsProvider"
+      @close="showSettings = false"
+    />
   </div>
 </template>
 

@@ -21,12 +21,13 @@ sensitive credentials) and persisted only to the config file.
 """
 
 import os
-import json
 import logging
 import warnings
 import keyring
 from pathlib import Path
 from typing import Dict, Optional, Tuple
+
+from .config_store import config_path, delete_config_keys, load_config, update_config
 
 logger = logging.getLogger(__name__)
 
@@ -98,26 +99,15 @@ class ApiKeyStore:
         self._memory_keys["gemini"] = value
     
     def _get_config_path(self) -> Path:
-        """Get the path to the config file.
-        
-        Returns:
-            Path to the config file
-        """
-        # Use user's home directory for cross-platform compatibility
-        home = Path.home()
-        config_dir = home / self.CONFIG_DIR_NAME
-        return config_dir / self.CONFIG_FILE_NAME
-    
+        """Return the path of the shared ``config.json``."""
+        return config_path()
+
     def _ensure_config_dir(self) -> Path:
-        """Ensure the config directory exists.
-        
-        Returns:
-            Path to the config directory
-        """
-        config_path = self._get_config_path()
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        return config_path
-    
+        """Ensure the config directory exists and return the config path."""
+        path = self._get_config_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+
     def _is_keyring_available(self) -> bool:
         """Check if keyring backend is available and functional.
         
@@ -190,85 +180,24 @@ class ApiKeyStore:
     # ------------------------------------------------------------------
 
     def _load_from_file(self, provider: str = _DEFAULT_PROVIDER) -> Optional[str]:
-        """Load an API key from file-based storage.
-
-        Args:
-            provider: Provider name (default: ``"gemini"``).
-
-        Returns:
-            The API key if found, ``None`` otherwise.
-        """
-        field = self._get_config_field(provider)
-        try:
-            config_path = self._get_config_path()
-            if config_path.exists():
-                with open(config_path, 'r', encoding='utf-8') as f:
-                    config = json.load(f)
-                    return config.get(field)
-        except (OSError, IOError):
-            pass
-        except json.JSONDecodeError:
-            pass
-        except (TypeError, KeyError):
-            pass
-        return None
+        """Load an API key (or base URL) from the config file."""
+        value = load_config(self._get_config_path()).get(self._get_config_field(provider))
+        return value if isinstance(value, str) and value else None
 
     def _save_to_file(self, api_key: str, provider: str = _DEFAULT_PROVIDER) -> bool:
-        """Save an API key to file-based storage.
-
-        Args:
-            api_key:  The API key to save.
-            provider: Provider name (default: ``"gemini"``).
-
-        Returns:
-            ``True`` if successful, ``False`` otherwise.
-        """
-        field = self._get_config_field(provider)
+        """Save an API key (or base URL) to the config file atomically."""
         try:
-            config_path = self._ensure_config_dir()
-            config: Dict[str, str] = {}
-
-            if config_path.exists():
-                try:
-                    with open(config_path, 'r', encoding='utf-8') as f:
-                        loaded = json.load(f)
-                    config = loaded if isinstance(loaded, dict) else {}
-                except (json.JSONDecodeError, OSError, IOError):
-                    config = {}
-
-            config[field] = api_key
-
-            with open(config_path, 'w', encoding='utf-8') as f:
-                json.dump(config, f, indent=2)
-
-            try:
-                os.chmod(config_path, 0o600)
-            except OSError:
-                pass  # Ignore permission errors on Windows
-
+            update_config({self._get_config_field(provider): api_key}, self._get_config_path())
             return True
-        except (OSError, IOError, TypeError):
+        except (OSError, TypeError) as exc:
+            logger.warning("Could not write config file: %s", exc)
             return False
 
     def _delete_from_file(self, provider: str = _DEFAULT_PROVIDER) -> None:
-        """Delete an API key from file-based storage.
-
-        Args:
-            provider: Provider name (default: ``"gemini"``).
-        """
-        field = self._get_config_field(provider)
+        """Delete an API key (or base URL) from the config file."""
         try:
-            config_path = self._get_config_path()
-            if config_path.exists():
-                with open(config_path, 'r', encoding='utf-8') as f:
-                    config = json.load(f)
-
-                if field in config:
-                    del config[field]
-
-                with open(config_path, 'w', encoding='utf-8') as f:
-                    json.dump(config, f, indent=2)
-        except (OSError, IOError, json.JSONDecodeError):
+            delete_config_keys([self._get_config_field(provider)], self._get_config_path())
+        except OSError:
             pass
 
     # ------------------------------------------------------------------

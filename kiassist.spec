@@ -1,46 +1,73 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec file for KiAssist cross-platform packaging."""
+"""PyInstaller spec for KiAssist (one-folder build).
 
-import os
+Build with ``build.bat`` / ``build.sh`` (or ``pyinstaller kiassist.spec``
+after ``npm run build``).  Output: ``dist/KiAssist/`` (``dist/KiAssist.app``
+on macOS).
+"""
+
 import sys
+import tomllib
 from pathlib import Path
 
-# Get the repository root directory
-# SPECPATH is the directory where the spec file is located (repository root)
-repo_root = Path(SPECPATH)
-dist_dir = repo_root / "dist"
-python_lib_dir = repo_root / "python-lib"
+from PyInstaller.utils.hooks import collect_all, collect_submodules
 
-# Determine the platform
-if sys.platform == "win32":
-    platform_name = "windows"
-elif sys.platform == "darwin":
-    platform_name = "macos"
-else:
-    platform_name = "linux"
+repo_root = Path(SPECPATH)
+python_lib_dir = repo_root / "python-lib"
+ui_dist = repo_root / "dist"
+
+version = tomllib.loads((python_lib_dir / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+
+if not (ui_dist / "index.html").is_file():
+    raise SystemExit("The frontend is not built: run `npm run build` first.")
+
+# ---------------------------------------------------------------- data
+# dist/ holds the Vite build *and* PyInstaller's own output (dist/KiAssist,
+# portable archives).  Bundle only the frontend, or every rebuild would
+# nest the previous build inside the new one.
+_BUILD_OUTPUTS = {"KiAssist", "KiAssist.app"}
+datas = []
+for entry in ui_dist.iterdir():
+    if entry.name in _BUILD_OUTPUTS or entry.name.startswith("KiAssist_Portable"):
+        continue
+    datas.append((str(entry), f"dist/{entry.name}" if entry.is_dir() else "dist"))
+
+# ------------------------------------------------------------- imports
+binaries = []
+hiddenimports = collect_submodules("kiassist_utils") + collect_submodules("keyring.backends")
+
+# Packages imported lazily (inside functions) or shipping data files that
+# static analysis would miss.
+for package in ("mcp", "google.genai", "anthropic", "openai", "kipy", "easyeda2kicad", "cloudscraper"):
+    try:
+        pkg_datas, pkg_binaries, pkg_hidden = collect_all(package)
+    except Exception as exc:  # optional package not installed
+        print(f"kiassist.spec: skipping {package}: {exc}")
+        continue
+    datas += pkg_datas
+    binaries += pkg_binaries
+    hiddenimports += pkg_hidden
+
+# PyInstaller converts a PNG icon to .ico/.icns when Pillow is available.
+icon = None
+try:
+    import PIL  # noqa: F401
+    if (repo_root / "kiassist.png").is_file():
+        icon = str(repo_root / "kiassist.png")
+except ImportError:
+    print("kiassist.spec: Pillow not installed; building without an icon.")
 
 a = Analysis(
     [str(repo_root / "run_kiassist.py")],
     pathex=[str(python_lib_dir)],
-    binaries=[],
-    datas=[
-        # Include the frontend dist directory
-        (str(dist_dir), "dist"),
-    ],
-    hiddenimports=[
-        "kiassist_utils",
-        "kiassist_utils.main",
-        "kiassist_utils.api_key",
-        "kiassist_utils.gemini",
-        "kiassist_utils.kicad_ipc",
-        "keyring",
-        "requests",
-        "webview",
-    ],
+    binaries=binaries,
+    datas=datas,
+    hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    # Test/dev tooling never needed at runtime.
+    excludes=["pytest", "debugpy", "pyinstaller"],
     noarchive=False,
 )
 
@@ -50,46 +77,41 @@ exe = EXE(
     pyz,
     a.scripts,
     [],
-    exclude_binaries=True,  # Enable one-folder mode
+    exclude_binaries=True,  # one-folder mode (fast start-up)
     name="KiAssist",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
-    upx_exclude=[],
-    runtime_tmpdir=None,
-    console=False,  # No console window on Windows
+    # UPX corrupts some DLLs and triggers antivirus false positives.
+    upx=False,
+    console=False,  # no console window; logs go to ~/.kiassist/logs/
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=None,  # No icon file currently
+    icon=icon,
 )
 
-# Collect all files into a directory (one-folder mode)
 coll = COLLECT(
     exe,
     a.binaries,
-    a.zipfiles,
     a.datas,
     strip=False,
-    upx=True,
-    upx_exclude=[],
-    name='KiAssist',
+    upx=False,
+    name="KiAssist",
 )
 
-# macOS specific: create an app bundle
 if sys.platform == "darwin":
     app = BUNDLE(
-        coll,  # Use COLLECT output instead of EXE
+        coll,
         name="KiAssist.app",
-        icon=None,  # No icon file currently
-        bundle_identifier="com.kiassist.app",
+        icon=icon,
+        bundle_identifier="com.mylonics.kiassist",
         info_plist={
             "NSPrincipalClass": "NSApplication",
             "NSHighResolutionCapable": "True",
-            "CFBundleVersion": "0.1.0",
-            "CFBundleShortVersionString": "0.1.0",
+            "CFBundleVersion": version,
+            "CFBundleShortVersionString": version,
         },
     )

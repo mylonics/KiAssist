@@ -23,5 +23,10 @@ class ConfigKeys:
     # Symbol field defaults
     SYMBOL_FIELD_DEFAULTS = "symbol_field_defaults"
 
+    # Local llama.cpp engine / Gemma server
+    LLAMA_BACKEND = "llama_backend"            # auto | cpu | vulkan | cuda | metal
+    LOCAL_N_CTX = "local_n_ctx"                # int; 0 = let --fit decide
+    LOCAL_TOOLS_ENABLED = "local_tools_enabled"  # offer MCP tools to local models
+
     # Config file schema version (for future migrations)
     CONFIG_VERSION = "config_version"

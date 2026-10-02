@@ -80,13 +80,33 @@ def api(tmp_path, monkeypatch):
     mock_recent = MagicMock()
     mock_recent.get_recent_projects.return_value = []
 
+    # Keep every per-user file (config, models, engine, logs, history) in a
+    # temporary KiAssist home so tests never read or write ~/.kiassist.
+    home = tmp_path / "kiassist-home"
+    monkeypatch.setenv("KIASSIST_HOME", str(home))
+    monkeypatch.delenv("KIASSIST_MODELS_DIR", raising=False)
+    monkeypatch.delenv("KIASSIST_ENGINE_DIR", raising=False)
+    monkeypatch.delenv("KIASSIST_LLAMA_SERVER", raising=False)
+
     # Patch at the module level using sys.modules reference
     monkeypatch.setattr(_main_mod, "ApiKeyStore", lambda: mock_store)
     monkeypatch.setattr(_main_mod, "RecentProjectsStore", lambda: mock_recent)
+    # No background scan of the machine's KiCad libraries, and no probing
+    # of a real Ollama server.
+    from kiassist_utils.importer.library_index import LibraryIndex
+    monkeypatch.setattr(LibraryIndex, "build_async", lambda self: None)
+    monkeypatch.setattr(LibraryIndex, "rebuild_async", lambda self: None)
+    monkeypatch.setattr(
+        KiAssistAPI, "get_local_models",
+        lambda self: {"success": False, "models": [], "error": "offline (test)"},
+    )
 
+    project = tmp_path / "project"
+    project.mkdir()
     instance = KiAssistAPI()
-    instance._current_project_path = str(tmp_path)
-    return instance
+    instance._current_project_path = str(project)
+    yield instance
+    instance.shutdown()
 
 
 # ===========================================================================

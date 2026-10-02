@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, computed, watch } from 'vue';
 import type { KiCadInstance, RecentProject } from '../types/pywebview';
-import { getApi } from '../composables/useApi';
+import { getApi, waitForApi } from '../composables/useApi';
 
 const emit = defineEmits<{
   (e: 'context-questions-ready', questions: Array<{ question: string; suggestions: string[] }>): void;
@@ -35,18 +35,7 @@ let contextPollTimer: ReturnType<typeof setInterval> | null = null;
 // Refs for click-outside detection
 const switcherRef = ref<HTMLElement | null>(null);
 
-async function waitForAPI(maxAttempts = 20, delayMs = 100): Promise<boolean> {
-  if (window.pywebview?.api) return true;
-  return new Promise((resolve) => {
-    const onReady = () => resolve(!!window.pywebview?.api);
-    window.addEventListener('pywebviewready', onReady, { once: true });
-    // Fallback timeout in case the event was already fired before we listened
-    setTimeout(() => {
-      window.removeEventListener('pywebviewready', onReady);
-      resolve(!!window.pywebview?.api);
-    }, maxAttempts * delayMs);
-  });
-}
+const waitForAPI = () => waitForApi(10_000);
 
 async function refreshProjectsList() {
   if (refreshInFlight) return; // Skip if a previous call is still in-flight
@@ -188,6 +177,9 @@ function copyError() {
 function startRefreshTimer() {
   if (refreshTimer) clearInterval(refreshTimer);
   refreshTimer = window.setInterval(() => {
+    // Each refresh probes every KiCad instance over IPC; skip it while
+    // the window is minimised or hidden.
+    if (document.hidden) return;
     refreshProjectsList();
   }, REFRESH_INTERVAL_MS);
 }
@@ -378,23 +370,26 @@ function stopContextPolling() {
 }
 
 // ── Watch for project changes ──────────────────────────────────────────
-// Watch for project changes to update requirements status and notify backend
-watch(selectedProject, async (newProject) => {
-  checkRequirementsFile();
+// The poller replaces ``selectedProject`` with a fresh object every few
+// seconds, so watch the project *path* instead of the object: the backend
+// is only told (and the chat only reloaded) when the project really changes.
+const selectedProjectPath = computed(() => {
+  const project = selectedProject.value;
+  if (!project) return '';
+  return ('socket_path' in project ? project.project_path : project.path) || '';
+});
 
-  // Notify the backend of the selected project so board/schematic context
-  // is included in the system prompt when the user sends a message.
-  if (newProject && window.pywebview?.api) {
-    const projectPath = 'socket_path' in newProject
-      ? newProject.project_path
-      : newProject.path;
-    if (projectPath) {
-      try {
-        await window.pywebview.api.set_project_path(projectPath);
-      } catch (err) {
-        console.error('Failed to set project path on backend:', err);
-      }
+watch(selectedProjectPath, async (projectPath) => {
+  checkRequirementsFile();
+  if (!projectPath || !window.pywebview?.api) return;
+  try {
+    const result = await window.pywebview.api.set_project_path(projectPath);
+    if (result.success && result.changed) {
+      // The backend switched conversation history to this project.
+      window.dispatchEvent(new CustomEvent('kiassist-project-changed', { detail: { projectPath } }));
     }
+  } catch (err) {
+    console.error('Failed to set project path on backend:', err);
   }
 }, { immediate: true });
 

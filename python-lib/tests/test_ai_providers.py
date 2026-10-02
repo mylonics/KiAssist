@@ -457,15 +457,14 @@ class TestClaudeProvider:
         assert r.tool_calls[0].id == "tool_call_1"
         assert r.tool_calls[0].name == "schematic_open"
 
-    def test_import_error_without_anthropic(self):
+    def test_import_error_without_anthropic(self, monkeypatch):
         import kiassist_utils.ai.claude as claude_mod
-        orig = claude_mod._ANTHROPIC_AVAILABLE
-        try:
-            claude_mod._ANTHROPIC_AVAILABLE = False
-            with pytest.raises(ImportError, match="anthropic"):
-                ClaudeProvider(api_key="fake")
-        finally:
-            claude_mod._ANTHROPIC_AVAILABLE = orig
+        # Simulate the package being absent: the guard checks both the flag
+        # and the (stub) client class, so tests can patch either.
+        monkeypatch.setattr(claude_mod, "_ANTHROPIC_AVAILABLE", False)
+        monkeypatch.setattr(claude_mod._anthropic, "Anthropic", None)
+        with pytest.raises(ImportError, match="anthropic"):
+            ClaudeProvider(api_key="fake")
 
     def test_mcp_schema_to_claude(self):
         result = _mcp_schema_to_claude(SAMPLE_TOOL)
@@ -581,15 +580,12 @@ class TestOpenAIProvider:
         assert r.tool_calls[0].id == "call_abc"
         assert r.tool_calls[0].name == "schematic_open"
 
-    def test_import_error_without_openai(self):
+    def test_import_error_without_openai(self, monkeypatch):
         import kiassist_utils.ai.openai as openai_mod
-        orig = openai_mod._OPENAI_AVAILABLE
-        try:
-            openai_mod._OPENAI_AVAILABLE = False
-            with pytest.raises(ImportError, match="openai"):
-                OpenAIProvider(api_key="fake")
-        finally:
-            openai_mod._OPENAI_AVAILABLE = orig
+        monkeypatch.setattr(openai_mod, "_OPENAI_AVAILABLE", False)
+        monkeypatch.setattr(openai_mod._openai, "OpenAI", None)
+        with pytest.raises(ImportError, match="openai"):
+            OpenAIProvider(api_key="fake")
 
     def test_mcp_schema_to_openai(self):
         result = _mcp_schema_to_openai(SAMPLE_TOOL)

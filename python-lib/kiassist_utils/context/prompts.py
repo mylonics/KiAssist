@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
@@ -70,30 +71,51 @@ logger = logging.getLogger(__name__)
 # Callers may override via the KIASSIST_BASE_PROMPT environment variable.
 _DEFAULT_BASE_PROMPT_FILENAME = "kicad-assistant.md"
 
-# Walk upwards from this file to find the repo root (contains public/agents/).
 _THIS_FILE = Path(__file__).resolve()
 
 
-def _find_default_base_prompt() -> Optional[Path]:
-    """Locate the default ``kicad-assistant.md`` by searching upwards."""
-    candidate = _THIS_FILE
+def _agents_dir_candidates() -> List[Path]:
+    """Directories that may hold the agent Markdown files, in priority order.
+
+    * ``$KIASSIST_AGENTS_DIR`` — explicit override.
+    * ``<sys._MEIPASS>/dist/agents`` — PyInstaller bundle (Vite copies
+      ``public/`` into ``dist/``).
+    * ``<ancestor>/public/agents`` — source checkout (editable install).
+    * ``<ancestor>/dist/agents`` — a built frontend next to the package.
+    """
+    candidates: List[Path] = []
+    env_dir = os.environ.get("KIASSIST_AGENTS_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir))
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "dist" / "agents")
+    ancestor = _THIS_FILE
     for _ in range(10):  # at most 10 levels up
-        candidate = candidate.parent
-        prompt_path = candidate / "public" / "agents" / _DEFAULT_BASE_PROMPT_FILENAME
-        if prompt_path.exists():
-            return prompt_path
-    return None
+        ancestor = ancestor.parent
+        candidates.append(ancestor / "public" / "agents")
+        candidates.append(ancestor / "dist" / "agents")
+    return candidates
 
 
 def _find_agents_dir() -> Optional[Path]:
-    """Return the ``public/agents/`` directory by searching upwards, or ``None``."""
-    candidate = _THIS_FILE
-    for _ in range(10):
-        candidate = candidate.parent
-        agents_dir = candidate / "public" / "agents"
-        if agents_dir.is_dir():
-            return agents_dir
+    """Return the first existing agents directory, or ``None``."""
+    for candidate in _agents_dir_candidates():
+        if (candidate / _DEFAULT_BASE_PROMPT_FILENAME).is_file():
+            return candidate
     return None
+
+
+def _find_default_base_prompt() -> Optional[Path]:
+    """Locate the default ``kicad-assistant.md``."""
+    agents_dir = _find_agents_dir()
+    if agents_dir is None:
+        logger.warning(
+            "Base prompt %s not found (searched: %s)", _DEFAULT_BASE_PROMPT_FILENAME,
+            ", ".join(str(c) for c in _agents_dir_candidates()[:4]),
+        )
+        return None
+    return agents_dir / _DEFAULT_BASE_PROMPT_FILENAME
 
 
 # Message used when a schematic is skipped because the AI already has current content.

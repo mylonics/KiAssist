@@ -39,8 +39,8 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/mylonics/NewKiAssist"
-Repository = "https://github.com/mylonics/NewKiAssist"
+Homepage = "https://github.com/mylonics/KiAssist"
+Repository = "https://github.com/mylonics/KiAssist"
 
 [project.optional-dependencies]
 dev = [
@@ -53,14 +53,10 @@ ai = [
     "openai>=1.30.0",
     "pydantic>=2.10",
 ]
-local-llm = [
-    "llama-cpp-python[server]>=0.3.20",
-]
-
-# NOTE: For CUDA GPU acceleration, build from source with:
-#   Windows: run build_cuda.bat (sets MSVC env + Ninja + CUDA flags)
-#   Linux:   CMAKE_ARGS="-DGGML_CUDA=on" pip install llama-cpp-python[server] --force-reinstall --no-binary llama-cpp-python
-# Requires: CUDA Toolkit, C++ compiler (MSVC on Windows, gcc on Linux), Ninja
+# Local models run on the upstream llama.cpp ``llama-server`` binary, which
+# KiAssist downloads on demand (Settings → Models & Keys, or
+# ``python -m kiassist_utils.llama_engine install``) — no compiler, CUDA
+# toolkit or llama-cpp-python build is needed.
 
 [project.scripts]
 kiassist = "kiassist_utils.main:main"

@@ -24,6 +24,11 @@ export interface LLMLogEntry {
   done: boolean;
 }
 
+const props = withDefaults(defineProps<{
+  /** Poll only while the panel is visible; it catches up when shown. */
+  active?: boolean;
+}>(), { active: true });
+
 const entries = ref<LLMLogEntry[]>([]);
 const expandedIds = ref<Set<string>>(new Set());
 const expandedSections = ref<Set<string>>(new Set());
@@ -145,7 +150,12 @@ function stopPolling() {
 }
 
 onMounted(() => {
-  startPolling();
+  if (props.active) startPolling();
+});
+
+watch(() => props.active, (active) => {
+  if (active) startPolling();
+  else stopPolling();
 });
 
 onUnmounted(() => {
@@ -156,8 +166,9 @@ onUnmounted(() => {
  * P1.11: scroll to and expand the entry with the given log id.  Called
  * by App.vue when the user clicks a "🪵 log" link on a chat bubble.
  */
-function scrollToEntry(entryId: string) {
+async function scrollToEntry(entryId: string) {
   if (!entryId) return;
+  if (!entries.value.some(e => e.id === entryId)) await fetchLog();
   // Make sure it's expanded so the user sees the full payload.
   if (!expandedIds.value.has(entryId)) {
     expandedIds.value.add(entryId);

@@ -1,11 +1,15 @@
 ; Inno Setup Script for KiAssist
 ; Creates a Windows installer for the KiAssist application
-; NOTE: Version number should be kept in sync with python-lib/pyproject.toml
+; The version comes from python-lib/pyproject.toml: CI passes it with
+;   ISCC.exe /DMyAppVersion=x.y.z installer.iss
+; The fallback below is only used for manual builds without /D.
 
 #define MyAppName "KiAssist"
-#define MyAppVersion "0.1.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.0"
+#endif
 #define MyAppPublisher "KiAssist Contributors"
-#define MyAppURL "https://github.com/mylonics/NewKiAssist"
+#define MyAppURL "https://github.com/mylonics/KiAssist"
 #define MyAppExeName "KiAssist.exe"
 
 [Setup]
@@ -29,6 +33,9 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+UninstallDisplayIcon={app}\{#MyAppExeName}
+; Close a running KiAssist (and its local model server) before upgrading.
+CloseApplications=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

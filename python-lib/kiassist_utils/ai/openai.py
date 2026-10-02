@@ -26,6 +26,7 @@ without it installed raises :class:`ImportError` with a helpful message.
 from __future__ import annotations
 
 import json
+import uuid
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 from .base import (
@@ -226,6 +227,7 @@ class OpenAIProvider(AIProvider):
         api_key: str,
         model: str = _DEFAULT_MODEL,
         base_url: Optional[str] = None,
+        stream_usage: bool = True,
     ) -> None:
         # Both conditions must be true: flag not set AND stub not patched.
         # The `and` allows tests to bypass this guard by patching _openai.OpenAI.
@@ -237,6 +239,7 @@ class OpenAIProvider(AIProvider):
         self._api_key = api_key
         self._model_shortcut = model
         self._model_name = _MODEL_MAP.get(model, model)
+        self._stream_usage = stream_usage
         client_kwargs: Dict[str, Any] = {"api_key": api_key}
         if base_url:
             client_kwargs["base_url"] = base_url
@@ -332,8 +335,9 @@ class OpenAIProvider(AIProvider):
             "model": self._model_name,
             "messages": openai_messages,
             "stream": True,
-            "stream_options": {"include_usage": True},
         }
+        if self._stream_usage:
+            kwargs["stream_options"] = {"include_usage": True}
 
         if tools and self.supports_tool_calling():
             kwargs["tools"] = [_mcp_schema_to_openai(t) for t in tools]
@@ -358,6 +362,12 @@ class OpenAIProvider(AIProvider):
                         continue
 
                     delta = chunk.choices[0].delta
+
+                    # Reasoning reported out-of-band (llama-server, some
+                    # OpenAI-compatible servers) goes to the thinking pane.
+                    reasoning = getattr(delta, "reasoning_content", None)
+                    if reasoning:
+                        yield AIChunk(thinking=reasoning)
 
                     # Accumulate text
                     if delta.content:
@@ -387,7 +397,9 @@ class OpenAIProvider(AIProvider):
                 args = {}
             final_tool_calls.append(
                 AIToolCall(
-                    id=tc_data["id"],
+                    # Some local servers omit ids; the follow-up request
+                    # must still pair each result with its call.
+                    id=tc_data["id"] or f"call_{_idx}_{uuid.uuid4().hex[:8]}",
                     name=tc_data["name"],
                     arguments=args,
                 )

@@ -1,32 +1,22 @@
-#!/bin/bash
-# Build script for creating KiAssist distributable packages
+#!/usr/bin/env bash
+# Build the KiAssist distributable (Linux: dist/KiAssist/, macOS: dist/KiAssist.app)
+set -euo pipefail
+cd "$(dirname "$0")"
 
-set -e
-
-echo "Building KiAssist for distribution..."
-
-# Step 1: Setup environment
-echo "Step 1: Setting up environment..."
-if [[ ! -d "venv" ]]; then
-    ./setup_env.sh
-else
-    source venv/bin/activate
-    echo "Checking Python dependencies..."
-    cd python-lib
-    python -m pip install -e ".[dev,ai]" -q
-    cd ..
-    npm install
+if [[ ! -x venv/bin/python ]]; then
+    bash setup_env.sh --skip-npm
 fi
+VPY="$PWD/venv/bin/python"
 
-# Step 2: Build the frontend
-echo "Step 2: Building frontend..."
+echo "Step 1: Python and Node dependencies..."
+"$VPY" scripts/dev_env.py ensure-python --dev
+"$VPY" scripts/dev_env.py ensure-node
+
+echo "Step 2: Type-checking and building the frontend..."
 npm run build
 
-# Step 3: Build the executable with PyInstaller
-echo "Step 3: Building executable..."
-pyinstaller kiassist.spec --clean
+echo "Step 3: Building the executable with PyInstaller..."
+"$VPY" -m PyInstaller kiassist.spec --clean --noconfirm
 
 echo ""
-echo "✓ Build complete!"
-echo ""
-echo "Distributable files are in the 'dist' directory"
+echo "✓ Build complete — see the dist/ directory."

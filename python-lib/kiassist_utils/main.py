@@ -1,7 +1,9 @@
 """Main KiAssist application module using pywebview."""
 
 import asyncio
+import atexit
 import base64
+import contextlib
 import json
 import logging
 import os
@@ -10,6 +12,8 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 import webview
@@ -37,6 +41,8 @@ from .context.requirements import RequirementsManager, ContextState
 from .context.tokens import ContextWindowManager, usage_to_tokens
 from .ai.llm_logger import llm_logger
 from .config_keys import ConfigKeys
+from .config_store import kiassist_home, load_config, update_config
+from .llama_engine import EngineManager
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +126,118 @@ _PROVIDER_REGISTRY: List[Dict[str, Any]] = [
 ]
 
 
+def _estimate_tokens(msg: AIMessage) -> int:
+    """Rough token estimate (~4 chars/token) for history trimming."""
+    size = len(msg.content or "")
+    for tc in msg.tool_calls:
+        size += len(tc.name) + len(json.dumps(tc.arguments, ensure_ascii=False, default=str))
+    for tr in msg.tool_results:
+        size += len(tr.content or "")
+    return size // 4 + 4
+
+
+def _sanitize_tool_pairs(msgs: List[AIMessage]) -> List[AIMessage]:
+    """Make every assistant tool call be answered by exactly its results.
+
+    OpenAI and Anthropic reject a request (HTTP 400) when an assistant
+    ``tool_calls`` turn is not immediately followed by results for each call
+    id, or when a tool result has no matching call.  History trimming,
+    cancellations and crashes can all produce such orphans; this drops the
+    unmatched halves while keeping any assistant text.
+    """
+    result: List[AIMessage] = []
+    i = 0
+    while i < len(msgs):
+        m = msgs[i]
+        if m.role == "assistant" and m.tool_calls:
+            nxt = msgs[i + 1] if i + 1 < len(msgs) else None
+            if nxt is not None and nxt.role == "tool":
+                result_ids = {tr.tool_call_id for tr in nxt.tool_results}
+                call_ids = {tc.id for tc in m.tool_calls}
+                calls = [tc for tc in m.tool_calls if tc.id in result_ids]
+                results = [tr for tr in nxt.tool_results if tr.tool_call_id in call_ids]
+                if calls and len(calls) == len(m.tool_calls) and len(results) == len(nxt.tool_results):
+                    result.extend((m, nxt))
+                elif calls:
+                    result.append(AIMessage(role="assistant", content=m.content, tool_calls=calls))
+                    result.append(AIMessage(role="tool", tool_results=results))
+                elif m.content:
+                    result.append(AIMessage(role="assistant", content=m.content))
+                i += 2
+                continue
+            if m.content:
+                result.append(AIMessage(role="assistant", content=m.content))
+            i += 1
+            continue
+        if m.role == "tool":
+            i += 1  # orphaned results
+            continue
+        result.append(m)
+        i += 1
+    return result
+
+
+async def _iterate_with_cancel(agen: Any, cancel: threading.Event, poll: float = 0.2):
+    """Iterate an async generator, stopping promptly when *cancel* is set.
+
+    Unlike checking the flag between chunks, this also interrupts long
+    silent waits (a local model evaluating a large prompt), and it closes
+    the provider's stream so the server stops generating.
+    """
+    it = agen.__aiter__()
+    try:
+        while not cancel.is_set():
+            next_chunk = asyncio.ensure_future(it.__anext__())
+            while True:
+                done, _ = await asyncio.wait({next_chunk}, timeout=poll)
+                if done:
+                    break
+                if cancel.is_set():
+                    next_chunk.cancel()
+                    with contextlib.suppress(BaseException):
+                        await next_chunk
+                    return
+            try:
+                chunk = next_chunk.result()
+            except StopAsyncIteration:
+                return
+            yield chunk
+    finally:
+        with contextlib.suppress(Exception):
+            await it.aclose()
+
+
+@dataclass
+class _StreamState:
+    """Everything the UI observes about one streaming response.
+
+    A fresh instance is created per stream, so a stream that is still
+    winding down after a steer/cancel can never write into the buffers of
+    the stream that replaced it.  All fields are guarded by
+    ``KiAssistAPI._stream_lock``.
+    """
+
+    stream_id: str
+    session_id: str
+    provider: str
+    model: str
+    cancel: threading.Event = field(default_factory=threading.Event)
+    buffer: str = ""
+    thinking: str = ""
+    in_thinking: bool = False
+    done: bool = False
+    cancelled: bool = False
+    error: Optional[str] = None
+    tool_activity: Optional[str] = None
+    tool_history: List[Dict[str, Any]] = field(default_factory=list)
+    log_id: Optional[str] = None
+    usage: Dict[str, int] = field(default_factory=dict)
+    context_window: int = 0
+    user_entry_id: Optional[str] = None
+    assistant_entry_id: Optional[str] = None
+    thread: Optional[threading.Thread] = None
+
+
 class KiAssistAPI:
     """Backend API exposed to the frontend via pywebview."""
 
@@ -132,6 +250,13 @@ class KiAssistAPI:
     _CFG_LAST_SYM_LIB = ConfigKeys.LAST_SYM_LIB
     _CFG_LAST_FP_LIB = ConfigKeys.LAST_FP_LIB
     _CFG_LAST_MODELS_DIR = ConfigKeys.LAST_MODELS_DIR
+    _CFG_LLAMA_BACKEND = ConfigKeys.LLAMA_BACKEND
+    _CFG_LOCAL_N_CTX = ConfigKeys.LOCAL_N_CTX
+    _CFG_LOCAL_TOOLS = ConfigKeys.LOCAL_TOOLS_ENABLED
+
+    # How long cached probe results stay fresh (seconds).
+    _KICAD_CACHE_TTL = 10.0
+    _LOCAL_MODELS_CACHE_TTL = 15.0
 
     def __init__(self):
         """Initialize the backend API."""
@@ -144,7 +269,19 @@ class KiAssistAPI:
         self.secondary_provider_name: str = "gemma4"
         self.secondary_model: str = "gemma4-e2b-q4_k_m"
         self.recent_projects_store = RecentProjectsStore()
-        self._local_model_manager = LocalModelManager()
+        self._engine = EngineManager()
+        self._local_model_manager = LocalModelManager(engine=self._engine)
+        self._local_model_manager.set_preferred_backend(
+            self._get_config().get(self._CFG_LLAMA_BACKEND, "auto")
+        )
+        # Probe caches: (timestamp, value)
+        self._kicad_cache: tuple = (0.0, [])
+        self._local_models_cache: tuple = (0.0, None)
+        self._local_probe_running = False
+        # Model lists fetched from provider APIs (fetch_provider_models),
+        # accepted by model validation alongside the static registry.
+        self._fetched_models: Dict[str, List[Dict[str, str]]] = {}
+        self._shutdown_done = False
         self.current_session_id: Optional[str] = None
         self._current_project_path: Optional[str] = None
         # System prompt builder for injecting project/PCB context
@@ -169,37 +306,12 @@ class KiAssistAPI:
         # Context lifecycle state (RequirementsManager-backed)
         self._requirements_manager: Optional[RequirementsManager] = None
         self._context_lifecycle: Dict[str, Any] = self._default_lifecycle_state()
-        # Streaming state.  All fields below MUST only be read or written
-        # while holding ``_stream_lock`` so the UI never observes a
-        # half-updated snapshot (notably the race that produced the
-        # silent "No response received." bubble).
+        # Streaming state.  ``_stream`` is the most recent stream (running
+        # or finished); each stream gets its own _StreamState so a stream
+        # being cancelled can never touch its successor's buffers.  Guarded
+        # by ``_stream_lock``.
         self._stream_lock = threading.Lock()
-        self._stream_buffer = ""
-        self._stream_thinking_buffer = ""
-        self._stream_in_thinking = False
-        self._stream_done = True
-        self._stream_error = None
-        self._stream_tool_activity: Optional[str] = None  # e.g. "Searching the web…"
-        # Append-only history of tool calls executed during the current
-        # stream.  Each entry is a dict with ``name``, ``arguments``,
-        # ``duration_ms``, ``is_error`` and ``content_summary``.  Cleared
-        # when a new stream starts.
-        self._stream_tool_history: List[Dict[str, Any]] = []
-        # Log entry id for the active LLM call (mirrors llm_logger).
-        # Returned on ``start_stream_message`` and surfaced in every
-        # ``poll_stream`` response so the UI can deep-link the bubble
-        # to its row in the LLM panel.
-        self._stream_log_id: Optional[str] = None
-        # Most recent token usage dict reported by the provider during
-        # the current stream.  Surfaced via ``poll_stream`` so the UI
-        # can show a context-budget chip in real time.
-        self._stream_usage: Dict[str, int] = {}
-        # Provider/model labels for the active stream (echoed back in
-        # ``poll_stream`` so the UI can render a per-message badge even
-        # if the user switches providers mid-flight).
-        self._stream_provider: str = ""
-        self._stream_model: str = ""
-        self._stream_cancel = threading.Event()
+        self._stream: Optional[_StreamState] = None
         # Part import progress (polled by frontend)
         self._import_progress = ""
         # Persistent event loop for async streaming (avoids closing the loop
@@ -212,9 +324,15 @@ class KiAssistAPI:
 
         # Pre-built library index for fast symbol/footprint search
         from .importer.library_index import LibraryIndex
-        self._library_index = LibraryIndex()
-        # Start building the index in the background immediately
-        self._library_index.build_async()
+        self._library_index = LibraryIndex(defer_cache_load=True)
+        # The UI selects a project within moments of starting, which needs
+        # a (project-specific) scan anyway; wait briefly so startup does one
+        # full library scan instead of two.
+        self._index_build_started = False
+        self._index_lock = threading.Lock()
+        self._index_timer = threading.Timer(8.0, self._start_library_index)
+        self._index_timer.daemon = True
+        self._index_timer.start()
 
         # Restore persisted model selections from config
         self._restore_model_selections()
@@ -238,6 +356,17 @@ class KiAssistAPI:
         # Auto-start last Gemma server in background so it's ready by the
         # time the user sends a message.
         self._auto_start_last_server()
+
+    def _start_library_index(self, rebuild: bool = False) -> None:
+        """Start the background library scan (once), or rebuild it."""
+        with self._index_lock:
+            first = not self._index_build_started
+            self._index_build_started = True
+        if first:
+            self._index_timer.cancel()
+            self._library_index.build_async()
+        elif rebuild:
+            self._library_index.rebuild_async()
 
     # ------------------------------------------------------------------
     # Context lifecycle helpers
@@ -277,27 +406,15 @@ class KiAssistAPI:
     # ------------------------------------------------------------------
 
     def _get_config(self) -> Dict[str, Any]:
-        """Load the full ``~/.kiassist/config.json`` dictionary."""
-        try:
-            config_path = self.api_key_store._get_config_path()
-            if config_path.exists():
-                with open(config_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                return data if isinstance(data, dict) else {}
-        except Exception:
-            pass
-        return {}
+        """Load the full ``config.json`` dictionary (see :mod:`config_store`)."""
+        return load_config()
 
     def _save_config_field(self, key: str, value: Any) -> None:
-        """Persist a single key in ``~/.kiassist/config.json``."""
+        """Persist a single key in ``config.json`` (atomic, thread-safe)."""
         try:
-            config_path = self.api_key_store._ensure_config_dir()
-            config = self._get_config()
-            config[key] = value
-            with open(config_path, "w", encoding="utf-8") as f:
-                json.dump(config, f, indent=2)
-        except Exception:
-            logger.warning("Failed to save config key %s", key)
+            update_config({key: value})
+        except OSError:
+            logger.warning("Failed to save config key %s", key, exc_info=True)
 
     def _restore_model_selections(self) -> None:
         """Restore provider/model selections from ``~/.kiassist/config.json``."""
@@ -327,16 +444,26 @@ class KiAssistAPI:
     def _persist_model_selections(self) -> None:
         """Save current provider/model selections to config file."""
         try:
-            config_path = self.api_key_store._ensure_config_dir()
-            config = self._get_config()
-            config[self._CFG_PROVIDER] = self.current_provider_name
-            config[self._CFG_MODEL] = self.current_model
-            config[self._CFG_SECONDARY_PROVIDER] = self.secondary_provider_name
-            config[self._CFG_SECONDARY_MODEL] = self.secondary_model
-            with open(config_path, "w", encoding="utf-8") as f:
-                json.dump(config, f, indent=2)
-        except Exception:
-            logger.warning("Failed to persist model selections")
+            update_config({
+                self._CFG_PROVIDER: self.current_provider_name,
+                self._CFG_MODEL: self.current_model,
+                self._CFG_SECONDARY_PROVIDER: self.secondary_provider_name,
+                self._CFG_SECONDARY_MODEL: self.secondary_model,
+            })
+        except OSError:
+            logger.warning("Failed to persist model selections", exc_info=True)
+
+    # ------------------------------------------------------------------
+    # Local model settings
+    # ------------------------------------------------------------------
+
+    def _local_n_ctx(self) -> Optional[int]:
+        """Configured llama-server context size (None = default, 0 = auto-fit)."""
+        value = self._get_config().get(self._CFG_LOCAL_N_CTX)
+        return value if isinstance(value, int) and value >= 0 else None
+
+    def _local_tools_enabled(self) -> bool:
+        return bool(self._get_config().get(self._CFG_LOCAL_TOOLS, True))
 
     # ------------------------------------------------------------------
     # Provider readiness helpers
@@ -351,10 +478,12 @@ class KiAssistAPI:
                     return "No Gemma model downloaded."
             except Exception as exc:
                 return f"Gemma model manager unavailable: {exc}"
+            if self._engine.find_server_binary() is None:
+                return "The llama.cpp inference engine is not installed."
             return None
         if provider_id == "local":
             try:
-                detected = self.get_local_models()
+                detected = self._cached_local_models(blocking=False)
             except Exception as exc:
                 return f"Local model server unavailable: {exc}"
             if not detected.get("success") or not detected.get("models"):
@@ -393,16 +522,63 @@ class KiAssistAPI:
         # Local models can be discovered at runtime via /v1/models.
         if provider_id == "local":
             try:
-                detected = self.get_local_models()
+                detected = self._cached_local_models()
                 if detected.get("success"):
                     for m in detected.get("models", []):
                         if isinstance(m, dict) and m.get("id"):
                             valid.add(m["id"])
             except Exception:
                 pass
+        elif provider_id == "gemma4":
+            # Any known variant plus GGUFs the user dropped into the models
+            # folder by hand.
+            try:
+                valid.update(m["id"] for m in self._local_model_manager.get_available_models())
+            except Exception:
+                pass
+        # Models discovered through fetch_provider_models().
+        valid.update(m["id"] for m in self._fetched_models.get(provider_id, []) if m.get("id"))
         if model and model in valid:
             return model
+        if provider_id == "gemma4":
+            try:
+                downloaded = self._local_model_manager.get_downloaded_models()
+                if downloaded:
+                    return downloaded[0]["id"]
+            except Exception:
+                pass
         return info.get("default_model")
+
+    def _cached_local_models(self, blocking: bool = True) -> Dict[str, Any]:
+        """:meth:`get_local_models` with a short TTL cache.
+
+        With ``blocking=False`` (used by ``get_providers``, which the UI
+        calls often and waits on) a stale entry is returned immediately and
+        refreshed in the background; before the first probe completes the
+        server is reported as "checking".
+        """
+        stamp, value = self._local_models_cache
+        fresh = value is not None and time.monotonic() - stamp < self._LOCAL_MODELS_CACHE_TTL
+        if fresh:
+            return value
+        if not blocking:
+            if not self._local_probe_running:
+                self._local_probe_running = True
+
+                def _refresh() -> None:
+                    try:
+                        result = self.get_local_models()
+                        self._local_models_cache = (time.monotonic(), result)
+                    finally:
+                        self._local_probe_running = False
+
+                threading.Thread(target=_refresh, daemon=True, name="local-probe").start()
+            return value if value is not None else {
+                "success": False, "models": [], "error": "Checking the local model server\u2026",
+            }
+        value = self.get_local_models()
+        self._local_models_cache = (time.monotonic(), value)
+        return value
 
     def _pick_default_provider(self) -> None:
         """Auto-select a ready provider on first run.
@@ -446,7 +622,7 @@ class KiAssistAPI:
 
         # 3. Local Ollama server reachable
         try:
-            detected = self.get_local_models()
+            detected = self._cached_local_models()
             if detected.get("success") and detected.get("models"):
                 first = detected["models"][0]
                 model_id = first.get("id") if isinstance(first, dict) else None
@@ -561,7 +737,34 @@ class KiAssistAPI:
         Returns:
             List of KiCad instances
         """
-        return detect_kicad_instances()
+        return self._kicad_instances_cached(max_age=0)
+
+    def _kicad_instances_cached(self, max_age: Optional[float] = None) -> List[Dict[str, Any]]:
+        """Return detected KiCad instances, re-probing when older than *max_age*."""
+        max_age = self._KICAD_CACHE_TTL if max_age is None else max_age
+        stamp, value = self._kicad_cache
+        if max_age > 0 and time.monotonic() - stamp < max_age:
+            return value
+        value = detect_kicad_instances()
+        self._kicad_cache = (time.monotonic(), value)
+        return value
+
+    @staticmethod
+    def _normalize_project_path(path: str) -> str:
+        """Canonical project identity: the resolved project *directory*.
+
+        KiCad's IPC reports the project directory while recent-project
+        entries hold the ``.kicad_pro`` path; both must map to the same
+        project so switching between them doesn't reset the session.
+        """
+        p = Path(path).expanduser()
+        if p.suffix == ".kicad_pro" or p.is_file():
+            p = p.parent
+        try:
+            p = p.resolve()
+        except OSError:
+            pass
+        return os.path.normcase(str(p))
 
     # ------------------------------------------------------------------
     # Provider management
@@ -577,6 +780,7 @@ class KiAssistAPI:
         providers = []
         for info in _PROVIDER_REGISTRY:
             entry = dict(info)
+            entry["models"] = list(info["models"])
             if info["id"] == "local":
                 # Local models do not require an API key, so we report
                 # has_key as True to indicate the provider is considered
@@ -591,8 +795,15 @@ class KiAssistAPI:
                 # Include server status so the frontend knows whether the
                 # local inference server is running and which model is loaded.
                 entry["server_status"] = self._local_model_manager.get_server_status()
+                entry["engine_installed"] = self._engine.find_server_binary() is not None
+                entry["models"] = self._gemma_model_choices()
             else:
                 entry["has_key"] = self.api_key_store.has_api_key(info["id"])
+            # Merge models discovered via fetch_provider_models().
+            known = {m["id"] for m in entry["models"]}
+            entry["models"] += [
+                m for m in self._fetched_models.get(info["id"], []) if m["id"] not in known
+            ]
             # Surface a single-source-of-truth readiness flag so the UI
             # can stop juggling has_key / gemmaReady / serverStatus.
             reason = self._provider_ready_reason(info["id"])
@@ -608,15 +819,34 @@ class KiAssistAPI:
             "secondary_model": self.secondary_model,
         }
 
+    def _gemma_model_choices(self) -> List[Dict[str, Any]]:
+        """Model dropdown entries for gemma4: known variants + extra GGUFs."""
+        choices = []
+        try:
+            for m in self._local_model_manager.get_available_models():
+                name = m.get("name", m["id"])
+                if not m.get("downloaded"):
+                    name += " (not downloaded)"
+                choices.append({"id": m["id"], "name": name, "downloaded": bool(m.get("downloaded"))})
+        except Exception:  # noqa: BLE001
+            logger.debug("Could not list Gemma models", exc_info=True)
+        gemma = next(p for p in _PROVIDER_REGISTRY if p["id"] == "gemma4")
+        return choices or [dict(m) for m in gemma["models"]]
+
     def set_provider(self, provider: str, model: str) -> dict:
         """Set the active AI provider and model.
 
         Args:
-            provider: Provider ID (``gemini``, ``claude``, or ``openai``).
-            model: Model shortcut string.  If the model is not in the
-                provider's static registry and not a discovered local
-                model, it is coerced to the provider's ``default_model``
-                and a ``warning`` is returned with the canonical id.
+            provider: Provider ID (``gemini``, ``claude``, ``openai``,
+                ``local`` or ``gemma4``).
+            model: Model id.  If the model is not in the provider's registry,
+                discovered local models or fetched model list, it is coerced
+                to the provider's default and a ``warning`` is returned.
+
+        The provider instance is created *before* the selection is committed,
+        so a provider that fails to initialise leaves the previous selection
+        untouched.  For ``gemma4`` no instance is created here; the local
+        server is warmed up in the background instead of blocking the UI.
 
         Returns:
             Result dictionary with ``success`` flag, the ``provider`` /
@@ -637,41 +867,87 @@ class KiAssistAPI:
             )
             model = canonical
 
+        new_provider: Optional[AIProvider] = None
+        if provider != "gemma4":
+            try:
+                new_provider = self._create_provider(provider, model)
+            except Exception as exc:
+                return {"success": False, "error": str(exc), "provider": provider, "model": model}
+
         self.current_provider_name = provider
         self.current_model = model
-        self.current_provider = None  # force re-creation
+        self.current_provider = new_provider
         self._persist_model_selections()
 
-        try:
-            new_provider = self._create_provider(provider, model)
-            if new_provider:
-                self.current_provider = new_provider
-                result: Dict[str, Any] = {
-                    "success": True,
-                    "provider": provider,
-                    "model": model,
-                }
+        result: Dict[str, Any] = {"success": True, "provider": provider, "model": model}
+        if provider == "gemma4":
+            reason = self._provider_ready_reason("gemma4")
+            if reason:
+                result["warning"] = coerced_warning or reason
+            else:
+                self._warm_start_gemma(model)
+                result["loading"] = True
                 if coerced_warning:
                     result["warning"] = coerced_warning
-                return result
+        elif new_provider is None and provider != "local":
+            result["warning"] = coerced_warning or (
+                f"No API key configured for {provider}. Please add one via Settings."
+            )
+        elif coerced_warning:
+            result["warning"] = coerced_warning
+        return result
+
+    def _warm_start_gemma(self, model: str) -> None:
+        """Start the llama-server for *model* in the background (no-op if running)."""
+        status = self._local_model_manager.get_server_status()
+        if status.get("running") and status.get("model_id") == model:
+            return
+        if status.get("state") == "starting" and status.get("starting_model_id") == model:
+            return
+
+        def _start() -> None:
+            result = self._local_model_manager.start_server(model, n_ctx=self._local_n_ctx())
+            if result.get("success"):
+                self._save_config_field(self._CFG_LAST_GEMMA_MODEL, model)
             else:
-                return {
-                    "success": True,
-                    "provider": provider,
-                    "model": model,
-                    "warning": coerced_warning or (
-                        f"No API key configured for {provider}. "
-                        "Please add one via Settings."
-                    ),
-                }
-        except Exception as exc:
-            return {"success": False, "error": str(exc)}
+                logger.warning("Gemma warm start failed: %s", result.get("error"))
+
+        threading.Thread(target=_start, daemon=True, name="gemma-warm-start").start()
+
+    def _gemma_provider(self, model: str, allow_start: bool = True,
+                        accept_running: bool = False) -> AIProvider:
+        """Return a provider bound to the llama-server serving *model*.
+
+        Starts (or switches) the server when needed and *allow_start*.  With
+        *accept_running*, any model already being served is used as-is —
+        background tasks use this so they don't evict the chat model.
+        """
+        mgr = self._local_model_manager
+        status = mgr.get_server_status()
+        if accept_running and status.get("running"):
+            model = status.get("model_id") or model
+        if not (status.get("running") and status.get("model_id") == model):
+            if not allow_start:
+                raise RuntimeError("The local model server is not running.")
+            started = mgr.start_server(model, n_ctx=self._local_n_ctx())
+            if not started.get("success"):
+                raise RuntimeError(started.get("error") or "Failed to start the local model server.")
+            self._save_config_field(self._CFG_LAST_GEMMA_MODEL, model)
+            status = mgr.get_server_status()
+        from .ai.ollama import OllamaProvider  # needs the openai package
+        return OllamaProvider(
+            model=model,
+            base_url=status["url"],
+            context_window=status.get("n_ctx"),
+            supports_tools=self._local_tools_enabled(),
+        )
 
     def _create_provider(self, provider_name: str, model: str) -> Optional[AIProvider]:
         """Instantiate and return an :class:`AIProvider` for *provider_name*.
 
         Returns ``None`` when no API key is available for cloud providers.
-        Local providers always return an instance (they require no API key).
+        For ``gemma4`` this starts (or switches) the local llama-server when
+        needed, which can take a while — never call it on the UI thread.
         """
         if provider_name == "local":
             base_url = self._get_local_base_url()
@@ -685,29 +961,8 @@ class KiAssistAPI:
                 ) from exc
 
         if provider_name == "gemma4":
-            # Gemma 4 uses the local llama-cpp-python server managed by
-            # LocalModelManager.  If the server is running, connect to it;
-            # otherwise auto-start it with the requested model.
-            status = self._local_model_manager.get_server_status()
-            if not status["running"]:
-                start_result = self._local_model_manager.start_server(model)
-                if not start_result.get("success"):
-                    # If the port is already in use (orphan server from a
-                    # previous session), try to connect to it anyway.
-                    err = start_result.get("error", "")
-                    if "already in use" in err:
-                        logger.info(
-                            "Port in use but manager unaware; adopting existing server."
-                        )
-                    else:
-                        raise RuntimeError(
-                            err or "Failed to start Gemma 4 server."
-                        )
-                status = self._local_model_manager.get_server_status()
-            base_url = status["url"] or f"http://127.0.0.1:{status['port']}/v1"
             try:
-                from .ai.ollama import OllamaProvider  # optional dep
-                return OllamaProvider(model=model, base_url=base_url)
+                return self._gemma_provider(model)
             except ImportError as exc:
                 raise ImportError(
                     "The 'openai' package is required to use Gemma 4 local models. "
@@ -759,7 +1014,7 @@ class KiAssistAPI:
 
         1. ``LOCAL_BASE_URL`` environment variable.
         2. In-memory cache (populated by :meth:`set_local_base_url`).
-        3. ``~/.kiassist/config.json`` (``local_base_url`` field).
+        3. ``config.json`` (``local_base_url`` field).
 
         Falls back to the Ollama default ``http://localhost:11434/v1`` when
         none of the above sources yield a value.
@@ -775,9 +1030,13 @@ class KiAssistAPI:
         """Return the current provider, creating or updating it as needed.
 
         When *model* differs from ``current_model`` a temporary provider for
-        that model is returned without persisting the change.
+        that model is returned without persisting the change.  ``gemma4``
+        providers are rebuilt on every call because the server's port and
+        context size can change between calls (restart, model switch).
         """
         effective_model = model if model is not None else self.current_model
+        if self.current_provider_name == "gemma4":
+            return self._create_provider("gemma4", effective_model)
         # Reuse cached provider when nothing changed
         if self.current_provider and effective_model == self.current_model:
             return self.current_provider
@@ -793,8 +1052,16 @@ class KiAssistAPI:
         The secondary provider is intended for low-priority background work
         (project-context synthesis, summarisation, classification) where the
         cost / latency of the primary model would be wasteful.  Falls back
-        to the primary provider when no secondary is configured.
+        to the primary provider when no secondary is configured.  A local
+        Gemma secondary reuses whatever model the server already has loaded
+        rather than evicting the chat model.
         """
+        if self.secondary_provider_name == "gemma4":
+            try:
+                return self._gemma_provider(self.secondary_model, accept_running=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Failed to create secondary Gemma provider: %s", exc)
+                return None
         if self.secondary_provider is not None:
             return self.secondary_provider
         try:
@@ -876,9 +1143,10 @@ class KiAssistAPI:
         """
         dynamic_parts: List[str] = []
 
-        # Add KiCad instance info if available
+        # Add KiCad instance info if available (cached: probing KiCad over
+        # IPC costs several round-trips per instance).
         try:
-            instances = detect_kicad_instances()
+            instances = self._kicad_instances_cached()
             if instances:
                 editor_lines = []
                 for inst in instances:
@@ -1063,89 +1331,81 @@ class KiAssistAPI:
         store: "ConversationStore",
         session_id: str,
         ctx_mgr: Optional["ContextWindowManager"] = None,
+        reserve_tokens: int = 0,
     ) -> List[AIMessage]:
-        """Build the full message list from conversation history in the session store.
+        """Build the message list for the model from the session history.
 
-        The caller should already have persisted the latest user message before
-        calling this method—it will be included in the loaded messages.
-        Returns the full structured history (including assistant tool_calls and
-        tool result messages) so the agent retains its working memory across
-        turns.
+        The caller should already have persisted the latest user message.
+        Returns the structured history (assistant tool calls and tool
+        results included) so the agent keeps its working memory.
 
-        When *ctx_mgr* is provided, persisted ``token_count`` values from the
-        history file drive smarter trimming: the oldest *tool* messages with
-        the highest token cost are dropped first (instead of a naïve oldest-N
-        slice), and the trim only fires once the budget is exceeded.  When
-        *ctx_mgr* is ``None``, falls back to a hard cap of the last
-        ``MAX_HISTORY_TURNS`` turns.
-
-        Args:
-            store: The conversation store instance.
-            session_id: Current session ID.
-            ctx_mgr: Optional :class:`ContextWindowManager` for token-aware trimming.
-
-        Returns:
-            Ordered list of :class:`AIMessage` for the AI provider.
+        * ``ui_only`` entries (error cards, notes) are skipped.
+        * Tool calls and their results are kept or dropped as a unit and
+          any orphans are removed (see :func:`_sanitize_tool_pairs`).
+        * With *ctx_mgr*, the oldest tool exchanges — then the oldest turns
+          — are dropped until the history fits the context budget, which is
+          the provider window times ``summarize_threshold`` minus
+          *reserve_tokens* (system prompt + tool schemas).
+        * A hard cap of ``MAX_HISTORY_TURNS`` messages always applies, and
+          the history always starts at a user message.
         """
         history: List[AIMessage] = []
-        # Parallel list of per-message token counts (0 when unknown).
-        token_counts: List[int] = []
+        # Token cost per message (by identity): the larger of the persisted
+        # provider count and a size estimate.
+        cost: Dict[int, int] = {}
         try:
-            # Load raw entries so we can read the persisted token_count.
             from .context.history import _entry_to_message  # type: ignore
-            entries = [
-                e for e in store._iter_entries()  # noqa: SLF001
-                if e.get("session_id") == session_id
-            ]
-            for entry in entries:
+            for entry in store.load_session_entries(session_id):
+                if entry.get("ui_only"):
+                    continue
                 msg = _entry_to_message(entry)
                 if msg.role in ("user", "assistant") and not msg.content and not msg.tool_calls:
                     continue
+                if msg.role == "tool" and not msg.tool_results:
+                    continue
                 history.append(msg)
-                token_counts.append(int(entry.get("token_count", 0) or 0))
+                cost[id(msg)] = max(int(entry.get("token_count", 0) or 0), _estimate_tokens(msg))
         except Exception as exc:
             logger.debug("Failed to load session history: %s", exc)
 
+        def _cost(m: AIMessage) -> int:
+            return cost.get(id(m)) or _estimate_tokens(m)
+
+        history = _sanitize_tool_pairs(history)
         if not history:
             return history
 
-        # Token-aware trim path.  We drop oldest *tool* messages with the
-        # highest token counts first, since they are usually cheap to
-        # regenerate and the most context-bloating part of the history.
         if ctx_mgr is not None:
-            budget = int(ctx_mgr.context_window * ctx_mgr.summarize_threshold)
-            total = sum(token_counts)
-            if total > budget:
-                # Build (idx, tokens) pairs for tool turns only, sorted by
-                # tokens descending then by index ascending (oldest first).
-                tool_idx = sorted(
-                    (
-                        (i, token_counts[i])
-                        for i, m in enumerate(history)
-                        if m.role == "tool" and token_counts[i] > 0
-                    ),
-                    key=lambda p: (-p[1], p[0]),
-                )
-                drop: set = set()
-                for idx, tokens in tool_idx:
-                    if total <= budget:
-                        break
-                    drop.add(idx)
-                    total -= tokens
-                if drop:
-                    history = [m for i, m in enumerate(history) if i not in drop]
+            budget = int(ctx_mgr.context_window * ctx_mgr.summarize_threshold) - reserve_tokens
+            budget = max(budget, 1024)
+            total = sum(_cost(m) for m in history)
+            while total > budget and len(history) > 1:
+                # Drop tool exchanges (call + results, as a unit) first,
+                # largest first — tool output is the bulkiest and the
+                # cheapest to regenerate.
+                exchanges = [
+                    (i, _cost(history[i]) + _cost(history[i + 1]))
+                    for i in range(len(history) - 1)
+                    if history[i].role == "assistant" and history[i].tool_calls
+                    and history[i + 1].role == "tool"
+                ]
+                if exchanges:
+                    idx, _size = max(exchanges, key=lambda e: (e[1], -e[0]))
+                    dropped = history[idx:idx + 2]
+                    del history[idx:idx + 2]
+                else:
+                    # Otherwise drop the oldest turn, never the last message.
+                    dropped = [history.pop(0)]
+                total -= sum(_cost(m) for m in dropped)
 
-        # Fallback hard cap: keep the most recent N turns.  Always applied
-        # as a defence-in-depth even when ctx_mgr trimmed above.
         MAX_HISTORY_TURNS = 40
         if len(history) > MAX_HISTORY_TURNS:
             history = history[-MAX_HISTORY_TURNS:]
-            # If the trimmed window starts with an orphaned tool message,
-            # drop it so the conversation begins on a clean boundary.
-            while history and history[0].role == "tool":
-                history = history[1:]
-
-        return history
+        # Start on a clean boundary: providers expect the first message to
+        # come from the user.
+        while history and history[0].role != "user":
+            history = history[1:]
+        return _sanitize_tool_pairs(history)
 
     # ------------------------------------------------------------------
     # Secondary (lightweight) model management
@@ -1199,35 +1459,30 @@ class KiAssistAPI:
             )
             model = canonical
 
+        new_provider: Optional[AIProvider] = None
+        if provider != "gemma4":
+            try:
+                new_provider = self._create_provider(provider, model)
+            except Exception as exc:
+                return {"success": False, "error": str(exc)}
+
         self.secondary_provider_name = provider
         self.secondary_model = model
-        self.secondary_provider = None  # force re-creation on next use
+        self.secondary_provider = new_provider
         self._persist_model_selections()
 
-        try:
-            new_provider = self._create_provider(provider, model)
-            if new_provider:
-                self.secondary_provider = new_provider
-                result: Dict[str, Any] = {
-                    "success": True,
-                    "provider": provider,
-                    "model": model,
-                }
-                if coerced_warning:
-                    result["warning"] = coerced_warning
-                return result
-            else:
-                return {
-                    "success": True,
-                    "provider": provider,
-                    "model": model,
-                    "warning": coerced_warning or (
-                        f"No API key configured for {provider}. "
-                        "Please add one via Settings."
-                    ),
-                }
-        except Exception as exc:
-            return {"success": False, "error": str(exc)}
+        result: Dict[str, Any] = {"success": True, "provider": provider, "model": model}
+        if provider == "gemma4":
+            reason = self._provider_ready_reason("gemma4")
+            if reason or coerced_warning:
+                result["warning"] = coerced_warning or reason
+        elif new_provider is None and provider != "local":
+            result["warning"] = coerced_warning or (
+                f"No API key configured for {provider}. Please add one via Settings."
+            )
+        elif coerced_warning:
+            result["warning"] = coerced_warning
+        return result
 
     # ------------------------------------------------------------------
     # Local model management
@@ -1254,6 +1509,7 @@ class KiAssistAPI:
         try:
             success, warning = self.api_key_store.set_api_key(base_url, "local")
             # Invalidate cached local provider so the new URL is used next time
+            self._local_models_cache = (0.0, None)
             if self.current_provider_name == "local":
                 self.current_provider = None
             if self.secondary_provider_name == "local":
@@ -1284,6 +1540,31 @@ class KiAssistAPI:
 
         base_url = self._get_local_base_url()
         root_url = base_url.rstrip("/")
+
+        # Quick TCP check first: on Windows a refused connection to
+        # "localhost" stalls for seconds (IPv6 then IPv4, with retries),
+        # and there are two HTTP probes below.
+        try:
+            import socket
+            from urllib.parse import urlparse
+
+            parsed = urlparse(root_url)
+            host = parsed.hostname or "127.0.0.1"
+            if host == "localhost":
+                host = "127.0.0.1"
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            socket.create_connection((host, port), timeout=0.5).close()
+        except OSError as exc:
+            return {
+                "success": False,
+                "error": (
+                    f"Could not reach local model server at {base_url}: {exc}. "
+                    "Make sure Ollama or LM Studio is running."
+                ),
+                "models": [],
+                "base_url": base_url,
+            }
+
         # Ensure the /v1 suffix is present for the OpenAI-compat endpoint
         if not root_url.endswith("/v1"):
             v1_url = root_url + "/v1"
@@ -1412,47 +1693,147 @@ class KiAssistAPI:
     def start_gemma_server(
         self,
         model_id: str,
-        n_ctx: int = 16384,
-        n_gpu_layers: int = -1,
+        n_ctx: Optional[int] = None,
+        n_gpu_layers: Optional[int] = None,
+        wait: bool = False,
     ) -> Dict[str, Any]:
-        """Start the local Gemma 4 inference server.
+        """Start the local llama-server for *model_id*.
 
-        Launches a ``llama-cpp-python`` server to serve the requested model
-        on ``http://127.0.0.1:{port}/v1``.
+        By default the server starts in the background and this returns
+        immediately; poll :meth:`get_gemma_server_status` (``state`` is
+        ``"starting"`` until the model is loaded, and ``last_error`` explains
+        a failure).  Pass ``wait=True`` to block until ready.
 
         Args:
             model_id: Variant ID of the downloaded model to serve.
-            n_ctx: Context window size in tokens (default 16384).
-            n_gpu_layers: GPU layers to offload (-1 = all available).
-
-        Returns:
-            Result dictionary with ``url`` on success.
+            n_ctx: Context size; ``None`` uses the configured setting.
+            n_gpu_layers: GPU layers to offload; ``None`` lets llama.cpp fit.
+            wait: Block until the server is ready (or failed).
         """
-        try:
-            result = self._local_model_manager.start_server(
-                model_id, n_ctx=n_ctx, n_gpu_layers=n_gpu_layers
-            )
+        if n_ctx is None:
+            n_ctx = self._local_n_ctx()
+        if n_gpu_layers is not None and n_gpu_layers < 0:
+            n_gpu_layers = None
+        mgr = self._local_model_manager
+
+        def _start() -> Dict[str, Any]:
+            try:
+                result = mgr.start_server(model_id, n_ctx=n_ctx, n_gpu_layers=n_gpu_layers)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("start_gemma_server failed")
+                result = {"success": False, "error": str(exc)}
             if result.get("success"):
                 self._save_config_field(self._CFG_LAST_GEMMA_MODEL, model_id)
             return result
-        except Exception as exc:
-            return {"success": False, "error": str(exc)}
+
+        if wait:
+            return _start()
+        # Fail fast on problems that don't need a model load to detect.
+        if not mgr._find_variant(model_id):
+            return {"success": False, "error": f"Unknown model: {model_id}"}
+        if self._engine.find_server_binary() is None:
+            return {
+                "success": False,
+                "code": "engine_missing",
+                "error": "The llama.cpp inference engine is not installed.",
+            }
+        threading.Thread(target=_start, daemon=True, name="gemma-start").start()
+        return {"success": True, "starting": True, "model_id": model_id}
 
     def stop_gemma_server(self) -> Dict[str, Any]:
-        """Stop the local Gemma 4 inference server.
-
-        Returns:
-            Result dictionary.
-        """
+        """Stop the local llama-server (including one adopted from a previous run)."""
         return self._local_model_manager.stop_server()
 
     def get_gemma_server_status(self) -> Dict[str, Any]:
-        """Check whether the local Gemma 4 inference server is running.
+        """Return the llama-server status.
 
-        Returns:
-            Dictionary with ``running`` (bool), ``url``, ``model_id``, ``port``.
+        Keys: ``running``, ``state`` (``stopped``/``starting``/``running``),
+        ``url``, ``model_id``, ``starting_model_id``, ``port``, ``n_ctx``,
+        ``adopted``, ``last_error`` and ``stray`` (a foreign process on the
+        default port).
         """
         return self._local_model_manager.get_server_status()
+
+    def stop_stray_server(self) -> Dict[str, Any]:
+        """Kill the foreign process occupying the default llama-server port.
+
+        Only called after the user confirms in the UI — typically a server
+        orphaned by an older KiAssist version.
+        """
+        return self._local_model_manager.stop_stray_server()
+
+    # ------------------------------------------------------------------
+    # llama.cpp engine (llama-server binary) management
+    # ------------------------------------------------------------------
+
+    def get_llama_engine_status(self) -> Dict[str, Any]:
+        """Describe the installed llama.cpp engine, GPU and install progress."""
+        try:
+            backend = self._get_config().get(self._CFG_LLAMA_BACKEND, "auto")
+            return {"success": True, **self._engine.status(backend)}
+        except Exception as exc:  # noqa: BLE001
+            return {"success": False, "error": str(exc)}
+
+    def install_llama_engine(self, backend: Optional[str] = None) -> Dict[str, Any]:
+        """Download and install llama-server in the background.
+
+        Args:
+            backend: ``auto``, ``cpu``, ``vulkan``, ``cuda`` or ``metal``;
+                ``None`` uses the saved preference.  The choice is saved.
+        """
+        if backend:
+            self._save_config_field(self._CFG_LLAMA_BACKEND, backend)
+        backend = backend or self._get_config().get(self._CFG_LLAMA_BACKEND, "auto")
+        result = self._engine.install(backend)
+        if result.get("success"):
+            self._local_model_manager.set_preferred_backend(result["backend"])
+        return result
+
+    def get_llama_engine_install_progress(self) -> Dict[str, Any]:
+        return self._engine.get_install_progress()
+
+    def cancel_llama_engine_install(self) -> Dict[str, Any]:
+        return self._engine.cancel_install()
+
+    def get_local_model_settings(self) -> Dict[str, Any]:
+        """Return settings for the built-in local model server."""
+        return {
+            "success": True,
+            "backend": self._get_config().get(self._CFG_LLAMA_BACKEND, "auto"),
+            "n_ctx": self._local_n_ctx(),
+            "tools_enabled": self._local_tools_enabled(),
+        }
+
+    def set_local_model_settings(
+        self,
+        backend: Optional[str] = None,
+        n_ctx: Optional[int] = None,
+        tools_enabled: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Update local model settings.
+
+        Args:
+            backend: Preferred engine backend (takes effect on next start).
+            n_ctx: Context size; ``0`` = let llama.cpp fit it to memory,
+                a negative value resets to the default.  Restart the server
+                to apply.
+            tools_enabled: Offer MCP tools to local models.
+        """
+        updates: Dict[str, Any] = {}
+        if backend is not None:
+            if backend not in ("auto", "cpu", "vulkan", "cuda", "metal"):
+                return {"success": False, "error": f"Unknown backend: {backend}"}
+            updates[self._CFG_LLAMA_BACKEND] = backend
+            self._local_model_manager.set_preferred_backend(backend)
+        if n_ctx is not None:
+            updates[self._CFG_LOCAL_N_CTX] = None if n_ctx < 0 else int(n_ctx)
+        if tools_enabled is not None:
+            updates[self._CFG_LOCAL_TOOLS] = bool(tools_enabled)
+        try:
+            update_config(updates)
+        except OSError as exc:
+            return {"success": False, "error": str(exc)}
+        return self.get_local_model_settings()
 
     # ------------------------------------------------------------------
     # API key management
@@ -1521,12 +1902,12 @@ class KiAssistAPI:
             success, warning = self.api_key_store.set_api_key(api_key, target)
             logger.debug("set_api_key result: success=%s, warning=%r", success, warning)
 
-            # Refresh active provider if this key belongs to the current provider
+            # Drop cached providers built with the old key; they are
+            # recreated lazily on next use.
             if target == self.current_provider_name:
-                self.current_provider = None  # force re-creation on next use
-                new_provider = self._create_provider(target, self.current_model)
-                if new_provider:
-                    self.current_provider = new_provider
+                self.current_provider = None
+            if target == self.secondary_provider_name:
+                self.secondary_provider = None
 
             result: Dict[str, Any] = {"success": success}
             if warning:
@@ -1712,436 +2093,568 @@ class KiAssistAPI:
         except (TypeError, ValueError):
             return str(result), is_error
 
-    def start_stream_message(self, message: str, model: Optional[str] = None, raw_mode: bool = False) -> dict:
-        """Start streaming a response from the active AI provider in a background thread.
+    # Cap on persisted/streamed reasoning text (append-only; see
+    # _append_thinking).
+    _MAX_TOOL_ROUNDS = 20
 
-        The user prompt is persisted immediately; the final assembled assistant
-        response is persisted in the background thread once streaming completes.
-        The full conversation history from the current session is sent to the
-        AI provider so it has context from prior turns, along with a system
-        prompt containing project/PCB environment information.
+    def start_stream_message(
+        self,
+        message: str,
+        model: Optional[str] = None,
+        raw_mode: bool = False,
+        replace_from_id: Optional[str] = None,
+    ) -> dict:
+        """Start streaming a response in the background.
 
-        When the provider supports tool calling, the full set of MCP tools
-        (filtered by the active focused agent — see :meth:`set_focused_agent`)
-        is forwarded to the model.  Tool calls emitted by the model are
-        executed via :func:`kiassist_utils.mcp_server.in_process_call`.
+        Returns quickly: the provider is prepared (including starting a
+        local model server), the prompt is built and the model is streamed
+        on a worker thread.  Poll :meth:`poll_stream` for progress.
 
-        When *raw_mode* is ``True``, only the user message is sent to the
-        provider—no system prompt, history, or tools.
+        Only one stream runs at a time; a second call while a stream is
+        active returns ``code="busy"`` (use :meth:`steer_stream` to
+        interrupt, or :meth:`cancel_stream`).
 
         Args:
-            message: The message to send.
+            message: The user message.
             model: Optional model override.
-            raw_mode: If ``True``, send only the bare user message with no
-                context, system prompt, or conversation history.
+            raw_mode: Send only the bare message (no system prompt, history
+                or tools).
+            replace_from_id: History entry id to rewind to before sending —
+                that entry and everything after it are deleted.  Used by
+                regenerate / edit / retry so the model never sees the
+                superseded turns.
 
         Returns:
-            ``{"success": True}`` on successful start, or an error dict.
+            ``{"success", "stream_id", "session_id", "user_message_id",
+            "provider", "model"}`` or an error dict.
         """
+        provider_name = self.current_provider_name
+        effective_model = model or self.current_model
+        base = {"provider": provider_name, "model": effective_model}
+
+        # Cheap readiness checks only; anything slow happens on the worker.
+        provider: Optional[AIProvider] = None
         try:
-            provider = self._get_or_create_provider(model)
-            if not provider:
+            if provider_name == "gemma4":
+                reason = self._provider_ready_reason("gemma4")
+                if reason:
+                    return {"success": False, "error": reason, **base}
+            elif provider_name != "local":
+                provider = self._get_or_create_provider(model)
+                if not provider:
+                    return {
+                        "success": False,
+                        "error": "No AI provider configured. Please add an API key via Settings.",
+                        **base,
+                    }
+        except Exception as exc:
+            return {"success": False, "error": f"Stream error: {exc}", **base}
+
+        state = _StreamState(
+            stream_id=uuid.uuid4().hex,
+            session_id="",
+            provider=provider_name,
+            model=effective_model,
+        )
+        with self._stream_lock:
+            active = self._stream
+            if active is not None and not active.done:
                 return {
                     "success": False,
-                    "error": "No AI provider configured. Please add an API key via Settings.",
+                    "code": "busy",
+                    "error": "A response is already being generated. Stop it first.",
+                    **base,
                 }
+            self._stream = state
 
-            # Persist the user message immediately
+        try:
             store = self._get_session_store()
             if not self.current_session_id:
                 self.current_session_id = store.new_session()
-            session_id = self.current_session_id
-            store.append(session_id, AIMessage(role="user", content=message))
-
-            self._stream_cancel.clear()
+            state.session_id = self.current_session_id
+            if replace_from_id:
+                store.truncate_from(state.session_id, replace_from_id)
+            state.user_entry_id = store.append(
+                state.session_id, AIMessage(role="user", content=message),
+            )
+        except Exception as exc:
             with self._stream_lock:
-                self._stream_buffer = ""
-                self._stream_thinking_buffer = ""
-                self._stream_in_thinking = False
-                self._stream_done = False
-                self._stream_error = None
-                self._stream_tool_activity = None
-                self._stream_tool_history = []
-                self._stream_usage = {}
-                self._stream_provider = self.current_provider_name
-                self._stream_model = model or self.current_model
-                self._stream_log_id = None
+                state.error = f"Could not save the message: {exc}"
+                state.done = True
+            return {"success": False, "error": state.error, **base}
+
+        thread = threading.Thread(
+            target=self._stream_worker,
+            args=(state, message, raw_mode, provider, store),
+            daemon=True,
+            name="chat-stream",
+        )
+        state.thread = thread
+        thread.start()
+        return {
+            "success": True,
+            "stream_id": state.stream_id,
+            "session_id": state.session_id,
+            "user_message_id": state.user_entry_id,
+            "log_id": None,
+            **base,
+        }
+
+    def _stream_worker(
+        self,
+        state: _StreamState,
+        message: str,
+        raw_mode: bool,
+        provider: Optional[AIProvider],
+        store: "ConversationStore",
+    ) -> None:
+        """Prepare the request, run the async stream, then finalise."""
+        final_round_text = ""
+        last_usage: Dict[str, int] = {}
+        log_id: Optional[str] = None
+        try:
+            if provider is None:
+                if state.provider == "gemma4":
+                    status = self._local_model_manager.get_server_status()
+                    if not (status.get("running") and status.get("model_id") == state.model):
+                        with self._stream_lock:
+                            state.tool_activity = "Loading local model\u2026"
+                provider = self._get_or_create_provider(state.model if state.model != self.current_model else None)
+                if provider is None:
+                    raise RuntimeError("No AI provider configured.")
+                with self._stream_lock:
+                    state.tool_activity = None
+            if state.cancel.is_set():
+                return
+
+            try:
+                state.context_window = int(provider.get_context_window() or 0)
+            except Exception:
+                state.context_window = 0
 
             if raw_mode:
-                # Raw mode: send only the bare user message, no history or system prompt
                 msgs = [AIMessage(role="user", content=message)]
                 system_prompt = None
+                use_tools = False
+                tool_schemas = None
             else:
-                # Build full conversation history (the new user message is
-                # already persisted above and will be included).  The
-                # ContextWindowManager (when available) drives smarter
-                # token-aware trimming inside _build_conversation_messages.
+                system_prompt = self._build_system_prompt()
+                try:
+                    use_tools = bool(provider.supports_tool_calling())
+                except Exception:
+                    use_tools = False
+                tool_schemas = self._get_mcp_tool_schemas(self._focused_agent) if use_tools else None
+                if not tool_schemas:
+                    use_tools, tool_schemas = False, None
+
+                # Budget check: the system prompt + tool schemas must leave
+                # room for the conversation.  Tools are dropped (with a
+                # visible notice) before giving up.
+                overhead_sys = len(system_prompt or "") // 4
+                overhead_tools = sum(len(json.dumps(t)) for t in (tool_schemas or [])) // 4
+                window = state.context_window
+                if window:
+                    if overhead_sys > int(window * 0.85):
+                        raise RuntimeError(
+                            f"The system prompt needs ~{overhead_sys:,} tokens but the model's "
+                            f"context window is only {window:,} tokens. Increase the context "
+                            "size in Settings \u2192 Local models, or use a larger model."
+                        )
+                    if use_tools and overhead_sys + overhead_tools > int(window * 0.6):
+                        use_tools, tool_schemas, overhead_tools = False, None, 0
+                        with self._stream_lock:
+                            state.tool_history.append({
+                                "name": "tools_disabled",
+                                "label": "Tools disabled for this message",
+                                "arguments": {},
+                                "duration_ms": 0,
+                                "is_error": True,
+                                "content_summary": (
+                                    f"The tool list (~{overhead_sys + overhead_tools:,} tokens with "
+                                    f"the system prompt) does not fit the {window:,}-token context. "
+                                    "Increase the context size in Settings, focus an agent to "
+                                    "narrow the tools, or use a larger model."
+                                ),
+                            })
+
                 ctx_mgr_for_history = self._get_context_window_manager(provider)
                 msgs = self._build_conversation_messages(
-                    store, session_id, ctx_mgr=ctx_mgr_for_history,
+                    store, state.session_id, ctx_mgr=ctx_mgr_for_history,
+                    reserve_tokens=overhead_sys + overhead_tools,
                 )
-                system_prompt = self._build_system_prompt()
-            cancel_event = self._stream_cancel
-
-            # Determine whether to offer MCP tools to the model.  We test
-            # supports_tool_calling() defensively because the test suite
-            # uses fakes that may not implement it.
-            try:
-                use_tools = (
-                    not raw_mode
-                    and bool(provider.supports_tool_calling())
-                )
-            except Exception:
-                use_tools = False
-            if use_tools:
-                tool_schemas = self._get_mcp_tool_schemas(self._focused_agent)
-                if not tool_schemas:
-                    use_tools = False
-                    tool_schemas = None
-            else:
-                tool_schemas = None
 
             log_id = llm_logger.start(
-                provider=self.current_provider_name,
-                model=model or self.current_model,
+                provider=state.provider,
+                model=state.model,
                 messages=msgs,
                 system_prompt=system_prompt,
                 is_stream=True,
             )
             with self._stream_lock:
-                self._stream_log_id = log_id
+                state.log_id = log_id
 
-            # Cache the system prompt + tool list actually sent so the
-            # "Diff Project Context vs LLM Context" view in the right
-            # panel can show what the model saw on the most recent turn.
+            # Cache what the model actually saw for the "context sent" view.
             self._last_system_prompt = system_prompt or ""
-            self._last_tool_names = (
-                [s.get("name", "") for s in (tool_schemas or [])]
-                if use_tools else []
+            self._last_tool_names = [t.get("name", "") for t in (tool_schemas or [])]
+
+            future = asyncio.run_coroutine_threadsafe(
+                self._stream_async(
+                    state, provider, msgs, system_prompt, tool_schemas, use_tools, store,
+                ),
+                self._async_loop,
+            )
+            final_round_text, last_usage = future.result()
+        except Exception as exc:  # noqa: BLE001 - reported to the UI
+            logger.warning("Stream failed: %s", exc, exc_info=True)
+            with self._stream_lock:
+                state.error = str(exc)
+        finally:
+            self._finalize_stream(state, store, final_round_text, last_usage, log_id)
+
+    async def _stream_async(
+        self,
+        state: _StreamState,
+        provider: AIProvider,
+        msgs: List[AIMessage],
+        system_prompt: Optional[str],
+        tool_schemas: Optional[List[Dict[str, Any]]],
+        use_tools: bool,
+        store: "ConversationStore",
+    ) -> tuple:
+        """Stream model output, running tool rounds, until the model is done.
+
+        Returns ``(final_round_text, last_usage)``.
+        """
+        from .ai.base import AIToolResult
+
+        ctx_mgr = self._get_context_window_manager(provider)
+        last_usage: Dict[str, int] = {}
+        tool_round = 0
+        text_this_round = ""
+        while True:
+            accumulated_tool_calls: List[Any] = []
+            text_this_round = ""
+            saw_thinking = False
+            if tool_round:
+                # Keep earlier rounds visible; separate the next round.
+                with self._stream_lock:
+                    if state.buffer and not state.buffer.endswith("\n\n"):
+                        state.buffer += "\n\n"
+            stream = provider.chat_stream(msgs, tools=tool_schemas, system_prompt=system_prompt)
+            async for chunk in _iterate_with_cancel(stream, state.cancel):
+                if getattr(chunk, "thinking", ""):
+                    saw_thinking = True
+                    with self._stream_lock:
+                        self._append_thinking(state, chunk.thinking)
+                if chunk.text:
+                    text_this_round += chunk.text
+                    with self._stream_lock:
+                        self._process_stream_chunk(state, chunk.text)
+                if chunk.tool_calls:
+                    accumulated_tool_calls = chunk.tool_calls
+                if chunk.usage:
+                    last_usage = chunk.usage
+                    with self._stream_lock:
+                        state.usage = dict(last_usage)
+
+            if state.cancel.is_set():
+                break
+
+            if not text_this_round and not accumulated_tool_calls and not saw_thinking:
+                if tool_round == 0:
+                    # The provider closed the stream without producing
+                    # anything; explain why instead of an empty bubble.
+                    raise RuntimeError(self._diagnose_empty_stream(state.provider))
+                break  # model finished after tool calls without more text
+
+            if not accumulated_tool_calls or not use_tools:
+                break
+
+            tool_round += 1
+            if tool_round > self._MAX_TOOL_ROUNDS:
+                logger.warning("Exceeded max tool rounds (%d); stopping.", self._MAX_TOOL_ROUNDS)
+                with self._stream_lock:
+                    state.buffer += (
+                        f"\n\n_Stopped after {self._MAX_TOOL_ROUNDS} tool rounds. "
+                        "Ask me to continue if the task is not finished._"
+                    )
+                break
+
+            assistant_msg = AIMessage(
+                role="assistant", content=text_this_round, tool_calls=accumulated_tool_calls,
+            )
+            msgs.append(assistant_msg)
+            try:
+                store.append(state.session_id, assistant_msg)
+            except Exception as persist_exc:
+                logger.debug("Failed to persist assistant tool-call turn: %s", persist_exc)
+
+            tool_results = []
+            for tc in accumulated_tool_calls:
+                if state.cancel.is_set():
+                    # Answer every call so the history stays well-formed.
+                    tool_results.append(AIToolResult(
+                        tool_call_id=tc.id, content="Cancelled by the user.", is_error=True,
+                    ))
+                    continue
+                activity_label = self._TOOL_ACTIVITY_LABELS.get(tc.name, f"Running {tc.name}\u2026")
+                with self._stream_lock:
+                    state.tool_activity = activity_label
+                logger.info("Dispatching MCP tool: %s(%s)", tc.name, tc.arguments)
+                tool_started = time.time()
+                content, is_error = await self._execute_mcp_tool(tc.name, tc.arguments)
+                tool_duration_ms = int((time.time() - tool_started) * 1000)
+                # Large tool results (e.g. a full schematic dump) are
+                # clipped so they don't blow the context window.
+                if ctx_mgr is not None:
+                    content = ctx_mgr.trim_tool_result(content)
+                tool_results.append(AIToolResult(tool_call_id=tc.id, content=content, is_error=is_error))
+                summary = content if isinstance(content, str) else str(content)
+                if len(summary) > 200:
+                    summary = summary[:200] + "\u2026"
+                with self._stream_lock:
+                    state.tool_history.append({
+                        "name": tc.name,
+                        "label": activity_label,
+                        "arguments": tc.arguments,
+                        "duration_ms": tool_duration_ms,
+                        "is_error": bool(is_error),
+                        "content_summary": summary,
+                    })
+
+            with self._stream_lock:
+                state.tool_activity = None
+
+            tool_msg = AIMessage(role="tool", tool_results=tool_results)
+            msgs.append(tool_msg)
+            try:
+                store.append(state.session_id, tool_msg)
+            except Exception as persist_exc:
+                logger.debug("Failed to persist tool-result turn: %s", persist_exc)
+
+            if state.cancel.is_set():
+                break
+
+            # Record token usage and summarise older history when the
+            # conversation nears the context limit.
+            if ctx_mgr is not None:
+                if last_usage:
+                    ctx_mgr.track_usage(last_usage)
+                if ctx_mgr.is_near_limit():
+                    try:
+                        msgs = ctx_mgr.maybe_summarize(msgs, provider, system_prompt)
+                        msgs = _sanitize_tool_pairs(msgs)
+                    except Exception as sum_exc:
+                        logger.debug("Auto-summarise failed: %s", sum_exc)
+
+        return text_this_round, last_usage
+
+    def _finalize_stream(
+        self,
+        state: _StreamState,
+        store: "ConversationStore",
+        final_round_text: str,
+        last_usage: Dict[str, int],
+        log_id: Optional[str],
+    ) -> None:
+        """Persist the assistant turn and publish ``done`` atomically.
+
+        This is the *only* place a stream's reply is saved, so cancelling
+        or steering can never store it twice.
+        """
+        with self._stream_lock:
+            state.tool_activity = None
+            display_text = state.buffer
+            thinking = state.thinking
+            tool_history = list(state.tool_history)
+            error = state.error
+            cancelled = state.cancel.is_set()
+            usage = dict(state.usage)
+
+        meta: Dict[str, Any] = {
+            "provider": state.provider,
+            "model": state.model,
+            "log_id": log_id,
+        }
+        if usage:
+            meta["usage"] = usage
+        if thinking:
+            meta["thinking"] = thinking
+        if tool_history:
+            meta["tool_history"] = tool_history
+        if display_text.strip() != (final_round_text or "").strip():
+            meta["display_text"] = display_text
+        if cancelled:
+            meta["cancelled"] = True
+        if error:
+            meta["error"] = error
+
+        entry_id: Optional[str] = None
+        try:
+            if (final_round_text or display_text).strip() or tool_history:
+                content = final_round_text if final_round_text.strip() else ""
+                if not content and not tool_history:
+                    content = display_text
+                entry_id = store.append(
+                    state.session_id,
+                    AIMessage(role="assistant", content=content),
+                    token_count=usage_to_tokens(last_usage) if last_usage else 0,
+                    meta=meta,
+                )
+            elif error:
+                entry_id = store.append(
+                    state.session_id, AIMessage(role="assistant", content=""),
+                    meta=meta, ui_only=True,
+                )
+        except Exception as persist_exc:
+            logger.warning("Failed to persist assistant response: %s", persist_exc)
+
+        with self._stream_lock:
+            state.assistant_entry_id = entry_id
+            state.cancelled = cancelled
+            state.done = True  # written last: pollers see a complete snapshot
+
+        if log_id:
+            llm_logger.finish(
+                log_id, response_text=display_text, usage=last_usage, error=error or "",
             )
 
-            # Token-aware context manager (Phase 3): trims oversized tool
-            # results and summarises the conversation when token usage
-            # crosses ~80 % of the provider window.  ``None`` for fakes.
-            ctx_mgr = self._get_context_window_manager(provider)
+    def _diagnose_empty_stream(self, provider_name: str) -> str:
+        """Explain a stream that ended without text, reasoning or tool calls.
 
-            # Maximum number of tool-call round-trips before giving up.
-            # Increased from 5 (web_search-only loop) to 20 because real
-            # schematic edits often require many sequential tool calls.
-            max_tool_rounds = 20
+        For the local ``gemma4`` provider the tail of the llama-server log
+        is included, which usually names the real cause.
+        """
+        base = (
+            "The model returned no text, no reasoning and no tool calls \u2014 "
+            "the provider closed the stream without producing output."
+        )
+        if provider_name != "gemma4":
+            return base
+        try:
+            tail = self._local_model_manager._read_server_stderr(max_lines=20)
+        except Exception:
+            tail = ""
+        hint = (
+            "\n\nTry a larger context size in Settings \u2192 Local models, focus an "
+            "agent to reduce the tool list, or turn off tools for local models."
+        )
+        if "exceed" in tail and "context" in tail:
+            return (
+                "The local server rejected the request because the prompt is larger "
+                "than its context window." + hint + "\n\nServer log:\n" + tail
+            )
+        if tail:
+            return base + hint + "\n\nServer log (tail):\n" + tail
+        return base + hint
 
-            def _run_stream():
-                async def _async_stream():
-                    nonlocal msgs
-                    try:
-                        last_usage = {}
-                        tool_round = 0
-
-                        while True:
-                            accumulated_tool_calls = []
-                            text_this_round = ""
-                            async for chunk in provider.chat_stream(
-                                msgs,
-                                tools=tool_schemas,
-                                system_prompt=system_prompt,
-                            ):
-                                if cancel_event.is_set():
-                                    break
-                                if chunk.text:
-                                    text_this_round += chunk.text
-                                    with self._stream_lock:
-                                        self._process_stream_chunk(chunk.text)
-                                if chunk.tool_calls:
-                                    accumulated_tool_calls = chunk.tool_calls
-                                if chunk.usage:
-                                    last_usage = chunk.usage
-                                    with self._stream_lock:
-                                        self._stream_usage = dict(last_usage)
-
-                            if cancel_event.is_set():
-                                break
-
-                            # If no tool calls, we're done
-                            if not accumulated_tool_calls or not use_tools:
-                                break
-
-                            # Safety: limit tool round-trips
-                            tool_round += 1
-                            if tool_round > max_tool_rounds:
-                                logger.warning(
-                                    "Exceeded max tool rounds (%d); stopping.",
-                                    max_tool_rounds,
-                                )
-                                break
-
-                            # Execute tool calls and feed results back
-                            from .ai.base import AIToolResult
-
-                            assistant_msg = AIMessage(
-                                role="assistant",
-                                content=text_this_round,
-                                tool_calls=accumulated_tool_calls,
-                            )
-                            msgs.append(assistant_msg)
-                            # Persist assistant tool-call turn so /resume
-                            # can replay the full structured conversation.
-                            try:
-                                store.append(session_id, assistant_msg)
-                            except Exception as persist_exc:
-                                logger.debug(
-                                    "Failed to persist assistant tool-call turn: %s",
-                                    persist_exc,
-                                )
-
-                            # Execute each tool call via the in-process MCP
-                            # dispatcher.  Tools within one round are run
-                            # sequentially here (parallel execution would
-                            # require ToolExecutor's gather, but we want
-                            # the per-tool activity label visible to the UI).
-                            tool_results = []
-                            for tc in accumulated_tool_calls:
-                                activity_label = self._TOOL_ACTIVITY_LABELS.get(
-                                    tc.name, f"Running {tc.name}\u2026"
-                                )
-                                with self._stream_lock:
-                                    self._stream_tool_activity = activity_label
-
-                                logger.info(
-                                    "Dispatching MCP tool: %s(%s)",
-                                    tc.name, tc.arguments,
-                                )
-                                tool_started = time.time()
-                                content, is_error = await self._execute_mcp_tool(
-                                    tc.name, tc.arguments,
-                                )
-                                tool_duration_ms = int(
-                                    (time.time() - tool_started) * 1000
-                                )
-                                # Token-aware trim: large tool results
-                                # (e.g. a full schematic dump) are clipped
-                                # so they don't blow the context window.
-                                if ctx_mgr is not None:
-                                    content = ctx_mgr.trim_tool_result(content)
-                                tool_results.append(AIToolResult(
-                                    tool_call_id=tc.id,
-                                    content=content,
-                                    is_error=is_error,
-                                ))
-                                # Append a record to the persistent
-                                # tool-activity history so the UI can
-                                # render a "Tools used (N)" strip after
-                                # the stream ends.
-                                content_summary = content if isinstance(content, str) else str(content)
-                                if len(content_summary) > 200:
-                                    content_summary = content_summary[:200] + "\u2026"
-                                with self._stream_lock:
-                                    self._stream_tool_history.append({
-                                        "name": tc.name,
-                                        "label": activity_label,
-                                        "arguments": tc.arguments,
-                                        "duration_ms": tool_duration_ms,
-                                        "is_error": bool(is_error),
-                                        "content_summary": content_summary,
-                                    })
-
-                            # Clear tool activity before re-streaming
-                            with self._stream_lock:
-                                self._stream_tool_activity = None
-
-                            tool_msg = AIMessage(
-                                role="tool",
-                                tool_results=tool_results,
-                            )
-                            msgs.append(tool_msg)
-                            try:
-                                store.append(session_id, tool_msg)
-                            except Exception as persist_exc:
-                                logger.debug(
-                                    "Failed to persist tool-result turn: %s",
-                                    persist_exc,
-                                )
-
-                            # The model will now re-stream with the tool
-                            # results available.  Reset the visible buffer
-                            # so the next round's text starts cleanly.
-                            with self._stream_lock:
-                                self._stream_buffer = ""
-
-                            # Record token usage for this round and
-                            # opportunistically summarise older history
-                            # when we cross the ~80 % threshold.
-                            if ctx_mgr is not None:
-                                if last_usage:
-                                    ctx_mgr.track_usage(last_usage)
-                                if ctx_mgr.is_near_limit():
-                                    try:
-                                        msgs = ctx_mgr.maybe_summarize(
-                                            msgs, provider, system_prompt,
-                                        )
-                                    except Exception as sum_exc:
-                                        logger.debug(
-                                            "Auto-summarise failed: %s",
-                                            sum_exc,
-                                        )
-
-                    except Exception as exc:
-                        # Capture the error.  We deliberately DON'T mark
-                        # the stream done here — the ``finally`` block
-                        # below performs the single atomic state update
-                        # so ``poll_stream`` can never see ``done=True``
-                        # with ``error=None`` and an empty buffer.
-                        with self._stream_lock:
-                            self._stream_error = str(exc)
-                        llm_logger.finish(log_id, error=str(exc))
-                        return
-                    finally:
-                        # Atomic completion: snapshot every field the
-                        # poller observes, write _stream_done last, all
-                        # under a single lock acquisition.  This closes
-                        # the race that produced the silent
-                        # "No response received." UX bug.
-                        with self._stream_lock:
-                            final_text = self._stream_buffer
-                            final_error = self._stream_error
-                            self._stream_tool_activity = None
-                            self._stream_done = True
-
-                        # Persist the assembled assistant response
-                        if final_text:
-                            try:
-                                tokens = (
-                                    usage_to_tokens(last_usage)
-                                    if last_usage else 0
-                                )
-                                store.append(
-                                    session_id,
-                                    AIMessage(role="assistant", content=final_text),
-                                    token_count=tokens,
-                                )
-                            except Exception as persist_exc:
-                                logger.warning(
-                                    "Failed to persist assistant response: %s",
-                                    persist_exc,
-                                )
-
-                    # Log the completed stream.  Use the snapshot so the
-                    # log entry matches what the UI saw.
-                    llm_logger.finish(
-                        log_id,
-                        response_text=final_text,
-                        usage=last_usage,
-                        error=final_error or "",
-                    )
-
-                # Schedule the coroutine on the persistent event loop
-                future = asyncio.run_coroutine_threadsafe(
-                    _async_stream(), self._async_loop
-                )
-                future.result()  # Block this thread until done
-
-            thread = threading.Thread(target=_run_stream, daemon=True)
-            thread.start()
-            return {
-                "success": True,
-                "log_id": log_id,
-                "provider": self.current_provider_name,
-                "model": model or self.current_model,
-            }
-
-        except Exception as exc:
-            return {
-                "success": False,
-                "error": f"Stream error: {exc}",
-                "provider": self.current_provider_name,
-                "model": model or self.current_model,
-            }
-
-    def _process_stream_chunk(self, text: str) -> None:
-        """Route incoming stream text into thinking or response buffers.
-
-        Parses ``<think>`` / ``</think>`` tags that Gemma and similar models
-        emit for chain-of-thought reasoning.  Content inside the tags goes to
-        ``_stream_thinking_buffer``; everything else goes to
-        ``_stream_buffer``.
-
-        The thinking buffer is capped at ``_STREAM_THINKING_MAX_CHARS`` to
-        avoid unbounded growth on pathological reasoning loops; older
-        content is dropped and a truncation marker is prepended.
+    def _append_thinking(self, state: _StreamState, text: str) -> None:
+        """Append reasoning text, append-only, capped at the max size.
 
         Must be called while holding ``_stream_lock``.
         """
+        limit = self._STREAM_THINKING_MAX_CHARS
+        if len(state.thinking) >= limit:
+            return
+        room = limit - len(state.thinking)
+        if len(text) > room:
+            state.thinking += text[:room] + "\n[\u2026reasoning truncated\u2026]"
+        else:
+            state.thinking += text
+
+    def _process_stream_chunk(self, state: _StreamState, text: str) -> None:
+        """Route stream text into the answer or the reasoning buffer.
+
+        Content between ``<think>`` / ``</think>`` tags (emitted inline by
+        some local models) goes to the reasoning buffer.  Must be called
+        while holding ``_stream_lock``.
+        """
         remaining = text
         while remaining:
-            if self._stream_in_thinking:
-                # Look for the closing </think> tag
+            if state.in_thinking:
                 end_idx = remaining.find("</think>")
                 if end_idx == -1:
-                    # Still inside thinking — buffer all remaining text
-                    self._stream_thinking_buffer += remaining
+                    self._append_thinking(state, remaining)
                     remaining = ""
                 else:
-                    # Found closing tag — split at the boundary
-                    self._stream_thinking_buffer += remaining[:end_idx]
-                    self._stream_in_thinking = False
+                    self._append_thinking(state, remaining[:end_idx])
+                    state.in_thinking = False
                     remaining = remaining[end_idx + len("</think>"):]
             else:
-                # Look for an opening <think> tag
                 start_idx = remaining.find("<think>")
                 if start_idx == -1:
-                    # No thinking tag — all goes to regular output
-                    self._stream_buffer += remaining
+                    state.buffer += remaining
                     remaining = ""
                 else:
-                    # Emit text before the tag as regular output
                     if start_idx > 0:
-                        self._stream_buffer += remaining[:start_idx]
-                    self._stream_in_thinking = True
+                        state.buffer += remaining[:start_idx]
+                    state.in_thinking = True
                     remaining = remaining[start_idx + len("<think>"):]
 
-        # Cap the thinking buffer if it got too large.  Keep the *latest*
-        # content (which is usually most relevant) and a marker so the
-        # user knows truncation happened.
-        if len(self._stream_thinking_buffer) > self._STREAM_THINKING_MAX_CHARS:
-            keep = self._STREAM_THINKING_MAX_CHARS
-            self._stream_thinking_buffer = (
-                "[…earlier reasoning truncated…]\n"
-                + self._stream_thinking_buffer[-keep:]
-            )
+    def poll_stream(
+        self,
+        stream_id: Optional[str] = None,
+        text_from: int = 0,
+        thinking_from: int = 0,
+    ) -> dict:
+        """Return a snapshot of the latest stream (or *stream_id*).
 
-    def poll_stream(self) -> dict:
-        """Poll for new streaming content.
+        Text and reasoning buffers are append-only, so callers may pass the
+        lengths they already hold (*text_from*, *thinking_from*) and receive
+        only the new part; ``text_len`` / ``thinking_len`` give the totals.
 
-        Returns a snapshot of the current streaming state, including:
-
-        * ``text``           — the assistant text accumulated so far.
-        * ``thinking``       — chain-of-thought content (``<think>`` blocks).
-        * ``done``           — whether the stream has finished.
-        * ``error``          — error string, or ``None`` on success.
-        * ``tool_activity``  — current tool's friendly label (if any).
-        * ``tool_history``   — list of dicts describing every tool call
-          executed during this stream (name, arguments, duration, etc.).
-        * ``log_id``         — id of the LLM log entry for this stream.
-        * ``provider``       — provider name for this stream.
-        * ``model``          — model id for this stream.
-        * ``usage``          — most recent token usage reported by the
-          provider (e.g. ``{"input_tokens": 123, "output_tokens": 45}``).
+        Keys: ``stream_id``, ``text``, ``thinking``, ``text_len``,
+        ``thinking_len``, ``done``, ``cancelled``, ``error``,
+        ``tool_activity``, ``tool_history``, ``log_id``, ``provider``,
+        ``model``, ``usage``, ``context_window``, ``user_message_id`` and
+        ``assistant_message_id``.
         """
         with self._stream_lock:
+            st = self._stream
+            if st is None or (stream_id and st.stream_id != stream_id):
+                return {
+                    "success": st is None or not stream_id,
+                    "error": "Unknown stream." if stream_id else None,
+                    "stream_id": None, "text": "", "thinking": "", "text_len": 0,
+                    "thinking_len": 0, "done": True, "cancelled": False,
+                    "tool_history": [], "usage": {},
+                }
+            text_from = max(0, min(int(text_from or 0), len(st.buffer)))
+            thinking_from = max(0, min(int(thinking_from or 0), len(st.thinking)))
             result: Dict[str, Any] = {
                 "success": True,
-                "text": self._stream_buffer,
-                "thinking": self._stream_thinking_buffer,
-                "done": self._stream_done,
-                "error": self._stream_error,
-                "tool_history": list(self._stream_tool_history),
-                "log_id": self._stream_log_id,
-                "provider": self._stream_provider,
-                "model": self._stream_model,
-                "usage": dict(self._stream_usage),
+                "stream_id": st.stream_id,
+                "text": st.buffer[text_from:],
+                "text_from": text_from,
+                "text_len": len(st.buffer),
+                "thinking": st.thinking[thinking_from:],
+                "thinking_from": thinking_from,
+                "thinking_len": len(st.thinking),
+                "done": st.done,
+                "cancelled": st.cancelled,
+                "error": st.error,
+                "tool_history": list(st.tool_history),
+                "log_id": st.log_id,
+                "provider": st.provider,
+                "model": st.model,
+                "usage": dict(st.usage),
+                "context_window": st.context_window,
+                "session_id": st.session_id,
+                "user_message_id": st.user_entry_id,
+                "assistant_message_id": st.assistant_entry_id,
             }
-            if self._stream_tool_activity:
-                result["tool_activity"] = self._stream_tool_activity
+            if st.tool_activity:
+                result["tool_activity"] = st.tool_activity
             return result
+
+    def cancel_stream(self, stream_id: Optional[str] = None) -> dict:
+        """Stop the active stream; its partial reply is kept."""
+        with self._stream_lock:
+            st = self._stream
+            if st is None or st.done or (stream_id and st.stream_id != stream_id):
+                return {"success": True, "message": "No active stream."}
+            st.cancel.set()
+        return {"success": True}
 
     # ------------------------------------------------------------------
     # LLM interaction log
@@ -2224,12 +2737,8 @@ class KiAssistAPI:
         # append the hypothetical user message.
         msgs: List[Dict[str, Any]] = []
         try:
-            if self.current_session_id and self._current_project_path:
-                store = ConversationStore(
-                    Path(self._current_project_path).parent
-                    if Path(self._current_project_path).is_file()
-                    else Path(self._current_project_path)
-                )
+            if self.current_session_id:
+                store = self._get_session_store()
                 # Use the active provider's context window for trimming
                 # (best-effort — fakes may not implement get_context_window).
                 ctx_mgr = None
@@ -2294,7 +2803,9 @@ class KiAssistAPI:
 
         try:
             if provider == "local":
-                return self.get_local_models()
+                result = self.get_local_models()
+                self._local_models_cache = (time.monotonic(), result)
+                return result
             if provider == "gemma4":
                 gemma_models = [
                     {"id": m["id"], "name": m.get("name", m["id"])}
@@ -2320,6 +2831,10 @@ class KiAssistAPI:
                 gemini_models: List[Dict[str, str]] = []
                 try:
                     for m in client.models.list():
+                        # Skip embedding / image / TTS models.
+                        actions = getattr(m, "supported_actions", None) or []
+                        if actions and "generateContent" not in actions:
+                            continue
                         name = getattr(m, "name", "") or ""
                         # Strip the "models/" prefix Gemini returns.
                         mid = name.split("/")[-1] if name else ""
@@ -2330,6 +2845,7 @@ class KiAssistAPI:
                             })
                 except Exception as exc:
                     return {"success": False, "error": str(exc)}
+                self._fetched_models["gemini"] = gemini_models
                 return {"success": True, "models": gemini_models}
             if provider == "openai":
                 api_key = self.api_key_store.get_api_key("openai")
@@ -2349,11 +2865,14 @@ class KiAssistAPI:
                         data = _json.loads(resp.read().decode("utf-8"))
                 except Exception as exc:
                     return {"success": False, "error": str(exc)}
+                chat_prefixes = ("gpt-", "o1", "o3", "o4", "chatgpt-")
                 openai_models = [
                     {"id": m.get("id", ""), "name": m.get("id", "")}
                     for m in data.get("data", [])
-                    if isinstance(m, dict) and m.get("id")
+                    if isinstance(m, dict) and str(m.get("id", "")).startswith(chat_prefixes)
+                    and not any(x in m["id"] for x in ("embedding", "tts", "whisper", "image", "audio", "realtime", "transcribe"))
                 ]
+                self._fetched_models["openai"] = openai_models
                 return {"success": True, "models": openai_models}
             if provider == "claude":
                 # Anthropic exposes no public list endpoint as of writing.
@@ -2371,57 +2890,29 @@ class KiAssistAPI:
             return {"success": False, "error": str(exc)}
 
     def steer_stream(self, message: str, model: Optional[str] = None) -> dict:
-        """Interrupt the active stream and start a new one with an additional user message.
+        """Interrupt the active stream and continue with an extra user message.
 
-        The partial assistant response accumulated so far is persisted to the
-        conversation history, followed by the new *steer* user message.  A
-        fresh streaming call is then started so the model can incorporate the
-        steering instruction.
-
-        Args:
-            message: The steering message to inject.
-            model: Optional model override.
+        The running stream is cancelled and joined; it saves its own partial
+        reply (exactly once).  A new stream then starts with *message*.
 
         Returns:
-            ``{"success": True}`` on successful start, or an error dict.
+            The :meth:`start_stream_message` result, or an error dict.
         """
         try:
-            # 1. Signal the running stream to stop
-            self._stream_cancel.set()
-
-            # 2. Wait briefly for the stream to acknowledge cancellation
-            #    (the background thread will set _stream_done once it exits)
-            deadline = 5.0  # seconds
-            step = 0.05
-            waited = 0.0
-            while waited < deadline:
-                with self._stream_lock:
-                    if self._stream_done:
-                        break
-                time.sleep(step)
-                waited += step
-
-            # 3. Persist the partial assistant response (if any)
             with self._stream_lock:
-                partial_text = self._stream_buffer.strip()
-
-            store = self._get_session_store()
-            if not self.current_session_id:
-                self.current_session_id = store.new_session()
-            session_id = self.current_session_id
-
-            if partial_text:
-                try:
-                    store.append(
-                        session_id,
-                        AIMessage(role="assistant", content=partial_text),
-                    )
-                except Exception as exc:
-                    logger.warning("Failed to persist partial response on steer: %s", exc)
-
-            # 4. Now start a new stream with the steer message
+                st = self._stream
+            if st is not None and not st.done:
+                st.cancel.set()
+                if st.thread is not None:
+                    st.thread.join(timeout=20)
+                with self._stream_lock:
+                    still_running = not st.done
+                if still_running:
+                    return {
+                        "success": False,
+                        "error": "The current response is still stopping; try again in a moment.",
+                    }
             return self.start_stream_message(message, model)
-
         except Exception as exc:
             return {"success": False, "error": f"Steer error: {exc}"}
 
@@ -2435,11 +2926,10 @@ class KiAssistAPI:
             Dictionary with ``success`` status and the new session ID.
         """
         self.current_session_id = None
-        # Also clear the prompt cache so the next message rebuilds context
+        # Clear the prompt cache so the next message rebuilds context.  The
+        # project context caches stay: they describe the project, not the
+        # conversation, and nothing would rebuild them automatically.
         self._prompt_builder.clear_cache()
-        # Clear project context caches so they are rebuilt for the new session
-        self._raw_context_cache = None
-        self._synthesized_context_cache = None
         return {"success": True}
     
     # ------------------------------------------------------------------
@@ -2462,10 +2952,14 @@ class KiAssistAPI:
 
             new_path = str(p)
 
-            # If the path hasn't changed, skip the reset so an in-progress
-            # context lifecycle (wizard Q&A, LLM generation, etc.) is not lost.
-            if self._current_project_path == new_path:
-                return {"success": True}
+            # If the project hasn't changed (possibly spelled differently —
+            # directory vs .kicad_pro, case, slashes), keep the session and
+            # any in-progress context lifecycle.
+            if self._current_project_path and (
+                self._normalize_project_path(self._current_project_path)
+                == self._normalize_project_path(new_path)
+            ):
+                return {"success": True, "changed": False}
 
             self._current_project_path = new_path
             # Clear prompt cache so project context refreshes
@@ -2482,7 +2976,7 @@ class KiAssistAPI:
             # Rebuild library index with new project dir
             project_dir = str(Path(new_path).parent) if new_path else None
             self._library_index.set_project_dir(project_dir)
-            self._library_index.rebuild_async()
+            self._start_library_index(rebuild=True)
 
             # Phase 4 — auto-build the tiny project header *and* lazily
             # warm the raw-context cache (with disk persistence keyed by
@@ -2502,7 +2996,7 @@ class KiAssistAPI:
                 ).start()
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Failed to warm raw context cache: %s", exc)
-            return {"success": True}
+            return {"success": True, "changed": True}
         except Exception as exc:
             return {"success": False, "error": str(exc)}
 
@@ -2851,25 +3345,34 @@ class KiAssistAPI:
             Dictionary containing open_projects and recent_projects lists
         """
         try:
-            # Get open KiCad instances
-            open_instances = detect_kicad_instances()
-            
-            # Get open project paths for comparison, and auto-add them to recent projects
+            # Get open KiCad instances (this is the UI's poller, so it
+            # refreshes the cache the system-prompt builder reads).
+            open_instances = self._kicad_instances_cached(max_age=0)
+
+            # Get open project paths for comparison, and auto-add them to
+            # recent projects (only when new — this runs every few seconds).
+            all_recent = self.recent_projects_store.get_recent_projects()
+            known = {
+                self._normalize_project_path(r.get('path', ''))
+                for r in all_recent if r.get('path')
+            }
             open_paths = set()
             for instance in open_instances:
                 project_path = instance.get('project_path', '')
                 if project_path:
-                    open_paths.add(os.path.normpath(os.path.abspath(project_path)))
-                    # Automatically track every opened project in recent projects
-                    self.recent_projects_store.add_project(project_path)
-            
+                    norm = self._normalize_project_path(project_path)
+                    open_paths.add(norm)
+                    if norm not in known:
+                        self.recent_projects_store.add_project(project_path)
+                        known.add(norm)
+                        all_recent = self.recent_projects_store.get_recent_projects()
+
             # Get recent projects (excluding currently open ones)
-            all_recent = self.recent_projects_store.get_recent_projects()
             recent_projects = []
             for project in all_recent:
                 project_path = project.get('path', '')
                 if project_path:
-                    normalized = os.path.normpath(os.path.abspath(project_path))
+                    normalized = self._normalize_project_path(project_path)
                     if normalized not in open_paths:
                         # Enrich with pcb_path/schematic_path from disk
                         if not project.get('pcb_path') or not project.get('schematic_path'):
@@ -2972,6 +3475,12 @@ class KiAssistAPI:
             self._context_lifecycle["state"] = "idle"
             self._context_lifecycle["error"] = str(exc)
             return {"success": False, "error": str(exc)}
+
+    def cancel_context_lifecycle(self) -> Dict[str, Any]:
+        """Abandon the running context lifecycle (results are discarded)."""
+        self._context_lifecycle["cancelled"] = True
+        self._context_lifecycle = self._default_lifecycle_state()
+        return {"success": True, **self._context_lifecycle}
 
     def get_context_lifecycle_state(self) -> Dict[str, Any]:
         """Return the current context lifecycle state.
@@ -3171,7 +3680,11 @@ class KiAssistAPI:
 
             llm_logger.finish(log_id, response_text=response_text)
 
-            # Process the result on the main context lifecycle state
+            # Process the result — unless the lifecycle was restarted or
+            # cancelled while this request was running.
+            if lc is not self._context_lifecycle or lc.get("cancelled"):
+                logger.info("[ContextLifecycle] Dropping stale %s result", captured_phase)
+                return
             try:
                 self._handle_context_llm_result(
                     captured_phase, response_text, captured_raw,
@@ -3248,10 +3761,13 @@ class KiAssistAPI:
                 )
                 return
 
-            # Present refined questions to the user
+            # Present refined questions to the user.  The next question is
+            # the first new one; len(answers) would be wrong when the user
+            # skipped a question (skips are not recorded as answers).
+            first_new = len(lc["questions"])
             lc["state"] = "questioning"
             lc["questions"] = lc["questions"] + questions
-            lc["current_question_index"] = len(lc["answers"])
+            lc["current_question_index"] = first_new
             logger.info(
                 "[ContextLifecycle] State set to 'questioning' with %d refined questions",
                 len(questions),
@@ -3279,9 +3795,10 @@ class KiAssistAPI:
 
             # Append LLM questions after any existing wizard questions and
             # set the index to point at the first new question.
+            first_new = len(lc["questions"])
             lc["state"] = "questioning"
             lc["questions"] = lc["questions"] + questions
-            lc["current_question_index"] = len(lc["answers"])
+            lc["current_question_index"] = first_new
             logger.info(
                 "[ContextLifecycle] State set to 'questioning' with %d questions",
                 len(questions),
@@ -3326,8 +3843,10 @@ class KiAssistAPI:
                 q if isinstance(q, dict) else {"question": str(q), "suggestions": []}
                 for q in raw_qs
             ]
+            first_new = len(lc["questions"])
             lc["state"] = "questioning"
             lc["questions"] = lc["questions"] + new_questions
+            lc["current_question_index"] = first_new
             return
 
         if result.get("status") == "error":
@@ -5473,55 +5992,151 @@ class KiAssistAPI:
     # ------------------------------------------------------------------
 
     def _get_session_store(self, project_path: Optional[str] = None) -> ConversationStore:
-        """Return a :class:`ConversationStore` for *project_path*.
+        """Return the :class:`ConversationStore` for *project_path*.
 
-        Falls back to ``self._current_project_path`` and then the user's home
-        directory when no explicit path is provided.
+        Falls back to the current project and then to the global store in
+        the KiAssist home directory when no project is selected.
         """
-        path = project_path or self._current_project_path or str(Path.home())
-        return ConversationStore(path)
+        path = project_path or self._current_project_path
+        if path:
+            return ConversationStore(path)
+        return ConversationStore.global_store()
+
+    @staticmethod
+    def _entry_for_ui(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Convert a history entry into a chat bubble for the UI (or None).
+
+        Tool-call and tool-result turns are not bubbles: their details are
+        in the final assistant turn's ``tool_history`` metadata.
+        """
+        role = entry.get("role")
+        meta = entry.get("meta") or {}
+        if role == "tool":
+            return None
+        if role == "assistant" and entry.get("tool_calls") and not meta:
+            return None
+        text = meta.get("display_text") or entry.get("content") or ""
+        if role == "assistant" and not text and not meta:
+            return None
+        return {
+            "id": entry.get("id"),
+            "role": role,
+            "content": text,
+            "timestamp": entry.get("timestamp"),
+            "meta": meta,
+            "ui_only": bool(entry.get("ui_only")),
+        }
 
     def get_sessions(self, project_path: Optional[str] = None) -> Dict[str, Any]:
-        """Return a list of conversation sessions.
+        """Return a list of conversation sessions, most recent first.
 
         Args:
             project_path: Path to the project directory or ``.kicad_pro`` file.
-                          Defaults to the current project or home directory.
+                          Defaults to the current project (or the global store).
 
         Returns:
             Dictionary with ``sessions`` list (each session has ``session_id``,
-            ``started_at``, ``last_at``, ``message_count``).
+            ``started_at``, ``last_at``, ``message_count`` and ``title``) and
+            the ``current_session_id``.
         """
         try:
             store = self._get_session_store(project_path)
-            sessions = store.list_sessions()
-            return {"success": True, "sessions": sessions}
+            sessions = sorted(
+                store.list_sessions(), key=lambda x: x.get("last_at") or "", reverse=True,
+            )
+            return {
+                "success": True,
+                "sessions": sessions,
+                "current_session_id": self.current_session_id,
+            }
         except Exception as exc:
             return {"success": False, "error": str(exc), "sessions": []}
 
     def resume_session(
         self, session_id: str, project_path: Optional[str] = None
     ) -> Dict[str, Any]:
-        """Load the messages for an existing session.
+        """Make *session_id* current and return its messages for display.
+
+        Each message has ``id`` (history entry id, used for rewinding),
+        ``role``, ``content``, ``timestamp``, ``meta`` (thinking, tool
+        history, provider/model, usage, error) and ``ui_only``.
 
         Args:
             session_id: ID of the session to resume.
             project_path: Optional project path override.
-
-        Returns:
-            Dictionary with ``messages`` list and ``session_id``.
         """
         try:
             store = self._get_session_store(project_path)
-            messages = store.load_session(session_id)
-            serialized = [
-                {"role": m.role, "content": m.content}
-                for m in messages
+            messages = [
+                m for m in (self._entry_for_ui(e) for e in store.load_session_entries(session_id))
+                if m is not None
             ]
             self.current_session_id = session_id
-            return {"success": True, "session_id": session_id, "messages": serialized}
+            return {"success": True, "session_id": session_id, "messages": messages}
         except Exception as exc:
             return {"success": False, "error": str(exc)}
+
+    def get_active_session(self) -> Dict[str, Any]:
+        """Return the session the chat should display.
+
+        Uses the current session, or — after a restart or project switch —
+        resumes the project's most recent session so the conversation shown
+        in the UI is the one the model actually has.  Returns
+        ``session_id=None`` and no messages when there is no history.
+        """
+        if not self.current_session_id:
+            sessions = self.get_sessions().get("sessions") or []
+            if not sessions:
+                return {"success": True, "session_id": None, "messages": [],
+                        "project_path": self._current_project_path}
+            self.current_session_id = sessions[0]["session_id"]
+        result = self.resume_session(self.current_session_id)
+        result["project_path"] = self._current_project_path
+        return result
+
+    def add_ui_note(self, role: str, content: str, meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Persist a display-only message (never sent to the model).
+
+        Used for chat bubbles the UI creates itself (context Q&A prompts,
+        failed-request cards) so they survive a reload.
+        """
+        if role not in ("user", "assistant"):
+            return {"success": False, "error": "role must be 'user' or 'assistant'"}
+        try:
+            store = self._get_session_store()
+            if not self.current_session_id:
+                self.current_session_id = store.new_session()
+            entry_id = store.append(
+                self.current_session_id, AIMessage(role=role, content=content or ""),
+                meta=meta or {"note": True}, ui_only=True,
+            )
+            return {"success": True, "id": entry_id, "session_id": self.current_session_id}
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}
+
+    def rewind_session(self, message_id: str) -> Dict[str, Any]:
+        """Delete history entry *message_id* and everything after it."""
+        if not self.current_session_id:
+            return {"success": False, "error": "No active session."}
+        try:
+            removed = self._get_session_store().truncate_from(self.current_session_id, message_id)
+            return {"success": True, "removed": removed}
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}
+
+    def _format_session_export(self, session_id: str, project_path: Optional[str] = None) -> str:
+        store = self._get_session_store(project_path)
+        lines = []
+        for entry in store.load_session_entries(session_id):
+            if entry.get("ui_only"):
+                continue
+            meta = entry.get("meta") or {}
+            text = meta.get("display_text") or entry.get("content") or ""
+            if entry.get("role") == "user" and text:
+                lines.append(f"User: {text}\n")
+            elif entry.get("role") == "assistant" and text:
+                lines.append(f"Assistant: {text}\n")
+        return "\n".join(lines)
 
     def export_session(
         self, session_id: str, project_path: Optional[str] = None
@@ -5536,26 +6151,56 @@ class KiAssistAPI:
             Dictionary with ``content`` string.
         """
         try:
-            store = self._get_session_store(project_path)
-            messages = store.load_session(session_id)
-            lines = []
-            for m in messages:
-                if m.role == "user":
-                    lines.append(f"User: {m.content}\n")
-                elif m.role == "assistant":
-                    lines.append(f"Assistant: {m.content}\n")
-            return {"success": True, "content": "\n".join(lines)}
+            return {"success": True, "content": self._format_session_export(session_id, project_path)}
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}
+
+    def save_session_export(self, session_id: str) -> Dict[str, Any]:
+        """Export *session_id* to a text file chosen in a native save dialog.
+
+        pywebview blocks browser downloads by default, so the export has to
+        be written from Python.
+        """
+        try:
+            content = self._format_session_export(session_id)
+            if not webview.windows:
+                return {"success": False, "error": "No window available"}
+            result = webview.windows[0].create_file_dialog(
+                webview.SAVE_DIALOG,
+                save_filename=f"kiassist-chat-{session_id[:8]}.txt",
+                file_types=("Text files (*.txt)", "All files (*.*)"),
+            )
+            if not result:
+                return {"success": False, "cancelled": True}
+            target = result if isinstance(result, str) else result[0]
+            Path(target).write_text(content, encoding="utf-8")
+            return {"success": True, "path": target}
         except Exception as exc:
             return {"success": False, "error": str(exc)}
 
     def shutdown(self) -> None:
-        """Stop the background asyncio event loop and join the thread.
+        """Release everything the API owns: cancel the active stream, stop
+        the local llama-server and stop the background asyncio loop.
 
-        Call this when the :class:`KiAssistAPI` instance is no longer needed
-        (e.g. in tests or when creating multiple instances) to release the
-        background thread.  The method is idempotent: calling it more than once
-        is safe.
+        Called when the window closes (and via ``atexit``); tests call it to
+        release threads.  Idempotent.
         """
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
+        self._index_timer.cancel()
+        # Stop any running chat stream first so it can save its reply.
+        with self._stream_lock:
+            st = self._stream
+        if st is not None and not st.done:
+            st.cancel.set()
+            if st.thread is not None:
+                st.thread.join(timeout=5)
+        # Stop the local model server so it doesn't outlive the app.
+        try:
+            self._local_model_manager.stop_server()
+        except Exception:  # noqa: BLE001
+            logger.debug("Error stopping llama-server during shutdown", exc_info=True)
         if self._async_loop.is_running():
             self._async_loop.call_soon_threadsafe(self._async_loop.stop)
         if self._async_thread.is_alive():
@@ -5922,134 +6567,136 @@ class KiAssistAPI:
             return {"success": False, "error": str(exc), "total_fixed": 0}
 
 
-def get_frontend_path() -> Path:
-    """Get the path to the frontend dist directory.
-    
-    Returns:
-        Path to the dist directory
-    """
-    # If running as a PyInstaller frozen executable
-    if getattr(sys, 'frozen', False):
-        # PyInstaller extracts files to sys._MEIPASS
-        base_path = Path(sys._MEIPASS)
-        dist_path = base_path / "dist"
-        print(f"[DEBUG] Running as frozen executable")
-        print(f"[DEBUG] Base path (sys._MEIPASS): {base_path}")
-        print(f"[DEBUG] Looking for dist at: {dist_path}")
-        print(f"[DEBUG] Dist exists: {dist_path.exists()}")
-        if dist_path.exists():
-            print(f"[DEBUG] Contents: {list(dist_path.iterdir())}")
-            return dist_path
-    
-    # When running from source, try to find the dist directory
-    # Get the directory of this file
-    current_file = Path(__file__)
-    python_lib = current_file.parent.parent  # Up to python-lib
-    repo_root = python_lib.parent  # Up to repository root
-    
-    # Check for dist in repository root
-    dist_path = repo_root / "dist"
-    print(f"[DEBUG] Running from source")
-    print(f"[DEBUG] Looking for dist at: {dist_path}")
-    print(f"[DEBUG] Dist exists: {dist_path.exists()}")
-    if dist_path.exists():
-        return dist_path
-    
-    # Fallback: create a minimal index.html if dist not found
-    print(f"[DEBUG] No dist directory found!")
-    return None
+def get_frontend_path() -> Optional[Path]:
+    """Return the built frontend directory (``dist``), or ``None``."""
+    if getattr(sys, "frozen", False):
+        dist_path = Path(sys._MEIPASS) / "dist"  # type: ignore[attr-defined]
+    else:
+        # python-lib/kiassist_utils/main.py -> repository root
+        dist_path = Path(__file__).resolve().parent.parent.parent / "dist"
+    logger.debug("Frontend dist: %s (exists=%s)", dist_path, dist_path.exists())
+    return dist_path if dist_path.exists() else None
 
 
-def create_window(api: KiAssistAPI, dev_mode: bool = False):
-    """Create and show the main application window.
-    
-    Args:
-        api: The backend API instance
-        dev_mode: If True, connect to the Vite dev server for live reloading
-    """
+_MISSING_FRONTEND_HTML = """<!DOCTYPE html>
+<html><head><title>KiAssist - Error</title></head>
+<body style="font-family: sans-serif; padding: 2rem">
+<h1>Frontend not found</h1>
+<p>The frontend has not been built. From the repository root run:</p>
+<pre>npm install
+npm run build</pre>
+<p>or start KiAssist with <code>start.bat</code> / <code>./start.sh</code>, which do this for you.</p>
+</body></html>"""
+
+
+def create_window(api: KiAssistAPI, dev_mode: bool = False, dev_url: str = "http://localhost:1420"):
+    """Create the main application window."""
+    common = dict(js_api=api, width=1100, height=750, min_size=(800, 500))
     if dev_mode:
-        # Connect to Vite dev server for hot module replacement
-        url = "http://localhost:1420"
-        print(f"[DEBUG] Dev mode: loading from Vite dev server at {url}")
-        window = webview.create_window(
-            "KiAssist (Dev)",
-            url,
-            js_api=api,
-            width=1100,
-            height=750,
-            min_size=(800, 500),
-        )
-        return
+        logger.info("Dev mode: loading the Vite dev server at %s", dev_url)
+        return webview.create_window("KiAssist (Dev)", dev_url, **common)
 
     frontend_path = get_frontend_path()
-    
     if frontend_path and (frontend_path / "index.html").exists():
-        # Load the built frontend
-        url = str(frontend_path / "index.html")
-    else:
-        # Create a minimal error page
-        html = """
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <title>KiAssist - Error</title>
-        </head>
-        <body>
-            <h1>Frontend Not Found</h1>
-            <p>The frontend distribution was not found. Please build the frontend first:</p>
-            <pre>npm run build</pre>
-        </body>
-        </html>
-        """
-        url = None  # Will use html parameter instead
-        
-        window = webview.create_window(
-            "KiAssist",
-            html=html,
-            js_api=api,
-            width=1100,
-            height=750,
-            min_size=(800, 500),
-        )
-        return
-    
-    # Create the main window
-    window = webview.create_window(
-        "KiAssist",
-        url,
-        js_api=api,
-        width=1100,
-        height=750,
-        min_size=(800, 500),
-    )
+        return webview.create_window("KiAssist", str(frontend_path / "index.html"), **common)
+    logger.error("Frontend build not found; showing the build instructions page.")
+    return webview.create_window("KiAssist", html=_MISSING_FRONTEND_HTML, **common)
+
+
+def setup_logging(debug: bool = False) -> Path:
+    """Log to ``<kiassist home>/logs/kiassist.log`` (rotating) and stderr.
+
+    Returns the log file path.
+    """
+    from logging.handlers import RotatingFileHandler
+
+    log_dir = kiassist_home() / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / "kiassist.log"
+    root = logging.getLogger()
+    root.setLevel(logging.DEBUG if debug else logging.INFO)
+    fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s")
+    file_handler = RotatingFileHandler(log_file, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
+    file_handler.setFormatter(fmt)
+    root.addHandler(file_handler)
+    # A windowed (PyInstaller) build has no console: sys.stderr is None.
+    if sys.stderr is not None:
+        console = logging.StreamHandler()
+        console.setFormatter(fmt)
+        console.setLevel(logging.DEBUG if debug else logging.WARNING)
+        root.addHandler(console)
+    # Third-party libraries are noisy at INFO.
+    for noisy in ("httpx", "httpcore", "urllib3", "openai", "anthropic", "google_genai", "bottle"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+    return log_file
+
+
+def _acquire_single_instance_lock() -> Optional[Any]:
+    """Return a lock handle, or ``None`` if another KiAssist is running.
+
+    Two instances would fight over the local model server, config file and
+    pywebview's fixed HTTP port.
+    """
+    lock_path = kiassist_home() / "kiassist.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_path, "a+")
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    return fh
 
 
 def main():
     """Main entry point for the application."""
     import argparse
+
     parser = argparse.ArgumentParser(description="KiAssist - KiCAD AI Assistant")
     parser.add_argument("--dev", action="store_true",
-                        help="Connect to Vite dev server (http://localhost:1420) for live reloading")
+                        help="Load the UI from the Vite dev server for live reloading")
+    parser.add_argument("--dev-url", default=os.environ.get("KIASSIST_DEV_URL", "http://localhost:1420"),
+                        help="Vite dev server URL (default: %(default)s)")
+    parser.add_argument("--debug", action="store_true",
+                        help="Verbose logging and browser DevTools (right-click > Inspect)")
     args = parser.parse_args()
 
-    print("\n" + "="*60)
-    print("KiAssist - KiCAD AI Assistant")
-    if args.dev:
-        print("  ** DEV MODE — connect to Vite dev server for HMR **")
-    print("="*60)
-    print("TIP: Open browser DevTools to see [UI] debug messages")
-    print("     (Right-click in app > Inspect Element > Console tab)")
-    print("="*60 + "\n")
-    
-    # Create the backend API
+    debug = args.debug or os.environ.get("KIASSIST_DEBUG") == "1"
+    log_file = setup_logging(debug=debug)
+    logger.info("KiAssist starting (dev=%s, debug=%s); log file: %s", args.dev, debug, log_file)
+
+    instance_lock = _acquire_single_instance_lock()
+    if instance_lock is None:
+        logger.error("Another KiAssist instance is already running; exiting.")
+        webview.create_window(
+            "KiAssist",
+            html="<body style='font-family:sans-serif;padding:2rem'><h2>KiAssist is already running.</h2>"
+                 "<p>Close this window and switch to the open KiAssist window.</p></body>",
+            width=460, height=200,
+        )
+        webview.start(private_mode=True)
+        return
+
     api = KiAssistAPI()
-    
-    # Create the window
-    create_window(api, dev_mode=args.dev)
-    
-    # Start the webview — private_mode=False so localStorage persists between sessions
-    storage_dir = str(Path.home() / ".kiassist" / "webview_data")
-    webview.start(debug=False, private_mode=False, storage_path=storage_dir)
+    atexit.register(api.shutdown)
+
+    window = create_window(api, dev_mode=args.dev, dev_url=args.dev_url)
+    window.events.closed += api.shutdown
+
+    # private_mode=False keeps localStorage between sessions; pywebview
+    # then serves the UI from a fixed local port.
+    storage_dir = str(kiassist_home() / "webview_data")
+    try:
+        webview.start(debug=debug, private_mode=False, storage_path=storage_dir)
+    finally:
+        api.shutdown()
+        instance_lock.close()
 
 
 if __name__ == "__main__":

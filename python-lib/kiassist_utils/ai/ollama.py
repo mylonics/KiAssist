@@ -77,6 +77,10 @@ class OllamaProvider(AIProvider):
                   :data:`_DEFAULT_BASE_URL` (Ollama: ``http://localhost:11434/v1``).
         api_key:  Authentication key.  Most local servers accept any non-empty
                   string.  Defaults to :data:`_PLACEHOLDER_API_KEY` (``"local"``).
+        context_window: Actual context size of the server (e.g. llama-server's
+                  ``n_ctx``).  Defaults to :data:`_DEFAULT_CONTEXT_WINDOW`.
+        supports_tools: Whether to offer MCP tools to the model.  Disable for
+                  servers/models that cannot return structured tool calls.
 
     Raises:
         ImportError: If the ``openai`` package is not installed.
@@ -87,10 +91,17 @@ class OllamaProvider(AIProvider):
         model: str = "llama3.2",
         base_url: str = _DEFAULT_BASE_URL,
         api_key: str = _PLACEHOLDER_API_KEY,
+        context_window: Optional[int] = None,
+        supports_tools: bool = True,
     ) -> None:
         self._model_shortcut = model
         self._model_name = model  # passed verbatim to the local server
         self._base_url = base_url
+        self._context_window = (
+            context_window if (context_window and context_window > 0)
+            else _DEFAULT_CONTEXT_WINDOW
+        )
+        self._supports_tools = supports_tools
         self._delegate = OpenAIProvider(
             api_key=api_key,
             model=model,
@@ -105,15 +116,13 @@ class OllamaProvider(AIProvider):
     # ------------------------------------------------------------------
 
     def get_context_window(self) -> int:
-        return _DEFAULT_CONTEXT_WINDOW
+        return self._context_window
 
     def get_max_output_tokens(self) -> int:
         return _DEFAULT_MAX_OUTPUT_TOKENS
 
     def supports_tool_calling(self) -> bool:
-        # Most local models support the OpenAI tool-calling protocol; the
-        # caller can override this by subclassing if a specific model does not.
-        return True
+        return self._supports_tools
 
     def chat(
         self,

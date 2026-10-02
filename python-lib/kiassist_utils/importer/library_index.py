@@ -106,7 +106,11 @@ class LibraryIndex:
         project-local library tables.
     """
 
-    def __init__(self, project_dir: Optional[str | Path] = None) -> None:
+    def __init__(
+        self,
+        project_dir: Optional[str | Path] = None,
+        defer_cache_load: bool = False,
+    ) -> None:
         self._project_dir = str(project_dir) if project_dir else None
         self._footprints: List[FootprintEntry] = []
         self._symbols: List[SymbolEntry] = []
@@ -120,9 +124,14 @@ class LibraryIndex:
         self._discovery: Any = None  # Cached LibraryDiscovery instance
         self._rebuild_pending = False  # True when another build is queued
 
-        # Attempt to warm the index from disk cache immediately so
-        # searches can proceed while the live build runs in the background.
-        self._load_cache()
+        # Warm the index from the disk cache so searches can proceed while
+        # the live build runs.  With *defer_cache_load* this happens at the
+        # start of build_async() instead, keeping construction instant (the
+        # cache can take most of a second to parse on app startup).
+        self._cache_loaded = False
+        if not defer_cache_load:
+            self._load_cache()
+            self._cache_loaded = True
 
     # ------------------------------------------------------------------
     # Properties
@@ -206,6 +215,9 @@ class LibraryIndex:
         self._building = True
 
         def _worker():
+            if not self._cache_loaded:
+                self._cache_loaded = True
+                self._load_cache()
             self.build()
             if callback:
                 try:
