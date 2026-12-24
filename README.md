@@ -2,7 +2,7 @@
 
 AI assistance for KiCad: a desktop app that chats about your project, reads and edits schematics and boards through KiCad 11, and imports and cleans up symbol / footprint libraries.
 
-- **Choose your model.** You can use Google Gemini, Anthropic Claude or OpenAI with your own API key. You can use Ollama or LM Studio. Or you can run Gemma models entirely on your computer through the built-in llama.cpp engine.
+- **Choose your model.** You can use your Claude or ChatGPT subscription through Claude Code or Codex. You can use Google Gemini, Anthropic Claude or OpenAI with your own API key. You can use Ollama or LM Studio. Or you can run Gemma models entirely on your computer through the built-in llama.cpp engine.
 - **Project-aware chat.** KiAssist uses the open KiCad project as context. Conversations are saved per project, and the model can call KiCad tools, for example to list symbols, add parts, wire nets or search libraries.
 - **Changes you see first.** Every edit is worked out on a copy and checked with ERC or DRC. You see a picture and the list of changes before it goes into your design, where one Undo takes it back. You can comment on the picture, leave parts of a change out, or say what should be different.
 - **Checks with evidence.** Electrical rules, your own requirements and, if you like, a model that compares the design with the datasheets. Each finding says how it is known, and what nobody looked at is listed too.
@@ -22,11 +22,21 @@ Download the latest build from the [Actions / Releases page](https://github.com/
 | macOS | `KiAssist-<version>-macos.dmg` | Drag KiAssist.app to Applications |
 | Linux | `KiAssist-<version>-x86_64.AppImage` | `chmod +x` it, then run |
 
-On first launch, open **Settings → Models & Keys** and either add a cloud API key or download a local model. Editing schematics and boards needs **KiCad 11** (release candidate 1 or later); reading works without it. [KICAD_INTERFACE_REFERENCE.md](KICAD_INTERFACE_REFERENCE.md) has the details.
+On first launch, open **Settings → Models & Keys** and use a [subscription](#use-a-subscription), add a cloud API key or download a local model. Editing schematics and boards needs **KiCad 11** (release candidate 1 or later); reading works without it. [KICAD_INTERFACE_REFERENCE.md](KICAD_INTERFACE_REFERENCE.md) has the details.
 
 ### Connect it to KiCad
 
 Open KiCad and its Schematic Editor once, close KiCad, and click **Settings → KiCad → Set up KiCad**. This turns on KiCad's API and adds the dock to the Schematic Editor's **Remote Symbols** panel (**View → Panels → Remote Symbols**). The PCB Editor has no such panel; **Open the dock** shows it as a small window that stays above KiCad. The dock works while KiAssist runs.
+
+### Use a subscription
+
+KiAssist can answer through Claude Code or Codex. Your Claude or ChatGPT plan then pays for the chat, within its limits, and you need no API key.
+
+1. Install [Claude Code](https://code.claude.com/docs/en/setup) or [Codex](https://developers.openai.com/codex/cli) (0.179 or later).
+2. Sign in in a terminal, with `claude auth login` or `codex login`.
+3. Choose **Claude Code** or **Codex** in **Settings → Models & Keys**. It shows the account that pays.
+
+KiAssist runs the program that you installed and does not see your sign-in. If the program has an API key, for example from `ANTHROPIC_API_KEY` in your environment, it uses that and each request is billed by use. The settings tell you when this is so.
 
 ### Use the tools in Claude Code
 
@@ -104,12 +114,21 @@ CI builds all three platforms on every push. The version comes from `python-lib/
 | Google Gemini | API key from <https://aistudio.google.com/apikey> | "Load available models" lists every model your key can use |
 | Anthropic Claude | API key from <https://console.anthropic.com/> | |
 | OpenAI | API key from <https://platform.openai.com/api-keys> | |
+| Claude Code | Claude Code, signed in to your Claude account | Uses your Claude subscription |
+| Codex | Codex 0.179 or later, signed in to your ChatGPT account | Uses your ChatGPT subscription |
 | Ollama / LM Studio | Server URL, e.g. `http://localhost:11434/v1` | Any OpenAI-compatible server |
 | Gemma (local) | Download the engine and a model in Settings | Runs fully offline |
 
 API keys are stored in the OS credential store (Windows Credential Manager, macOS Keychain, Secret Service). If no credential store is available, they fall back to `~/.kiassist/config.json`. Environment variables override stored keys: `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `LOCAL_BASE_URL` for the Ollama/LM Studio URL.
 
 The **main model** handles chat. The **quick model** handles background work such as summarising project context.
+
+### Claude Code and Codex
+
+KiAssist starts the installed program in the background and talks to it over its standard input and output, one process for each chat. The model gets KiAssist's instructions and tools, but not the program's own tools, settings, instruction files or MCP servers. KiAssist runs the tools itself, so changes need your approval as with every other model.
+
+- KiAssist looks for the programs in `PATH` and where their installers put them. `KIASSIST_CLAUDE` and `KIASSIST_CODEX` give another path.
+- KiAssist keeps a program running between messages, so that the next one is fast. It ends an hour after the last message, or when KiAssist closes.
 
 ### Local models (llama.cpp)
 
@@ -142,6 +161,7 @@ Set `KIASSIST_HOME` to relocate everything under `~/.kiassist` (useful for porta
 - **KiCad's panel shows an error or "KiAssist is not running".** Start KiAssist. If another program uses port 42001, KiAssist takes a free port and the panel cannot find it; the log says so.
 - **"Another program is using the model server port".** A server from an older KiAssist version may still be running. Use **Stop it** in Settings → Models & Keys → Gemma.
 - **A local model replies with nothing, or with "does not fit the context window".** Increase the context size in Settings, or switch tools off for local models. `~/.kiassist/logs/llama-server.log` has the details.
+- **Claude Code or Codex is "not installed", but it is.** Set `KIASSIST_CLAUDE` or `KIASSIST_CODEX` to the full path of the program and start KiAssist again.
 - **Something else.** Start with `start_debug.bat` / `./start.sh --debug` and check `~/.kiassist/logs/kiassist.log`.
 
 ## Project structure
@@ -160,7 +180,7 @@ KiAssist/
 │   ├── events.py, runs.py     What the windows are told, and the running reply
 │   ├── local_llm.py           Gemma downloads + llama-server lifecycle
 │   ├── llama_engine.py        llama.cpp engine download / resolution
-│   ├── ai/                    Gemini, Claude, OpenAI, Ollama providers
+│   ├── ai/                    Gemini, Claude, OpenAI, Ollama, Claude Code and Codex providers
 │   ├── mcp_server.py          KiCad MCP tools (also runnable as `kiassist-mcp`)
 │   ├── tool_catalog.py        Which tools the model gets, and when
 │   ├── tool_policy.py         What each tool may change

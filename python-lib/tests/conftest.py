@@ -57,6 +57,9 @@ def _isolated_kiassist_home(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("KIASSIST_HOME", str(home))
     for var in ("KIASSIST_MODELS_DIR", "KIASSIST_ENGINE_DIR", "KIASSIST_LLAMA_SERVER"):
         monkeypatch.delenv(var, raising=False)
+    # Nor use the Claude Code or Codex that is installed, and signed in, here.
+    for var in ("KIASSIST_CLAUDE", "KIASSIST_CODEX"):
+        monkeypatch.setenv(var, str(home / "not-installed"))
     yield home
 
 

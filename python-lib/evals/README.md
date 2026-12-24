@@ -11,12 +11,14 @@ Run everything from `python-lib/`, with KiCad 11 installed:
 python -m evals list                                    # the tasks
 python -m evals check                                   # test the scorers, without a model, 3 minutes
 python -m evals run --model claude/sonnet               # all tasks, costs what the model costs
+python -m evals run --model claude-code/sonnet          # with your subscription; also codex/default
 python -m evals run --task fan_switch --repeat 5
 python -m evals run --price 3,15,0.3                    # dollars per million tokens in, out, and from the cache
 ```
 
 `run` needs a model: the one chosen in KiAssist, or `--model`. The API key comes from KiAssist's settings or from
-`ANTHROPIC_API_KEY`, `GEMINI_API_KEY` or `OPENAI_API_KEY`. Without a key or a local model it says so and stops.
+`ANTHROPIC_API_KEY`, `GEMINI_API_KEY` or `OPENAI_API_KEY`. Claude Code and Codex use the sign-in that they have, and
+the runs count towards the limits of that plan. Without a key or a local model it says so and stops.
 
 The assistant works as in the app, only without the window. Changes and plans are agreed to automatically, and a
 question gets the answer that the task has for it, or "use your default". A task ends after 10 minutes (`--limit`), or

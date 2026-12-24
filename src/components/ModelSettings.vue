@@ -137,7 +137,11 @@ function selectConfig(id: string) {
   apiKeyInput.value = '';
   apiKeyError.value = '';
   apiKeySuccess.value = '';
+  refreshError.value = '';
   if (id === 'gemma4') loadLocalModelState();
+  // They may have signed in since.
+  const info = p.providers.value.find(x => x.id === id);
+  if (info?.agent && !info.ready) void p.loadProviders();
   if (id === 'local') localUrlInput.value = p.providers.value.find(x => x.id === 'local')?.base_url ?? '';
 }
 
@@ -278,48 +282,84 @@ onMounted(async () => {
 
       <!-- Cloud providers -->
       <div v-if="configuringInfo && !['local', 'gemma4'].includes(configuring)" class="provider-pane">
-        <p class="modal-description">
-          <template v-if="configuringInfo.has_key">A {{ configuringInfo.name }} API key is configured. Enter a new one to replace it.</template>
-          <template v-else>Enter your {{ configuringInfo.name }} API key.</template>
-          <template v-if="configuringInfo.key_url">
-            Get a key at <a :href="configuringInfo.key_url" target="_blank" rel="noopener">{{ configuringInfo.key_url }}</a>.
-          </template>
-          Keys are stored in your operating system's credential store.
-        </p>
-        <div class="inline-row">
-          <input
-            v-model="apiKeyInput"
-            type="password"
-            class="api-key-input"
-            :placeholder="`${configuringInfo.name} API key`"
-            autocomplete="off"
-            @keydown.enter="saveKey"
-          />
-          <button class="btn-primary btn-sm" :disabled="!apiKeyInput.trim()" @click="saveKey">Save key</button>
-        </div>
-        <div v-if="apiKeyError" class="error-banner"><span class="material-icons error-icon">warning</span>{{ apiKeyError }}</div>
-        <div v-else-if="apiKeySuccess" class="success-banner banner">{{ apiKeySuccess }}</div>
+        <template v-if="configuringInfo.agent">
+          <p class="modal-description">
+            Answers come through {{ configuringInfo.agent.program }} on this computer, with the account you are signed in to
+            there. A subscription pays for them, within its limits, instead of an API key. KiAssist does not see your sign-in.
+          </p>
+          <div class="card">
+            <div class="card-header">
+              <span class="material-icons">terminal</span>
+              <strong>{{ configuringInfo.agent.program }} {{ configuringInfo.agent.version }}</strong>
+              <span v-if="configuringInfo.ready" class="pill pill-ok">ready</span>
+              <span v-else-if="!configuringInfo.agent.checking" class="pill pill-missing">
+                {{ configuringInfo.agent.installed ? 'not ready' : 'not installed' }}
+              </span>
+            </div>
+            <p v-if="configuringInfo.ready" class="settings-hint">Paid by: {{ configuringInfo.agent.account }}</p>
+            <p v-else-if="!configuringInfo.agent.installed" class="settings-hint">
+              <a :href="configuringInfo.agent.install_url" target="_blank" rel="noopener">Install {{ configuringInfo.agent.program }}</a>,
+              run <code>{{ configuringInfo.agent.sign_in }}</code> in a terminal to sign in, and check again.
+            </p>
+            <p v-else class="settings-hint" role="status">{{ configuringInfo.not_ready_reason }}</p>
+            <p v-if="configuringInfo.agent.billed_by_use" class="settings-hint warn-text">
+              Each request is billed by use. To use a subscription, remove the API key from {{ configuringInfo.agent.program }}
+              or your environment, then run <code>{{ configuringInfo.agent.sign_in }}</code> in a terminal.
+            </p>
+            <div class="inline-row">
+              <button class="btn-secondary btn-sm" :disabled="refreshingModels" @click="refreshModels(configuring)">
+                <span class="material-icons btn-icon" :class="{ spinning: refreshingModels }">refresh</span>
+                {{ refreshingModels ? 'Checking…' : 'Check again' }}
+              </button>
+            </div>
+          </div>
+        </template>
+        <template v-else>
+          <p class="modal-description">
+            <template v-if="configuringInfo.has_key">A {{ configuringInfo.name }} API key is configured. Enter a new one to replace it.</template>
+            <template v-else>Enter your {{ configuringInfo.name }} API key.</template>
+            <template v-if="configuringInfo.key_url">
+              Get a key at <a :href="configuringInfo.key_url" target="_blank" rel="noopener">{{ configuringInfo.key_url }}</a>.
+            </template>
+            Keys are stored in your operating system's credential store.
+          </p>
+          <div class="inline-row">
+            <input
+              v-model="apiKeyInput"
+              type="password"
+              class="api-key-input"
+              :placeholder="`${configuringInfo.name} API key`"
+              autocomplete="off"
+              @keydown.enter="saveKey"
+            />
+            <button class="btn-primary btn-sm" :disabled="!apiKeyInput.trim()" @click="saveKey">Save key</button>
+          </div>
+          <div v-if="apiKeyError" class="error-banner"><span class="material-icons error-icon">warning</span>{{ apiKeyError }}</div>
+          <div v-else-if="apiKeySuccess" class="success-banner banner">{{ apiKeySuccess }}</div>
+        </template>
         <div v-if="configuringInfo.effort_levels?.length" class="inline-row">
           <label class="modal-label inline-label" for="effort-select">Effort</label>
           <select
             id="effort-select"
             class="model-select"
             :value="configuringInfo.effort ?? ''"
-            @change="p.setClaudeEffort(($event.target as HTMLSelectElement).value)"
+            @change="p.setEffort(configuring, ($event.target as HTMLSelectElement).value)"
           >
             <option value="">Model default</option>
             <option v-for="level in configuringInfo.effort_levels" :key="level" :value="level">{{ EFFORT_LABELS[level] ?? level }}</option>
           </select>
-          <span class="settings-hint">Higher levels think longer and cost more.</span>
+          <span class="settings-hint">
+            Higher levels think longer and {{ configuringInfo.agent ? 'reach the limits of your plan sooner' : 'cost more' }}.
+          </span>
         </div>
-        <div v-if="configuringInfo.has_key" class="inline-row">
+        <div v-if="configuringInfo.has_key && !configuringInfo.agent" class="inline-row">
           <button class="btn-secondary btn-sm" :disabled="refreshingModels" @click="refreshModels(configuring)">
             <span class="material-icons btn-icon" :class="{ spinning: refreshingModels }">refresh</span>
             {{ refreshingModels ? 'Loading…' : 'Load available models' }}
           </button>
           <span class="settings-hint">Adds every model your key can use to the model list.</span>
         </div>
-        <div v-if="refreshError" class="error-banner"><span class="material-icons error-icon">warning</span>{{ refreshError }}</div>
+        <div v-if="refreshError && !configuringInfo.agent" class="error-banner"><span class="material-icons error-icon">warning</span>{{ refreshError }}</div>
       </div>
 
       <!-- Ollama / LM Studio -->

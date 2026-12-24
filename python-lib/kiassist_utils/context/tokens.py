@@ -32,12 +32,11 @@ Example::
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import replace
 from typing import Any, Dict, List, Optional
 
-from ..ai.base import AIMessage, AIProvider, AIResponse
+from ..ai.base import AIMessage, AIProvider, AIResponse, transcript
 from .tool_results import ToolResultPager
 
 logger = logging.getLogger(__name__)
@@ -253,7 +252,7 @@ class ContextWindowManager:
         # reject tool calls in the history when no tools are offered.
         request = AIMessage(
             role="user",
-            content=f"{_SUMMARY_PROMPT}\n\n<conversation>\n{_transcript(head)}\n</conversation>",
+            content=f"{_SUMMARY_PROMPT}\n\n<conversation>\n{transcript(head)}\n</conversation>",
         )
         try:
             response: AIResponse = provider.chat([request])
@@ -273,17 +272,3 @@ class ContextWindowManager:
             first = replace(rest[0], content=f"{summary}\n\n[Next message]\n{rest[0].content}")
             return [first] + rest[1:]
         return [AIMessage(role="user", content=summary)] + rest
-
-
-def _transcript(messages: List[AIMessage]) -> str:
-    """Write *messages* out as plain text for the summary request."""
-    lines: List[str] = []
-    for msg in messages:
-        if msg.content:
-            lines.append(f"{msg.role.upper()}: {msg.content}")
-        for call in msg.tool_calls:
-            arguments = json.dumps(call.arguments, ensure_ascii=False, default=str)
-            lines.append(f"TOOL CALL {call.name}: {arguments}")
-        for result in msg.tool_results:
-            lines.append(f"TOOL {'ERROR' if result.is_error else 'RESULT'}: {result.content}")
-    return "\n\n".join(lines)

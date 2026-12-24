@@ -92,6 +92,7 @@ class _Scripted:
     """
 
     hides_deferred_tools = False
+    fixed_tools = False
 
     def __init__(self, replies):
         self._replies = {_task(name).prompt: iter(given) for name, given in replies.items()}

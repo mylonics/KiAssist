@@ -89,6 +89,7 @@ function Notice() {
       <p className="notice">
         {dock.provider.not_ready_reason || 'No AI model is set up.'}{' '}
         <button type="button" className="link" onClick={() => dock.openMainWindow()}>Set it up in KiAssist</button>
+        {dock.provider.agent && <> or <button type="button" className="link" onClick={() => dock.checkProvider()}>check again</button></>}
       </p>
     );
   }

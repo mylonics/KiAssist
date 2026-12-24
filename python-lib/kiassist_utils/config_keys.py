@@ -15,8 +15,10 @@ class ConfigKeys:
     SECONDARY_PROVIDER = "last_secondary_provider"
     SECONDARY_MODEL = "last_secondary_model"
 
-    # Claude effort level: low | medium | high | xhigh | max; unset = default
+    # Effort levels: low | medium | high | xhigh | max; unset = default
     CLAUDE_EFFORT = "claude_effort"
+    CLAUDE_CODE_EFFORT = "claude_code_effort"
+    CODEX_EFFORT = "codex_effort"
 
     # Steps a reply may take before it asks whether to go on
     STEP_LIMIT = "chat_step_limit"

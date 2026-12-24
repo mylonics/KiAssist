@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -18,6 +19,8 @@ from typing import Optional, List, Dict, Any
 import webview
 
 from .api_key import ApiKeyStore
+from .ai.agent_cli import AgentStatus, JsonProcess
+from .ai.agents import AGENTS, AgentStatuses, describe_agent
 from .ai.base import EFFORT_LEVELS, AIImage, AIMessage, AIProvider, AIToolCall, AIToolResult
 from .call_guard import CallGuard
 from .chat_tools import (
@@ -104,6 +107,22 @@ _PROVIDER_REGISTRY: List[Dict[str, Any]] = [
         "key_min_length": 30,
     },
     {
+        # Claude Code and Codex are programs that the user has signed in to,
+        # so that a subscription pays instead of an API key.
+        "id": "claude-code",
+        "name": "Claude Code",
+        # Until the program has told which models there are.
+        "models": [
+            {"id": "sonnet", "name": "Claude Sonnet"},
+            {"id": "haiku", "name": "Claude Haiku"},
+            {"id": "opus", "name": "Claude Opus"},
+        ],
+        "default_model": "sonnet",
+        "key_url": "",
+        "key_prefix": "",
+        "key_min_length": 0,
+    },
+    {
         "id": "openai",
         "name": "OpenAI",
         "models": [
@@ -115,6 +134,15 @@ _PROVIDER_REGISTRY: List[Dict[str, Any]] = [
         "key_url": "https://platform.openai.com/api-keys",
         "key_prefix": "sk-",
         "key_min_length": 20,
+    },
+    {
+        "id": "codex",
+        "name": "Codex",
+        "models": [{"id": "default", "name": "Codex default"}],
+        "default_model": "default",
+        "key_url": "",
+        "key_prefix": "",
+        "key_min_length": 0,
     },
     {
         "id": "local",
@@ -151,6 +179,23 @@ _PROVIDER_REGISTRY: List[Dict[str, Any]] = [
     },
 ]
 
+
+#: Models of providers that tell only later which ones they have.
+_LISTED_LATER = {
+    "claude": re.compile(r"claude-"),
+    "claude-code": re.compile(r"claude-|fable$"),
+    "codex": re.compile(r"gpt-|codex-|o\d"),
+}
+
+#: Providers whose models can put more or less work into a reply.
+_EFFORT_KEYS = {
+    "claude": ConfigKeys.CLAUDE_EFFORT,
+    "claude-code": ConfigKeys.CLAUDE_CODE_EFFORT,
+    "codex": ConfigKeys.CODEX_EFFORT,
+}
+
+#: Added for a provider that cannot load tools later.
+_TOOLS_ARE_LOADED = "All tools are loaded from the start. There is no `load_tools`, whatever is said about it above."
 
 #: About what a picture of a sheet costs with any provider.
 _TOKENS_PER_IMAGE = 1_500
@@ -362,6 +407,7 @@ class KiAssistAPI(DesignCalls):
         # Model lists fetched from provider APIs (fetch_provider_models),
         # accepted by model validation alongside the static registry.
         self._fetched_models: Dict[str, List[Dict[str, str]]] = {}
+        self._agents = AgentStatuses(changed=lambda: self.events.publish("providers"))
         self._shutdown_done = False
         self.current_session_id: Optional[str] = None
         self._current_project_path: Optional[str] = None
@@ -577,6 +623,8 @@ class KiAssistAPI(DesignCalls):
                 msg = err or f"Ollama server not reachable at {base_url}"
                 return msg
             return None
+        if provider_id in AGENTS:
+            return self._agents.last(provider_id).problem or None
         # Cloud providers — need an API key.
         if not self.api_key_store.has_api_key(provider_id):
             entry = next(
@@ -625,8 +673,9 @@ class KiAssistAPI(DesignCalls):
         valid.update(m["id"] for m in self._fetched_models.get(provider_id, []) if m.get("id"))
         if model and model in valid:
             return model
-        # A Claude model picked from the fetched list in an earlier session.
-        if provider_id == "claude" and model and model.startswith("claude-"):
+        # A model picked from the fetched list in an earlier session.
+        listed_later = _LISTED_LATER.get(provider_id)
+        if model and listed_later and listed_later.match(model):
             return model
         if provider_id == "gemma4":
             try:
@@ -678,6 +727,9 @@ class KiAssistAPI(DesignCalls):
         1. ``gemma4`` if any Gemma GGUF is already downloaded.
         2. The first cloud provider with a configured API key.
         3. ``local`` if an Ollama server is reachable.
+
+        Claude Code and Codex are left to the user, who may have them for
+        other work and not want KiAssist to use up their plan.
 
         Falls back to leaving the existing default in place (which
         triggers the Gemma onboarding flow in the UI).
@@ -890,11 +942,18 @@ class KiAssistAPI(DesignCalls):
                 entry["server_status"] = self._local_model_manager.get_server_status()
                 entry["engine_installed"] = self._engine.find_server_binary() is not None
                 entry["models"] = self._gemma_model_choices()
+            elif info["id"] in AGENTS:
+                entry["has_key"] = True  # it needs none
+                status = self._agents.last(info["id"])
+                entry["agent"] = describe_agent(info["id"], status)
+                entry["models"] = self._agent_models(info, status)
             else:
                 entry["has_key"] = self.api_key_store.has_api_key(info["id"])
-            if info["id"] == "claude":
-                entry["effort"] = self._claude_effort() or ""
-                entry["effort_levels"] = list(EFFORT_LEVELS)
+            if info["id"] in _EFFORT_KEYS:
+                entry["effort"] = self._effort(info["id"]) or ""
+                entry["effort_levels"] = (
+                    self._agents.last(info["id"]).efforts if info["id"] in AGENTS else None
+                ) or list(EFFORT_LEVELS)
             # Merge models discovered via fetch_provider_models().
             known = {m["id"] for m in entry["models"]}
             entry["models"] += [
@@ -915,6 +974,22 @@ class KiAssistAPI(DesignCalls):
             "secondary_model": self.secondary_model,
         }
 
+    def _agent_models(self, info: Dict[str, Any], status: AgentStatus) -> List[Dict[str, str]]:
+        """Return the models of Claude Code or Codex, as far as they are known."""
+        models = [dict(model) for model in info["models"]]
+        if status.models:
+            # "default" stays: it is what the program itself would use.
+            models = [*(model for model in models if model["id"] == "default"), *status.models]
+        chosen = [
+            model for provider, model in (
+                (self.current_provider_name, self.current_model), (self.secondary_provider_name, self.secondary_model),
+            ) if provider == info["id"]
+        ]
+        for model in dict.fromkeys(chosen):
+            if all(model != known["id"] for known in models):
+                models.append({"id": model, "name": model})
+        return models
+
     def _gemma_model_choices(self) -> List[Dict[str, Any]]:
         """Model dropdown entries for gemma4: known variants + extra GGUFs."""
         choices = []
@@ -933,8 +1008,8 @@ class KiAssistAPI(DesignCalls):
         """Set the active AI provider and model.
 
         Args:
-            provider: Provider ID (``gemini``, ``claude``, ``openai``,
-                ``local`` or ``gemma4``).
+            provider: Provider ID (``gemini``, ``claude``, ``claude-code``,
+                ``openai``, ``codex``, ``local`` or ``gemma4``).
             model: Model id.  If the model is not in the provider's registry,
                 discovered local models or fetched model list, it is coerced
                 to the provider's default and a ``warning`` is returned.
@@ -989,8 +1064,8 @@ class KiAssistAPI(DesignCalls):
             result["warning"] = coerced_warning or (
                 f"No API key configured for {provider}. Please add one via Settings."
             )
-        elif coerced_warning:
-            result["warning"] = coerced_warning
+        elif warning := coerced_warning or (self._agents.now(provider).problem if provider in AGENTS else ""):
+            result["warning"] = warning
         return result
 
     def _warm_start_gemma(self, model: str) -> None:
@@ -1065,6 +1140,10 @@ class KiAssistAPI(DesignCalls):
                     "Install it with: pip install openai"
                 ) from exc
 
+        if agent := AGENTS.get(provider_name):
+            # If it is missing or signed out, the first request says so.
+            return agent.provider(model, effort=self._effort(provider_name))
+
         api_key = self.api_key_store.get_api_key(provider_name)
         if not api_key:
             return None
@@ -1087,7 +1166,7 @@ class KiAssistAPI(DesignCalls):
                     "The 'anthropic' package is required for Claude. "
                     "Install with: pip install kiassist-utils[ai]"
                 ) from exc
-            return ClaudeProvider(api_key, model, effort=self._claude_effort())
+            return ClaudeProvider(api_key, model, effort=self._effort("claude"))
 
         if provider_name == "openai":
             try:
@@ -1101,25 +1180,28 @@ class KiAssistAPI(DesignCalls):
 
         return None
 
-    def _claude_effort(self) -> Optional[str]:
+    def _effort(self, provider: str) -> Optional[str]:
         """Return the saved effort level, or ``None`` for the model's default."""
-        value = self._get_config().get(ConfigKeys.CLAUDE_EFFORT)
+        value = self._get_config().get(_EFFORT_KEYS[provider])
         return value if value in EFFORT_LEVELS else None
 
-    def set_claude_effort(self, effort: Optional[str] = None) -> Dict[str, Any]:
-        """Set how much work Claude puts into each reply.
+    def set_effort(self, provider: str, effort: Optional[str] = None) -> Dict[str, Any]:
+        """Set how much work a model puts into each reply.
 
         Args:
+            provider: ``"claude"``, ``"claude-code"`` or ``"codex"``.
             effort: ``"low"``, ``"medium"``, ``"high"``, ``"xhigh"`` or
                 ``"max"``; empty or ``None`` for the model's default.
         """
+        if provider not in _EFFORT_KEYS:
+            return {"success": False, "error": f"{provider} has no effort setting."}
         if effort and effort not in EFFORT_LEVELS:
             return {"success": False, "error": f"Unknown effort level: {effort}"}
-        update_config({ConfigKeys.CLAUDE_EFFORT: effort or None})
+        update_config({_EFFORT_KEYS[provider]: effort or None})
         # Providers carry the setting; make the next request build new ones.
-        if self.current_provider_name == "claude":
+        if self.current_provider_name == provider:
             self.current_provider = None
-        if self.secondary_provider_name == "claude":
+        if self.secondary_provider_name == provider:
             self.secondary_provider = None
         return {"success": True, "effort": effort or ""}
 
@@ -1507,8 +1589,8 @@ class KiAssistAPI(DesignCalls):
         """Set the secondary (lightweight/cheap) AI provider and model.
 
         Args:
-            provider: Provider ID (``gemini``, ``claude``, ``openai``, or
-                      ``local``).
+            provider: Provider ID (``gemini``, ``claude``, ``claude-code``,
+                      ``openai``, ``codex``, ``local`` or ``gemma4``).
             model:    Model shortcut string.  Validated and coerced to the
                       provider's ``default_model`` if unknown.
 
@@ -1551,8 +1633,8 @@ class KiAssistAPI(DesignCalls):
             result["warning"] = coerced_warning or (
                 f"No API key configured for {provider}. Please add one via Settings."
             )
-        elif coerced_warning:
-            result["warning"] = coerced_warning
+        elif warning := coerced_warning or (self._agents.now(provider).problem if provider in AGENTS else ""):
+            result["warning"] = warning
         return result
 
     # ------------------------------------------------------------------
@@ -1910,13 +1992,13 @@ class KiAssistAPI(DesignCalls):
     # API key management
     # ------------------------------------------------------------------
 
-    # Providers that run fully locally and never require an API key.
-    _LOCAL_PROVIDERS = frozenset({"local", "gemma4"})
+    # Providers that run locally or have a sign-in of their own.
+    _KEYLESS_PROVIDERS = frozenset({"local", "gemma4", *AGENTS})
 
     def check_api_key(self, provider: Optional[str] = None) -> bool:
         """Check if an API key is stored for *provider* (default: current provider).
 
-        Local providers (``"local"``, ``"gemma4"``) are always considered
+        Local providers, Claude Code and Codex are always considered
         configured because they do not require an API key.
 
         Args:
@@ -1926,7 +2008,7 @@ class KiAssistAPI(DesignCalls):
             ``True`` if an API key exists (or the provider needs no key).
         """
         target = (provider or self.current_provider_name).lower().strip()
-        if target in self._LOCAL_PROVIDERS:
+        if target in self._KEYLESS_PROVIDERS:
             logger.debug("check_api_key(%r) -> True (no key needed)", target)
             return True
         has_key = self.api_key_store.has_api_key(target)
@@ -1936,7 +2018,7 @@ class KiAssistAPI(DesignCalls):
     def get_api_key(self, provider: Optional[str] = None) -> Optional[str]:
         """Get the stored API key for *provider* (default: current provider).
 
-        Local providers (``"local"``, ``"gemma4"``) do not use API keys; this
+        Local providers, Claude Code and Codex do not use API keys; this
         returns ``None`` for them without consulting the key store.
 
         Args:
@@ -1946,7 +2028,7 @@ class KiAssistAPI(DesignCalls):
             The API key or ``None``.
         """
         target = (provider or self.current_provider_name).lower().strip()
-        if target in self._LOCAL_PROVIDERS:
+        if target in self._KEYLESS_PROVIDERS:
             return None
         return self.api_key_store.get_api_key(target)
 
@@ -2266,13 +2348,15 @@ class KiAssistAPI(DesignCalls):
                     if run.sees or schema["name"] != "kicad_picture"
                 ] or None
                 use_tools = tool_schemas is not None
+                if use_tools and provider.fixed_tools:
+                    system_prompt = f"{system_prompt or ''}\n\n{_TOOLS_ARE_LOADED}".strip()
 
                 # Budget check: the system prompt + tool schemas must leave
                 # room for the conversation.  Tools are dropped (with a
                 # visible notice) before giving up.
                 overhead_sys = len(system_prompt or "") // 4
                 overhead_tools = sum(
-                    len(json.dumps(t)) for t in visible_tools(tool_schemas or [])
+                    len(json.dumps(t)) for t in visible_tools(tool_schemas or [], fixed=provider.fixed_tools)
                 ) // 4
                 window = run.context_window
                 if window:
@@ -2311,7 +2395,9 @@ class KiAssistAPI(DesignCalls):
 
             # Cache what the model actually saw for the "context sent" view.
             self._last_system_prompt = system_prompt or ""
-            self._last_tool_names = [t["name"] for t in visible_tools(tool_schemas or [], msgs)]
+            self._last_tool_names = [
+                t["name"] for t in visible_tools(tool_schemas or [], msgs, fixed=provider.fixed_tools)
+            ]
 
             future = asyncio.run_coroutine_threadsafe(
                 self._stream_async(
@@ -2357,6 +2443,9 @@ class KiAssistAPI(DesignCalls):
                 store.append(run.session_id, message, meta=meta)
             except Exception as persist_exc:  # noqa: BLE001 - the reply goes on without it
                 logger.warning("Could not save a step of the reply: %s", persist_exc)
+
+        if tool_schemas and provider.fixed_tools:
+            tool_schemas = visible_tools(tool_schemas, fixed=True)
 
         while True:
             accumulated_tool_calls: List[Any] = []
@@ -3070,7 +3159,9 @@ class KiAssistAPI(DesignCalls):
 
         # Tool schemas that would be exposed.
         try:
-            tool_names = [tool["name"] for tool in visible_tools(self._get_tool_list())]
+            tool_names = [
+                tool["name"] for tool in visible_tools(self._get_tool_list(), fixed=self.current_provider_name in AGENTS)
+            ]
         except Exception:
             tool_names = []
 
@@ -3097,6 +3188,8 @@ class KiAssistAPI(DesignCalls):
         * ``local``   — delegates to :meth:`get_local_models`.
         * ``gemma4``  — returns the locally downloaded variants.
         * ``claude``  — uses the Anthropic Models API.
+        * ``claude-code``, ``codex`` — ask the program, and check again if it
+          is installed and signed in.
 
         Returns:
             Dict with ``models`` (list of ``{id, name}``) or an ``error``
@@ -3118,6 +3211,12 @@ class KiAssistAPI(DesignCalls):
                     if m.get("downloaded")
                 ]
                 return {"success": True, "models": gemma_models}
+            if provider in AGENTS:
+                status = self._agents.now(provider, again=True)
+                if status.problem:
+                    return {"success": False, "error": status.problem}
+                info = next(p for p in _PROVIDER_REGISTRY if p["id"] == provider)
+                return {"success": True, "models": self._agent_models(info, status)}
             if provider == "gemini":
                 api_key = self.api_key_store.get_api_key("gemini")
                 if not api_key:
@@ -6575,6 +6674,8 @@ class KiAssistAPI(DesignCalls):
                 run.thread.join(timeout=5)
         if self.server is not None:
             self.server.stop()
+        # A thread that waits for one of these would keep the app from closing.
+        JsonProcess.stop_all()
         # Stop the local model server so it doesn't outlive the app.
         try:
             self._local_model_manager.stop_server()

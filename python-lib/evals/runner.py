@@ -19,6 +19,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence
 
+from kiassist_utils.ai.agents import AGENTS
 from kiassist_utils.api_key import ApiKeyStore
 from kiassist_utils.config_keys import ConfigKeys
 from kiassist_utils.config_store import kiassist_home, load_config, update_config
@@ -29,10 +30,11 @@ from .tasks import Task
 
 #: Settings of the user's that belong to the model.
 _MODEL_SETTINGS = (
-    ConfigKeys.CLAUDE_EFFORT, ConfigKeys.LLAMA_BACKEND, ConfigKeys.LOCAL_N_CTX, ConfigKeys.LOCAL_TOOLS_ENABLED,
+    ConfigKeys.CLAUDE_EFFORT, ConfigKeys.CLAUDE_CODE_EFFORT, ConfigKeys.CODEX_EFFORT,
+    ConfigKeys.LLAMA_BACKEND, ConfigKeys.LOCAL_N_CTX, ConfigKeys.LOCAL_TOOLS_ENABLED,
 )
 _KEY_VARIABLES = {"claude": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY", "openai": "OPENAI_API_KEY"}
-_LOCAL = ("local", "gemma4")
+_KEYLESS = ("local", "gemma4", *AGENTS)
 _POLL_S = 0.05
 _END_S = 10.0
 
@@ -132,7 +134,7 @@ def choose_model(wanted: str, keys: ApiKeyStore) -> Model:
             )
         model = Model(having[0]["id"], having[0]["default_model"])
 
-    if model.provider not in _LOCAL and not keys.has_api_key(model.provider):
+    if model.provider not in _KEYLESS and not keys.has_api_key(model.provider):
         raise CannotRun(
             f"There is no API key for {model}. Add one in KiAssist's settings or set "
             f"{_KEY_VARIABLES[model.provider]}, or choose another model with --model."
@@ -156,6 +158,8 @@ def open_app(model: Model, keys: ApiKeyStore) -> Iterator[Any]:
     try:
         if model.provider == "local":
             app._cached_local_models()  # looks for the server and waits for it
+        elif model.provider in AGENTS:
+            app._agents.now(model.provider)  # the same for Claude Code and Codex
         if reason := app._provider_ready_reason(model.provider):
             raise CannotRun(
                 f"{reason} Set it up in KiAssist's settings, or choose another model with --model, like claude/sonnet."
@@ -315,7 +319,8 @@ def run_tasks(
     """
     keys = ApiKeyStore()
     model = choose_model(wanted, keys)
-    keys.get_api_key(model.provider)  # from the user's settings, before the sandbox hides them
+    if model.provider in (*_KEY_VARIABLES, "local"):
+        keys.get_api_key(model.provider)  # from the user's settings, before the sandbox hides them
     results = []
     with model_sandbox(model) as folder, open_app(model, keys) as app:
         begin(model)

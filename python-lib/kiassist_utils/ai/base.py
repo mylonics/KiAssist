@@ -28,7 +28,7 @@ import base64
 import json
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Tuple
 
 
 # ---------------------------------------------------------------------------
@@ -205,6 +205,20 @@ def parse_tool_arguments(raw: Optional[str]) -> Tuple[Dict[str, Any], str]:
     return parsed, ""
 
 
+def transcript(messages: Sequence[AIMessage]) -> str:
+    """Write *messages* out as plain text, for a model that gets them in one piece."""
+    lines: List[str] = []
+    for msg in messages:
+        if msg.content:
+            lines.append(f"{msg.role.upper()}: {msg.content}")
+        for call in msg.tool_calls:
+            arguments = json.dumps(call.arguments, ensure_ascii=False, default=str)
+            lines.append(f"TOOL CALL {call.name}: {arguments}")
+        for result in msg.tool_results:
+            lines.append(f"TOOL {'ERROR' if result.is_error else 'RESULT'}: {result.content}")
+    return "\n\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # Tool schema type alias
 # ---------------------------------------------------------------------------
@@ -282,6 +296,10 @@ class AIProvider(ABC):
     #: ``deferred`` hidden from the model until a result names them.  Others
     #: get a list that grows (:func:`kiassist_utils.tool_catalog.visible_tools`).
     hides_deferred_tools: bool = False
+
+    #: True when a chat keeps the tools it started with.  Such a provider gets
+    #: every tool at once (:func:`kiassist_utils.tool_catalog.visible_tools`).
+    fixed_tools: bool = False
 
     # ------------------------------------------------------------------
     # Optional convenience helpers

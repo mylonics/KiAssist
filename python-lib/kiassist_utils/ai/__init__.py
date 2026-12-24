@@ -33,6 +33,8 @@ _PROVIDER_MAP = {
     "ClaudeProvider": (".claude", "ClaudeProvider"),
     "OpenAIProvider": (".openai", "OpenAIProvider"),
     "OllamaProvider": (".ollama", "OllamaProvider"),
+    "ClaudeCodeProvider": (".claude_code", "ClaudeCodeProvider"),
+    "CodexProvider": (".codex", "CodexProvider"),
 }
 
 
@@ -62,6 +64,8 @@ __all__ = [
     "ClaudeProvider",
     "OpenAIProvider",
     "OllamaProvider",
+    "ClaudeCodeProvider",
+    "CodexProvider",
     # Executor
     "ToolExecutor",
 ]
