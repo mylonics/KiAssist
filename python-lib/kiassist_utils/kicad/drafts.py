@@ -1,0 +1,483 @@
+"""Edits as drafts: made on a copy, checked and shown, then placed.
+
+``make`` works out an edit on a copy of the design and says what it does.
+``place`` puts exactly that into the design: as one undo step when it is open
+in KiCad, otherwise into its files.  ``undo`` takes it back.
+"""
+
+from __future__ import annotations
+
+import functools
+import itertools
+import logging
+import tempfile
+import threading
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, NamedTuple, Sequence, Tuple
+
+from .board_edits import SYNC, BoardEditor, sync_settings
+from .changeset import (
+    ChangeSet, Item, Snapshot, apply_changes, compare, is_schematic, read_items, sheet_key, still_the_same, take_snapshot,
+)
+from .checks import Issue, new_and_fixed, run_checks
+from .design import (
+    Design, Files, editor_of, find_design, format_version, read_current, read_open, replace_files, write_copy,
+)
+from .pictures import Picture, board_picture, sheet_pictures
+from .schematic_edits import EditError, PinNets, SchematicEditor, joined_nets, pin_nets, reference_key
+from .session import KiCadError, connect, libraries_ready, open_document, windowless
+
+logger = logging.getLogger(__name__)
+
+_KEPT = 20
+_SHOWN = 40
+
+
+class Sheet(NamedTuple):
+    name: str  #: for example ``/Power/``
+    page: str
+    file: str
+
+
+@dataclass
+class Draft:
+    """An edit that was worked out on a copy."""
+
+    id: str
+    design: Design
+    sentences: List[str]
+    notes: List[str]
+    changes: ChangeSet
+    #: Net of each pin before and after, where it is not the same.
+    nets: Dict[Tuple[str, str], Tuple[str, str]]
+    new_issues: List[Issue]
+    fixed_issues: List[Issue]
+    issue_count: int
+    #: Set when KiCad makes the change itself, from the schematic.
+    sync: Any = None
+    #: The sheets of a schematic, by their key.
+    sheets: Dict[str, Sheet] = field(default_factory=dict)
+    pictures: List[Picture] = field(default_factory=list)
+    #: The files of the design before the change, and with it.
+    before: Files = field(default_factory=dict, repr=False)
+    after: Files = field(default_factory=dict, repr=False)
+    #: The schematic a board is updated from.
+    source: Files = field(default_factory=dict, repr=False)
+    #: What was added or changed, as KiCad showed it right after placing.
+    placed: List[Item] = field(default_factory=list, repr=False)
+    #: What was asked for, to work it out again without some of it.
+    path: str = ""
+    edits: List[Dict[str, Any]] = field(default_factory=list, repr=False)
+    #: Changes of the assistant's draft that the user does not want.
+    left_out: List[str] = field(default_factory=list)
+    state: str = "draft"  #: then ``"open"`` or ``"files"`` by where it was placed, or ``"undone"``
+
+    @property
+    def check(self) -> str:
+        return "DRC" if self.design.is_board else "ERC"
+
+    @property
+    def removes_parts(self) -> bool:
+        """True when a part of the design would be gone afterwards."""
+        return any(
+            item.kind == "FootprintInstance"
+            or item.kind == "SchematicSymbolInstance" and not item.wrapper.reference.startswith("#")
+            or item.kind in ("SheetSymbol", "Zone")
+            for item in self.changes.removed
+        )
+
+    @property
+    def summary(self) -> str:
+        """The change in one line."""
+        more = len(self.sentences) - 1
+        return self.sentences[0] + (f" and {more} more change{'s' if more > 1 else ''}" if more else "")
+
+    def warnings(self) -> List[str]:
+        said = list(dict.fromkeys(self.notes))
+        if new := sum(issue.severity == "error" for issue in self.new_issues):
+            said.append(f"{self.check} finds {new} new error{'s' if new > 1 else ''}.")
+        return said
+
+    def to_dict(self, *, pictures: bool = False) -> Dict[str, Any]:
+        nets = [
+            f"{reference}.{pin}: {_shown(new)} (was {_shown(old)})"
+            for (reference, pin), (old, new) in sorted(
+                self.nets.items(), key=lambda entry: (*reference_key(entry[0][0]), reference_key(entry[0][1])),
+            )
+        ]
+        found: Dict[str, Any] = {
+            "draft_id": self.id, "file": str(self.design.root), "state": self.state,
+            "changes": self.sentences, "nets": _cut(nets), "warnings": self.warnings(), "check": self.check,
+            "new_issues": _cut([issue.to_dict() for issue in self.new_issues]),
+            "fixed_issues": _cut([str(issue) for issue in self.fixed_issues]),
+            "issue_count": self.issue_count, "left_out": self.left_out,
+            "can_skip": len(self.edits) > 1 and not self.sync,
+        }
+        if pictures:
+            found["pictures"] = [picture.to_dict() for picture in self.pictures]
+        return found
+
+
+def _shown(net: str) -> str:
+    return "not connected" if not net or net.startswith("unconnected-(") else net
+
+
+def _cut(entries: List[Any]) -> List[Any]:
+    if len(entries) <= _SHOWN:
+        return entries
+    return [*entries[:_SHOWN], f"{len(entries) - _SHOWN} more"]
+
+
+def _different(before: PinNets, after: PinNets) -> Dict[Tuple[str, str], Tuple[str, str]]:
+    found = {}
+    for pin in {**before, **after}:
+        old, new = before.get(pin, ""), after.get(pin, "")
+        # KiCad names a net without a label after one of its pins, so the name
+        # can change while the connection stays the same.  Still worth a line.
+        if pin in after and _shown(old) != _shown(new) and not pin[0].startswith("#"):
+            found[pin] = (old, new)
+    return found
+
+
+def _pad_nets(snapshot: Snapshot) -> PinNets:
+    return {
+        (item.wrapper.reference_field.text.value, pad.number): pad.net.name
+        for item in snapshot.values() if item.kind == "FootprintInstance"
+        for pad in item.wrapper.definition.pads if pad.number
+    }
+
+
+def _references(items: Sequence[Item]) -> List[str]:
+    names = {i.wrapper.reference_field.text.value for i in items if i.kind == "FootprintInstance"}
+    return sorted(names - {""}, key=reference_key)
+
+
+def _describe_sync(changes: ChangeSet, nets: Dict[Tuple[str, str], Tuple[str, str]]) -> List[str]:
+    added, removed = _references(changes.created), _references(changes.removed)
+    updated = [n for n in _references([after for _, after in changes.updated]) if n not in added]
+    connected = {reference for reference, _ in nets} - set(added)
+    said = []
+    if added:
+        said.append(f"Add {', '.join(added)} from the schematic")
+    if removed:
+        said.append(f"Remove {', '.join(removed)}, not in the schematic any more")
+    if connected:
+        said.append(f"Change the nets of {', '.join(sorted(connected, key=reference_key))}")
+    if rest := [name for name in updated if name not in connected]:
+        said.append(f"Refresh the fields of {len(rest)} part{'s' if len(rest) > 1 else ''} from the schematic")
+    return said
+
+
+def _sync_notes(answer: Any, board: Any, schematic: Any, settings: Any) -> List[str]:
+    """Say what is left to do after a board was updated from its schematic."""
+    said = []
+    if problems := answer.error_count + answer.warning_count:
+        lines = [line.strip() for line in answer.report.splitlines()]
+        said += [line for line in lines if line.startswith(("Error", "Warning"))][:10] or [
+            f"KiCad reports {problems} problem{'s' if problems > 1 else ''} with the update."
+        ]
+    if answer.new_footprint_count:
+        said.append("New parts are at the corner of the page. They still have to be placed.")
+    known = {symbol.reference for symbol in schematic.get_symbols()}
+    extra = sorted({
+        name for footprint in board.get_footprints()
+        if (name := footprint.reference_field.text.value) and name not in known
+        and not footprint.attributes.not_in_schematic
+    }, key=reference_key)
+    if extra and not settings.delete_extra_footprints:
+        said.append(f"On the board but not in the schematic: {', '.join(extra)}. The option delete_extra removes them.")
+    return said
+
+
+def _plain_errors(method: Any) -> Any:
+    """Turn errors of the KiCad connection into ones a user can read."""
+    @functools.wraps(method)
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        from kipy.errors import KiCadError as KipyError
+
+        try:
+            return method(*args, **kwargs)
+        except KipyError as exc:
+            raise KiCadError(f"KiCad reported a problem: {getattr(exc, 'raw_message', '') or exc}") from exc
+
+    return wrapped
+
+
+class DraftStore:
+    """The drafts of this session.  Safe to use from several threads."""
+
+    def __init__(self) -> None:
+        self._drafts: "OrderedDict[str, Draft]" = OrderedDict()
+        self._numbers = itertools.count(1)
+        self._lock = threading.RLock()
+
+    def get(self, draft_id: str) -> Draft:
+        with self._lock:
+            draft = self._drafts.get(str(draft_id))
+        if draft is None:
+            raise KiCadError(f"There is no draft {draft_id!r}. Make a new one.")
+        return draft
+
+    # ---------------------------------------------------------------- make
+
+    @_plain_errors
+    def make(self, path: str, changes: Sequence[Dict[str, Any]]) -> Draft:
+        """Work out *changes* on a copy of the design at *path*."""
+        if isinstance(changes, (str, dict)) or not changes:
+            raise EditError('changes must be a list, for example [{"action": "add_symbol", ...}].')
+        design = find_design(path)
+        sync = None
+        if any(isinstance(change, dict) and change.get("action") == SYNC for change in changes):
+            if len(changes) > 1 or not design.is_board:
+                raise EditError(f"{SYNC} works on a board and must be the only change.")
+            sync = sync_settings(changes[0])
+
+        before = read_current(design)
+        source: Files = {}
+        with tempfile.TemporaryDirectory(prefix="kiassist-draft-", ignore_cleanup_errors=True) as folder:
+            work = Path(folder).resolve()
+            root = write_copy(design, before, work)
+            if sync:
+                source = read_current(design.partner())
+                write_copy(design.partner(), source, work)
+            draft = self._work_out(design, root, changes, sync)
+            draft.before, draft.source = before, source
+            draft.path, draft.edits = str(path), [dict(change) for change in changes]
+            draft.after = {name: (work / name).read_bytes() for name in before}
+            draft.pictures = self._draw(draft, root)
+        self._note_format(draft)
+        with self._lock:
+            draft.id = f"d{next(self._numbers)}"
+            self._drafts[draft.id] = draft
+            while len(self._drafts) > _KEPT:
+                self._drafts.popitem(last=False)
+        return draft
+
+    def without(self, draft_id: str, skip: Sequence[int]) -> Draft:
+        """Work a draft out again, without the changes numbered *skip* (from 0)."""
+        draft = self.get(draft_id)
+        if draft.state != "draft" or draft.sync:
+            raise KiCadError("Single changes of this draft cannot be left out.")
+        left = [edit for number, edit in enumerate(draft.edits) if number not in set(skip)]
+        if not left:
+            raise KiCadError("Nothing would be left of this draft. Decline it instead.")
+        try:
+            smaller = self.make(draft.path, left)
+        except EditError as exc:
+            raise KiCadError(f"The other changes do not work without that one. {exc}") from exc
+        smaller.left_out = [draft.sentences[number] for number in sorted(set(skip)) if 0 <= number < len(draft.sentences)]
+        return smaller
+
+    def replace(self, draft_id: str, chosen_id: str) -> None:
+        """Let *draft_id* stand for the draft that the user chose instead."""
+        with self._lock:
+            chosen = self.get(chosen_id)
+            if self.get(draft_id).state != "draft" or chosen.state != "draft":
+                raise KiCadError(f"Draft {draft_id} was already placed.")
+            self._drafts[draft_id] = chosen
+            chosen.id = draft_id
+
+    @_plain_errors
+    def before_pictures(self, draft_id: str) -> List[Picture]:
+        """Draw the design as it was, in the same places as the draft's pictures."""
+        draft = self.get(draft_id)
+        with tempfile.TemporaryDirectory(prefix="kiassist-before-", ignore_cleanup_errors=True) as folder:
+            root = write_copy(draft.design, draft.before, Path(folder).resolve())
+            return self._draw(draft, root)
+
+    def _work_out(self, design: Design, root: Path, changes: Sequence[Dict[str, Any]], sync: Any) -> Draft:
+        from kipy.proto.common.types import DocumentType
+
+        first = root.with_suffix(".kicad_sch") if sync else root
+        with windowless(first, libraries="footprint" if design.is_board else "symbol") as kicad:
+            if sync:
+                kicad.open_document(str(root), DocumentType.DOCTYPE_PCB)
+            document = kicad.get_board() if design.is_board else kicad.get_schematic()
+            has_fills = design.is_board and any(zone.filled for zone in document.get_zones())
+            if has_fills:
+                document.refill_zones(max_poll_seconds=120, poll_interval_seconds=0.05)
+            old = take_snapshot(document)
+            old_nets = _pad_nets(old) if design.is_board else pin_nets(document)
+            old_issues = run_checks(document, old)
+
+            notes: List[str] = []
+            if sync:
+                notes += _sync_notes(kicad.update_board_from_schematic(sync), document, kicad.get_schematic(), sync)
+                sentences: List[str] = []
+            else:
+                editor = BoardEditor(document) if design.is_board else SchematicEditor(
+                    kicad, document, _sheet_of_file(document, design.sheet_file)
+                )
+                try:
+                    sentences = editor.run(changes)
+                except EditError as exc:
+                    if libraries_ready():
+                        raise
+                    raise EditError(
+                        f"{exc} KiCad's own libraries are not set up on this computer. The user has to open KiCad once "
+                        "and answer its first questions."
+                    ) from None
+                notes += editor.notes
+
+            if has_fills:
+                document.refill_zones(max_poll_seconds=120, poll_interval_seconds=0.05)
+            new = take_snapshot(document)
+            changed = compare(old, new)
+            new_nets = _pad_nets(new) if design.is_board else pin_nets(document)
+            nets = _different(old_nets, new_nets)
+            if not changed:
+                raise EditError("These changes leave the design as it is.")
+            if sync:
+                sentences = _describe_sync(changed, nets)
+            elif not design.is_board:
+                notes += [f"{' and '.join(joined)} are one net now." for joined in joined_nets(old_nets, new_nets)]
+            issues = run_checks(document, new)
+            added, fixed = new_and_fixed(old_issues, issues)
+            document.save()
+            sheets = {
+                sheet_key(sheet): Sheet(
+                    sheet.path.path_human_readable or "/", sheet.page_number,
+                    sheet.filename.replace("\\", "/") or design.root.name,
+                )
+                for sheet in document.iter_sheets()
+            } if not design.is_board else {}
+        return Draft("", design, sentences, notes, changed, nets, added, fixed, len(issues), sync, sheets)
+
+    @staticmethod
+    def _draw(draft: Draft, root: Path) -> List[Picture]:
+        try:
+            if draft.design.is_board:
+                return [board_picture(root, draft.changes)]
+            return sheet_pictures(root, draft.sheets, draft.changes)
+        except (OSError, ValueError) as exc:
+            logger.warning("No picture of the draft: %s", exc)
+            return []
+
+    @staticmethod
+    def _note_format(draft: Draft) -> None:
+        older = [
+            name for name, content in _touched_files(draft).items()
+            if format_version(draft.before[name]) < format_version(content)
+        ]
+        if older:
+            draft.notes.append(
+                f"Placing this saves {', '.join(older)} in the file format of KiCad 11. Older versions cannot open it."
+            )
+
+    # --------------------------------------------------------------- place
+
+    @_plain_errors
+    def place(self, draft_id: str) -> Dict[str, Any]:
+        """Put a draft into the design."""
+        with self._lock:
+            draft = self.get(draft_id)
+            if draft.state != "draft":
+                raise KiCadError(f"Draft {draft.id} was already {'undone' if draft.state == 'undone' else 'placed'}. Make a new one.")
+            editor = editor_of(draft.design)
+            if editor is None:
+                replace_files(draft.design.folder, _touched_files(draft), draft.before)
+                draft.state = "files"
+                return self._placed(
+                    draft, "file", "The design is not open in KiCad, so it is saved to its file. kicad_undo takes it back.",
+                )
+
+            now = read_open(draft.design, editor)
+            if any(now.get(name) != draft.before[name] for name in _touched_files(draft)) or (
+                draft.sync and read_current(draft.design.partner()) != draft.source
+            ):
+                raise KiCadError(
+                    "The design was changed in KiCad since this draft. Make the draft again, so that it fits what is there now."
+                )
+            if draft.sync and {document.kind for document in editor.documents} != {"schematic", "board"}:
+                raise KiCadError(
+                    "KiCad can only update the open board when the schematic is open too. Open both from KiCad's project window."
+                )
+            with open_document(editor.socket, draft.design.root) as document:
+                if draft.sync:
+                    with connect(editor.socket, timeout_ms=60_000) as kicad:
+                        kicad.update_board_from_schematic(draft.sync)
+                else:
+                    apply_changes(document, draft.changes, f"KiAssist: {draft.summary}"[:200])
+                    draft.placed = read_items(document, draft.changes)
+            draft.state = "open"
+            result = self._placed(
+                draft, "KiCad",
+                "It is in the open design as one step, not saved yet. Ctrl+Z in KiCad or kicad_undo takes it back.",
+            )
+            lost = 0 if draft.sync else len(draft.changes.created) + len(draft.changes.updated) - len(draft.placed)
+            if lost:
+                result["warnings"] = [f"KiCad did not keep {lost} of the items."]
+            return result
+
+    @staticmethod
+    def _placed(draft: Draft, where: str, note: str) -> Dict[str, Any]:
+        result: Dict[str, Any] = {"placed": True, "changes": draft.sentences, "where": where, "note": note}
+        if draft.left_out:
+            result["left_out"] = draft.left_out
+            result["note"] += " The user did not want the changes in left_out. Do not make them again."
+        return result
+
+    # ---------------------------------------------------------------- undo
+
+    @_plain_errors
+    def undo(self, draft_id: str) -> Dict[str, Any]:
+        """Take a placed draft back."""
+        with self._lock:
+            draft = self.get(draft_id)
+            if draft.state not in ("open", "files"):
+                raise KiCadError(f"Draft {draft.id} is not in the design.")
+            editor = editor_of(draft.design)
+            by_hand = "Use Edit > Undo in KiCad instead."
+            if editor is None:
+                if draft.state != "files":
+                    raise KiCadError("The design was open in KiCad when this was placed and is closed now. Open it again first.")
+                touched = _touched_files(draft)
+                replace_files(draft.design.folder, {name: draft.before[name] for name in touched}, dict(touched))
+            else:
+                if draft.sync:
+                    raise KiCadError(f"An update from the schematic can only be undone in KiCad. {by_hand}")
+                changes = draft.changes.inverse()
+                with open_document(editor.socket, draft.design.root) as document:
+                    if _loses_references(document, changes):
+                        raise KiCadError(f"This removed a part from a sheet that is used more than once. {by_hand}")
+                    if not still_the_same(document, draft.placed):
+                        raise KiCadError(f"Some of these items were changed since. {by_hand}")
+                    apply_changes(document, changes, f"KiAssist: undo {draft.summary}"[:200])
+            draft.state = "undone"
+            return {"undone": True, "changes": draft.sentences}
+
+
+def _sheet_of_file(document: Any, name: str) -> str:
+    for sheet in document.iter_sheets():
+        if name and sheet.filename.replace("\\", "/") == name:
+            return sheet.path.path_human_readable
+    return "/"
+
+
+def _touched_files(draft: Draft) -> Files:
+    """Return the files that hold what the draft changes."""
+    if draft.design.is_board:
+        return draft.after
+    names = {draft.sheets[key].file for key in draft.changes.sheets}
+    return {name: draft.after[name] for name in sorted(names)}
+
+
+def _loses_references(document: Any, changes: ChangeSet) -> bool:
+    """True when *changes* adds a part to a sheet that is used more than once.
+
+    KiCad cannot be told the reference it had on the other sheets.
+    """
+    if not is_schematic(document):
+        return False
+    files = [sheet.filename for sheet in document.iter_sheets()]
+    file_of = {sheet_key(sheet): sheet.filename for sheet in document.iter_sheets()}
+    return any(
+        item.kind == "SchematicSymbolInstance" and files.count(file_of.get(item.sheet, "")) > 1
+        for item in changes.created
+    )
+
+
+#: Shared by the chat, the tools and the user interface.
+drafts = DraftStore()

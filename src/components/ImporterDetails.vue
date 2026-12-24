@@ -195,6 +195,8 @@ const saveModelsDir = ref('');       // optional custom 3D models dir
 const saveModelsDirMode = ref<'auto' | 'history' | 'custom'>('auto'); // dropdown mode
 const saveLoading = ref(false);
 const saveError = ref('');
+/** Set when the symbol has pins the footprint has no pad for: saves anyway. */
+const saveAnyway = ref<(() => void) | null>(null);
 const saveSuccess = ref('');
 const saveLibsLoaded = ref(false);
 
@@ -459,6 +461,9 @@ function handleDetailsKeydown(e: KeyboardEvent) {
 // Rebuild if the component prop changes
 watch(() => props.component, (c) => {
   fieldRows.value = buildFieldRows(c);
+  saveError.value = '';
+  saveAnyway.value = null;
+  saveSuccess.value = '';
 });
 
 /** Toggle an optional field on/off */
@@ -850,6 +855,7 @@ async function saveToLibrary() {
   const _hasFp = !usingExistingFp && !!props.component.footprint_sexpr;
   const _hasModel = !usingExistingFp && !!props.component.step_data;
   const { symNickname, symPath, fpNickname, fpPath } = _getSaveLibPaths();
+  saveAnyway.value = null;
 
   if (_hasSym && !symNickname && !symPath) {
     saveError.value = 'Please select a symbol library.';
@@ -927,6 +933,7 @@ function cancelOverwrite() {
 async function doSaveToLibrary(
   owSymbol: boolean, owFootprint: boolean, owModel: boolean,
   skipSymbol: boolean, skipFootprint: boolean, skipModel: boolean,
+  allowPinMismatch = false,
 ) {
   const api = getApi();
   if (!api) return;
@@ -940,6 +947,7 @@ async function doSaveToLibrary(
 
   saveLoading.value = true;
   saveError.value = '';
+  saveAnyway.value = null;
   saveSuccess.value = '';
 
   try {
@@ -959,6 +967,7 @@ async function doSaveToLibrary(
       skipFootprint,
       skipModel,
       true,  // save_as_default
+      allowPinMismatch,
     );
 
     if (r?.success) {
@@ -980,6 +989,11 @@ async function doSaveToLibrary(
       );
     } else {
       saveError.value = r?.error || 'Save failed';
+      if (r?.code === 'pin_mismatch') {
+        saveAnyway.value = () => void doSaveToLibrary(
+          owSymbol, owFootprint, owModel, skipSymbol, skipFootprint, skipModel, true,
+        );
+      }
     }
   } catch (e: any) {
     saveError.value = e.message || 'Save failed';
@@ -1390,7 +1404,8 @@ async function doSaveToLibrary(
               <div v-if="saveError" class="notice error" style="margin-top: 0.5rem">
                 <span class="material-icons">error_outline</span>
                 <span class="notice-text">{{ saveError }}</span>
-                <button class="notice-dismiss" @click="saveError = ''" title="Dismiss">
+                <button v-if="saveAnyway" class="close-part-btn" :disabled="saveLoading" @click="saveAnyway()">Save anyway</button>
+                <button class="notice-dismiss" @click="saveError = ''; saveAnyway = null" title="Dismiss">
                   <span class="material-icons">close</span>
                 </button>
               </div>

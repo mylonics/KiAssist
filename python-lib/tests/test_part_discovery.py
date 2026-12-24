@@ -183,6 +183,23 @@ class TestPartImport:
         commit_m.assert_not_called()
         assert "lib_id" not in result["data"]
 
+    def test_warns_when_the_footprint_lacks_pads(self):
+        component = ImportedComponent(
+            name="X1",
+            fields=FieldSet(mpn="X1"),
+            symbol_sexpr=(
+                '(symbol "X1" (symbol "X1_1_1"'
+                ' (pin passive line (at 0 0 0) (length 1) (name "A") (number "1"))'
+                ' (pin passive line (at 0 2 0) (length 1) (name "B") (number "2"))))'
+            ),
+            footprint_sexpr='(footprint "X1" (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))',
+            import_method=ImportMethod.LCSC,
+        )
+        found = ImportResult(success=True, component=component, warnings=[])
+        with mock.patch("kiassist_utils.importer.part_lookup.import_by_part", return_value=found):
+            result = _call("part_import", mpn="X1")
+        assert any("no pad for pin 2" in w for w in result["data"]["warnings"]), result
+
     def test_writes_to_target_libraries(self, tmp_path: Path):
         sym_lib = tmp_path / "imports.kicad_sym"
         fp_dir = tmp_path / "imports.pretty"

@@ -30,10 +30,6 @@ class APIKeyError(KiAssistError):
     """Raised for API key retrieval or validation failures."""
 
 
-class IPCError(KiAssistError):
-    """Raised when KiCad IPC communication fails."""
-
-
 class ProviderError(KiAssistError):
     """Raised when an AI provider call fails."""
 

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, nextTick, watch, onMounted, onUnmounted } from 'vue';
+import { getApi } from '../composables/useApi';
 
 export interface LLMLogEntry {
   id: string;
@@ -77,8 +78,8 @@ function clearEntries() {
   expandedIds.value = new Set();
   expandedSections.value = new Set();
   lastSeenId = null;
-  if (window.pywebview?.api) {
-    window.pywebview.api.clear_llm_log();
+  if (getApi()) {
+    getApi()!.clear_llm_log();
   }
 }
 
@@ -92,7 +93,7 @@ function scrollToBottom() {
 }
 
 async function fetchLog() {
-  if (!window.pywebview?.api) return;
+  if (!getApi()) return;
   try {
     // Determine the fetch point: if there are pending (not-done) entries we
     // already have, re-fetch from the entry *before* the first pending one
@@ -105,7 +106,7 @@ async function fetchLog() {
       fetchSinceId = idx > 0 ? entries.value[idx - 1].id : null;
     }
 
-    const result = await window.pywebview.api.get_llm_log(fetchSinceId);
+    const result = await getApi()!.get_llm_log(fetchSinceId);
     if (result.success && result.entries && result.entries.length > 0) {
       for (const entry of result.entries) {
         // Check if we already have this entry (dedup/update)

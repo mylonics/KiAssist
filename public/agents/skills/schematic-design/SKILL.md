@@ -1,0 +1,17 @@
+---
+name: schematic-design
+description: Conventions for drawing readable schematics and adding a circuit block. Use before adding more than one or two parts to a schematic.
+---
+
+# Schematic design
+
+Follow what the project does already, then `KIASSIST.md`, then this list.
+
+- Build one function per draft: a regulator with its capacitors and divider, a connector with its protection. The user can judge and undo it as a whole.
+- Signals run from left to right, higher voltages are at the top, ground is at the bottom.
+- Use power symbols for supplies and ground. Use the names of the project, not new ones for the same rail.
+- Wire what belongs together directly. Use labels for signals that go further, and hierarchical labels between sheets. Name them after the function: `SENSOR_SCL`, not `NET1`.
+- Every unused pin gets a no-connect flag, unless the datasheet wants it tied.
+- Give each part a value and a footprint. Values with units people know: 100nF, 4.7k, 22uH.
+- Say how you worked out values that matter, such as a divider or a current limit.
+- KiCad gives references itself. Use the ones the draft reports.

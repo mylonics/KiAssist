@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue';
-import { marked } from 'marked';
-import hljs from 'highlight.js';
-import katex from 'katex';
-import 'katex/dist/katex.min.css';
-import DOMPurify from 'dompurify';
-import '../types/pywebview';
-import type { SessionInfo, SessionMessage, StreamPollResult } from '../types/pywebview';
+import type {
+  ApprovalDecision, ApprovalRequest, BackendEvent, KiCadSelection, RunPart, RunState, SessionInfo, SessionMessage, StreamToolEntry,
+} from '../types/backend';
+import { onEvent } from '../shared/backend';
+import { applyEvent } from '../shared/runs';
+import { renderMarkdown } from '../shared/markdown';
+import ApprovalCard from './ApprovalCard.vue';
+import PlacedDraft from './PlacedDraft.vue';
+import ToolStep from './ToolStep.vue';
 import type ApiActivityPanel from './ApiActivityPanel.vue';
 import type { ApiActivityEntry } from './ApiActivityPanel.vue';
 import { getApi, normalizeError, waitForApi } from '../composables/useApi';
@@ -37,7 +39,7 @@ function fullString(val: unknown, maxLen = 20_000): string {
   return s.length > maxLen ? s.substring(0, maxLen) + '\n…(truncated)' : s;
 }
 
-function logApi(method: string, args: unknown[], result: unknown, durationMs: number, success: boolean, isStreamPoll = false) {
+function logApi(method: string, args: unknown[], result: unknown, durationMs: number, success: boolean) {
   const entry: ApiActivityEntry = {
     id: generateEntryId(),
     timestamp: new Date(),
@@ -48,7 +50,6 @@ function logApi(method: string, args: unknown[], result: unknown, durationMs: nu
     responseFull: fullString(result),
     durationMs,
     success,
-    isStreamPoll,
   };
   props.activityPanel?.addEntry(entry);
 }
@@ -69,20 +70,6 @@ async function trackedApiCall<T>(method: string, args: unknown[], fn: () => Prom
   }
 }
 
-// Configure marked with code highlighting
-marked.use({
-  renderer: {
-    code({ text, lang }: { text: string; lang?: string }): string {
-      const validLang = lang && hljs.getLanguage(lang) ? lang : undefined;
-      const highlighted = validLang
-        ? hljs.highlight(text, { language: validLang }).value
-        : hljs.highlightAuto(text).value;
-      return `<pre><code class="hljs${validLang ? ` language-${validLang}` : ''}">${highlighted}</code></pre>`;
-    }
-  },
-  breaks: true,
-});
-
 // ---------------------------------------------------------------------------
 // Types & state
 // ---------------------------------------------------------------------------
@@ -90,15 +77,6 @@ marked.use({
 interface ContextQuestion {
   question: string;
   suggestions: string[];
-}
-
-interface ToolActivityEntry {
-  name: string;
-  label: string;
-  arguments: Record<string, unknown>;
-  duration_ms: number;
-  is_error: boolean;
-  content_summary: string;
 }
 
 /** Structured error metadata attached to an assistant message. */
@@ -124,9 +102,17 @@ interface Message {
   isStreaming?: boolean;
   streamId?: string;
   thinking?: string;
-  toolActivity?: string;
+  /** What the model does besides writing, and since when. */
+  activity?: string | null;
+  activitySince?: number;
+  /** Changes waiting for the user's answer. */
+  approval?: ApprovalRequest | null;
   /** Persistent record of tool calls executed during this turn. */
-  toolHistory?: ToolActivityEntry[];
+  toolHistory?: StreamToolEntry[];
+  /** Text and tool calls in the order they came. */
+  parts?: RunPart[];
+  /** What was selected in KiCad when the user wrote this. */
+  selection?: string;
   /** LLM log id (deep-link to the LLM panel row). */
   logId?: string | null;
   provider?: string;
@@ -147,7 +133,6 @@ interface Message {
 const LEGACY_STORAGE_KEY = 'kiassist-chat-messages';
 const SCROLL_BOTTOM_THRESHOLD = 120; // px from bottom before the scroll-to-bottom button appears
 const MAX_TEXTAREA_HEIGHT = 160; // px cap for the auto-resizing chat input
-const STREAM_POLL_MS = 150;
 
 const prov = useProviders();
 const {
@@ -157,6 +142,8 @@ const {
 } = prov;
 
 const rawMode = ref(false);
+/** The assistant may edit this project without asking, in this chat. */
+const editsAllowed = ref(false);
 const copiedMessageId = ref<string | null>(null);
 const copiedChatHistory = ref(false);
 const messages = ref<Message[]>([]);
@@ -183,7 +170,6 @@ const isLoading = computed(() => activeStreamId.value !== null || startingStream
 const isStreaming = computed(() => activeStreamId.value !== null);
 
 let unmounted = false;
-let steering = false;
 let pendingSessionReload = false;
 
 // Context lifecycle Q&A mode
@@ -198,66 +184,9 @@ function generateMessageId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
 }
 
-function sleep(ms: number) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
 function modelLabel(providerId?: string, modelId?: string): string {
   if (!providerId || !modelId) return modelId ?? '';
   return prov.modelName(providerId, modelId);
-}
-
-// ---------------------------------------------------------------------------
-// Markdown rendering
-// ---------------------------------------------------------------------------
-
-/**
- * Render LaTeX math expressions using KaTeX.
- * Protects math blocks from the markdown parser by replacing them with
- * placeholders, running marked, then restoring the rendered KaTeX HTML.
- */
-function renderMath(html: string): { text: string; placeholders: string[] } {
-  const placeholders: string[] = [];
-  const ph = (i: number) => `\x00MATH${i}\x00`;
-
-  html = html.replace(/\$\$([\s\S]+?)\$\$/g, (_match, tex: string) => {
-    try {
-      placeholders.push(katex.renderToString(tex.trim(), { displayMode: true, throwOnError: false }));
-    } catch {
-      placeholders.push(`<span class="katex-error">${tex}</span>`);
-    }
-    return ph(placeholders.length - 1);
-  });
-
-  html = html.replace(/(?<!\$)\$(?!\$)([^\n$]+?)(?<!\$)\$(?!\$)/g, (_match, tex: string) => {
-    try {
-      placeholders.push(katex.renderToString(tex.trim(), { displayMode: false, throwOnError: false }));
-    } catch {
-      placeholders.push(`<span class="katex-error">${tex}</span>`);
-    }
-    return ph(placeholders.length - 1);
-  });
-
-  return { text: html, placeholders };
-}
-
-function restoreMath(html: string, placeholders: string[]): string {
-  return html.replace(/\x00MATH(\d+)\x00/g, (_m, idx) => placeholders[Number(idx)] ?? '');
-}
-
-function renderMarkdown(text: string, isUser: boolean = false): string {
-  if (!text) return '';
-  if (isUser) {
-    return text
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/\n/g, '<br>');
-  }
-  const { text: protectedText, placeholders } = renderMath(text);
-  const rawHtml = marked.parse(protectedText) as string;
-  const html = DOMPurify.sanitize(rawHtml, { ADD_TAGS: ['span'], ADD_ATTR: ['class', 'style', 'aria-hidden'] });
-  return restoreMath(html, placeholders);
 }
 
 // ---------------------------------------------------------------------------
@@ -327,7 +256,9 @@ function fromSessionMessage(m: SessionMessage): Message {
     sender: m.role === 'user' ? 'user' : 'assistant',
     timestamp: m.timestamp ? new Date(m.timestamp) : new Date(),
     thinking: meta.thinking || undefined,
-    toolHistory: meta.tool_history as ToolActivityEntry[] | undefined,
+    toolHistory: meta.tool_history,
+    parts: meta.parts,
+    selection: meta.selection,
     logId: meta.log_id ?? null,
     provider: meta.provider,
     model: meta.model,
@@ -357,7 +288,7 @@ function mapSession(list: SessionMessage[]): Message[] {
 
 /** Show the session the backend considers active (resumes the latest one). */
 async function loadActiveSession() {
-  if (isLoading.value) {
+  if (startingStream.value || contextBusy.value) {
     pendingSessionReload = true;
     return;
   }
@@ -366,9 +297,17 @@ async function loadActiveSession() {
   try {
     const result = await api.get_active_session();
     if (result.success) {
+      const run = liveRun && !liveRun.done ? liveRun : null;
+      // A question that was just sent, or a reply in another chat, comes first.
+      if (startingStream.value || (run && run.session_id !== result.session_id)) {
+        pendingSessionReload = true;
+        return;
+      }
       exitContextQA();
       currentSessionId.value = result.session_id ?? null;
+      editsAllowed.value = result.edits_allowed ?? false;
       messages.value = mapSession(result.messages ?? []);
+      if (run) showRun(run); // only saved once it is done
       scrollToBottom();
     }
   } catch (e) {
@@ -403,7 +342,7 @@ function clearMessages() {
   }
   isConfirmingClear.value = false;
   messages.value = [];
-  currentSessionId.value = null;
+  editsAllowed.value = false;
   // Start a fresh backend session; the old one stays in the history list.
   const api = getApi();
   if (api) {
@@ -441,6 +380,7 @@ async function resumeSession(sessionId: string) {
     if (result.success && result.messages) {
       exitContextQA();
       currentSessionId.value = sessionId;
+      editsAllowed.value = result.edits_allowed ?? false;
       messages.value = mapSession(result.messages);
       scrollToBottom();
     }
@@ -583,123 +523,196 @@ function buildErrorCard(
   return { ...base, title: 'Request failed', body: err || 'Unknown error' };
 }
 
-function findMessage(id: string): Message | undefined {
-  return messages.value.find(m => m.id === id);
+function sleep(ms: number) {
+  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-/** Merge a (delta) poll snapshot into the streaming bubble. */
-function applyPollResult(msg: Message, poll: StreamPollResult) {
-  if ((poll.text_from ?? 0) === msg.text.length) {
-    msg.text += poll.text ?? '';
-  } else {
-    msg.text = ''; // out of sync: the next poll re-sends from the start
+/** Show the state of a run in its bubble. */
+function copyRun(msg: Message, run: RunState) {
+  msg.text = run.text;
+  msg.thinking = run.thinking;
+  msg.parts = run.parts;
+  msg.toolHistory = run.tool_history;
+  if (msg.activity !== run.activity) {
+    msg.activity = run.activity;
+    msg.activitySince = Date.now() - run.activity_ms;
   }
-  const thinking = msg.thinking ?? '';
-  if ((poll.thinking_from ?? 0) === thinking.length) {
-    if (poll.thinking) msg.thinking = thinking + poll.thinking;
-  } else {
-    msg.thinking = '';
-  }
-  msg.toolActivity = poll.tool_activity || '';
-  if (Array.isArray(poll.tool_history)) msg.toolHistory = poll.tool_history;
-  if (poll.log_id !== undefined) msg.logId = poll.log_id;
-  if (poll.provider) msg.provider = poll.provider;
-  if (poll.model) msg.model = poll.model;
-  if (poll.context_window) msg.contextWindow = poll.context_window;
-  if (poll.usage && Object.keys(poll.usage).length) msg.usage = poll.usage;
+  const isNewQuestion = run.approval && msg.approval?.id !== run.approval.id;
+  msg.approval = run.approval;
+  if (isNewQuestion && !isScrolledUp.value) scrollToBottom();
+  msg.logId = run.log_id;
+  msg.contextWindow = run.context_window;
+  msg.usage = run.usage;
 }
 
-/** Finalize a streaming bubble after `done=true`. */
-function finalizeStream(msg: Message, poll: StreamPollResult, retryText: string) {
+const now = ref(Date.now());
+const clock = setInterval(() => { if (isStreaming.value) now.value = Date.now(); }, 1_000);
+
+function activitySeconds(msg: Message): number {
+  return Math.max(0, Math.floor((now.value - (msg.activitySince ?? now.value)) / 1000));
+}
+
+/** What the assistant is doing besides its steps, with the time once it gets long. */
+function activityText(msg: Message): string {
+  if (!msg.activity || msg.toolHistory?.some(step => step.running)) return '';
+  const seconds = activitySeconds(msg);
+  return seconds >= 3 ? `${msg.activity}… (${seconds} s)` : `${msg.activity}…`;
+}
+
+/** A reply in order; chats of earlier versions only know its text and its tools. */
+function partsOf(msg: Message): RunPart[] {
+  if (msg.parts?.length) return msg.parts;
+  const tools = (msg.toolHistory ?? []).map((_, index) => ({ type: 'tool' as const, index }));
+  return msg.text ? [{ type: 'text', text: msg.text }, ...tools] : tools;
+}
+
+/** Drafts that this message put into the design. */
+function placedDrafts(msg: Message): string[] {
+  const placed = (msg.toolHistory ?? []).filter(entry => entry.name === 'kicad_place' && !entry.is_error);
+  return [...new Set(placed.map(entry => String(entry.arguments.draft_id ?? '')))].filter(Boolean);
+}
+
+async function answerApproval(msg: Message, decision: ApprovalDecision) {
+  const api = getApi();
+  if (!api || !msg.approval || !msg.streamId) return;
+  const { id } = msg.approval;
+  const { streamId } = msg;
+  const result = await trackedApiCall(
+    'respond_to_approval', [streamId, id, decision],
+    () => api.respond_to_approval(streamId, id, decision),
+  );
+  // Ask again with a fresh card when the answer did not arrive.
+  if (!result.success && msg.approval?.id === id) msg.approval = null;
+}
+
+async function stopAllowingEdits() {
+  const api = getApi();
+  if (!api) return;
+  const result = await trackedApiCall('set_edits_allowed', [false], () => api.set_edits_allowed(false));
+  if (result.success) editsAllowed.value = false;
+}
+
+/** Show how a run ended. */
+function finishBubble(msg: Message, run: RunState) {
   msg.isStreaming = false;
-  msg.toolActivity = '';
-  msg.backendId = poll.assistant_message_id ?? null;
-
-  if (poll.error) {
-    msg.errorCard = buildErrorCard(poll.error, { provider: poll.provider, model: poll.model, logId: poll.log_id });
-    msg.retryText = retryText;
-    return;
-  }
-  if (poll.cancelled) {
+  msg.backendId = run.assistant_message_id;
+  if (run.error) {
+    msg.errorCard = buildErrorCard(run.error, { provider: run.provider, model: run.model, logId: run.log_id });
+    msg.retryText = run.user_text;
+  } else if (run.cancelled) {
     msg.cancelled = true;
-    return;
-  }
-
-  const hasText = msg.text.trim().length > 0;
-  const hasThinking = (msg.thinking || '').trim().length > 0;
-  const hasTools = Array.isArray(msg.toolHistory) && msg.toolHistory.length > 0;
-  if (!hasText) {
-    if (hasThinking) {
+  } else if (!run.text.trim()) {
+    if (run.tool_history.length) {
+      msg.parts = [...run.parts, { type: 'text', text: '_The model stopped without a closing text._' }];
+    } else if (run.thinking.trim()) {
       msg.text = '_The model returned only reasoning — see "Thoughts" above._';
-    } else if (hasTools) {
-      msg.text = `_Tools ran (${msg.toolHistory!.length}) but the model returned no text. See "Tools used" below or open the LLM log._`;
+      msg.parts = undefined;
     } else {
       msg.errorCard = {
         title: 'No response received',
         body: 'The model returned no text, no reasoning and no tool activity. This usually means the provider closed the stream early.',
-        provider: msg.provider || poll.provider,
-        model: msg.model || poll.model,
-        logId: msg.logId ?? poll.log_id,
+        provider: run.provider,
+        model: run.model,
+        logId: run.log_id,
         retryable: true,
       };
-      msg.retryText = retryText;
+      msg.retryText = run.user_text;
     }
   }
 }
 
-/** Poll one stream until it finishes; one request in flight at a time. */
-async function runStreamLoop(streamId: string, messageId: string, retryText: string) {
-  const api = getApi();
-  if (!api) return;
-  let failures = 0;
-  const started = Date.now();
-  while (!unmounted) {
-    const msg = findMessage(messageId);
-    let poll: StreamPollResult;
-    try {
-      poll = await api.poll_stream(streamId, msg?.text.length ?? 0, msg?.thinking?.length ?? 0);
-      failures = 0;
-    } catch (e) {
-      failures += 1;
-      if (failures >= 5) {
-        if (msg) {
-          msg.isStreaming = false;
-          msg.errorCard = buildErrorCard(`Lost contact with the backend: ${normalizeError(e)}`, { provider: msg.provider, model: msg.model });
-          msg.retryText = retryText;
-        }
-        break;
-      }
-      await sleep(500);
-      continue;
-    }
-    if (!poll.success) {
-      // Superseded by a newer stream (steer) — this one was stopped.
-      if (msg && msg.isStreaming) {
-        msg.isStreaming = false;
-        msg.cancelled = true;
-      }
-      break;
-    }
-    if (msg) applyPollResult(msg, poll);
-    if (poll.done) {
-      if (msg) finalizeStream(msg, poll, retryText);
-      logApi('poll_stream (final)', [streamId], {
-        done: true, error: poll.error, cancelled: poll.cancelled, text_len: poll.text_len,
-        tools: poll.tool_history?.length ?? 0, usage: poll.usage,
-      }, Date.now() - started, !poll.error, true);
-      break;
-    }
-    await sleep(STREAM_POLL_MS);
+/** The run shown right now, whichever window started it. */
+let liveRun: RunState | null = null;
+
+/** Return the bubble of *run*; adds it, with the question, when it is new. */
+function bubbleOf(run: RunState): Message {
+  const known = messages.value.find(m => m.streamId === run.stream_id || (run.assistant_message_id && m.backendId === run.assistant_message_id));
+  if (known) return known;
+  if (run.replaces) {
+    const from = messages.value.findIndex(m => m.backendId === run.replaces);
+    if (from >= 0) messages.value.splice(from);
   }
-  if (activeStreamId.value === streamId && !steering) activeStreamId.value = null;
-  if (!unmounted && !isLoading.value) {
-    if (pendingSessionReload) {
-      pendingSessionReload = false;
-      await loadActiveSession();
-    }
-    await processQueue();
+  let question = messages.value.find(m => m.sender === 'user' && m.backendId === run.user_message_id);
+  // This window shows its own question before the backend knows it.
+  question ??= messages.value.find(m => m.sender === 'user' && !m.backendId && !m.note && m.text === run.user_text);
+  if (!question) {
+    messages.value.push({ id: generateMessageId(), text: run.user_text, sender: 'user', timestamp: new Date() });
+    question = messages.value[messages.value.length - 1];
+  }
+  question.backendId = run.user_message_id;
+  question.selection = run.selection || undefined;
+  messages.value.push({
+    id: generateMessageId(),
+    text: '',
+    sender: 'assistant',
+    timestamp: new Date(),
+    isStreaming: true,
+    streamId: run.stream_id,
+    provider: run.provider,
+    model: run.model,
+  });
+  return messages.value[messages.value.length - 1];
+}
+
+function showRun(run: RunState) {
+  liveRun = run;
+  currentSessionId.value = run.session_id;
+  const bubble = bubbleOf(run);
+  copyRun(bubble, run);
+  if (!run.done) {
+    activeStreamId.value = run.stream_id;
+    return;
+  }
+  finishBubble(bubble, run);
+  void afterRun(run);
+}
+
+async function afterRun(run: RunState) {
+  logApi('run', [run.stream_id], {
+    error: run.error, cancelled: run.cancelled, text_len: run.text.length, tools: run.tool_history.length, usage: run.usage,
+  }, 0, !run.error);
+  if (activeStreamId.value === run.stream_id) activeStreamId.value = null;
+  if (isLoading.value) return;
+  if (pendingSessionReload) {
+    pendingSessionReload = false;
+    await loadActiveSession();
+  }
+  await processQueue();
+}
+
+function handleEvent(event: BackendEvent) {
+  switch (event.type) {
+    case 'state':
+      // First contact, or contact again: a reply may have started or ended since.
+      editsAllowed.value = event.edits_allowed;
+      if (event.run && (!event.run.done || activeStreamId.value === event.run.stream_id)) showRun(event.run);
+      else if (activeStreamId.value) {
+        activeStreamId.value = null;
+        void loadActiveSession();
+      }
+      break;
+    case 'run_started':
+    case 'run_finished':
+      showRun(event.run);
+      break;
+    case 'project':
+      void loadActiveSession();
+      break;
+    case 'session':
+      if (event.session_id !== currentSessionId.value) void loadActiveSession();
+      break;
+    case 'edits_allowed':
+      if (event.session_id === currentSessionId.value) editsAllowed.value = event.allowed;
+      break;
+    default:
+      if (!liveRun) return;
+      applyEvent(liveRun, event);
+      if ('stream_id' in event && event.stream_id === liveRun.stream_id) copyRun(bubbleOf(liveRun), liveRun);
   }
 }
+
+// From the start: an event that is missed does not come again.
+const stopEvents = onEvent(handleEvent);
 
 function pushErrorBubble(error: string, retryText: string, provider?: string, model?: string) {
   messages.value.push({
@@ -718,7 +731,7 @@ function pushErrorBubble(error: string, retryText: string, provider?: string, mo
  * @param replaceFromId  history entry to rewind to first (regenerate / edit /
  *                       retry), so the model never sees superseded turns.
  */
-async function sendUserMessage(text: string, replaceFromId: string | null = null) {
+async function sendUserMessage(text: string, replaceFromId: string | null = null, selection: KiCadSelection | null = null) {
   if (!text.trim()) return;
   const userMsg: Message = { id: generateMessageId(), text, sender: 'user', timestamp: new Date() };
   messages.value.push(userMsg);
@@ -753,7 +766,7 @@ async function sendUserMessage(text: string, replaceFromId: string | null = null
   try {
     const start = await trackedApiCall(
       'start_stream_message', [text, rawMode.value, replaceFromId],
-      () => api.start_stream_message(text, null, rawMode.value, replaceFromId),
+      () => api.start_stream_message(text, null, rawMode.value, replaceFromId, selection),
     );
     if (!start.success) {
       if (start.code === 'busy') {
@@ -765,21 +778,7 @@ async function sendUserMessage(text: string, replaceFromId: string | null = null
       pushErrorBubble(start.error || 'Unknown error', text, start.provider, start.model);
       return;
     }
-    userMsg.backendId = start.user_message_id ?? null;
-    currentSessionId.value = start.session_id ?? currentSessionId.value;
-    const reply: Message = {
-      id: generateMessageId(),
-      text: '',
-      sender: 'assistant',
-      timestamp: new Date(),
-      isStreaming: true,
-      streamId: start.stream_id,
-      provider: start.provider,
-      model: start.model,
-    };
-    messages.value.push(reply);
-    activeStreamId.value = start.stream_id!;
-    void runStreamLoop(start.stream_id!, reply.id, text);
+    // The reply arrives with the "run_started" event.
   } catch (error) {
     pushErrorBubble(normalizeError(error), text);
   } finally {
@@ -804,10 +803,8 @@ async function steerMessage() {
   const api = getApi();
   if (!text || !isStreaming.value || !api) return;
   clearInput();
-  const userMsg: Message = { id: generateMessageId(), text, sender: 'user', timestamp: new Date() };
-  messages.value.push(userMsg);
+  messages.value.push({ id: generateMessageId(), text, sender: 'user', timestamp: new Date() });
 
-  steering = true;
   startingStream.value = true;
   try {
     const result = await trackedApiCall('steer_stream', [text], () => api.steer_stream(text));
@@ -815,24 +812,9 @@ async function steerMessage() {
       pushErrorBubble(result.error || 'Could not redirect the model.', text);
       return;
     }
-    userMsg.backendId = result.user_message_id ?? null;
-    const reply: Message = {
-      id: generateMessageId(),
-      text: '',
-      sender: 'assistant',
-      timestamp: new Date(),
-      isStreaming: true,
-      streamId: result.stream_id,
-      provider: result.provider,
-      model: result.model,
-    };
-    messages.value.push(reply);
-    activeStreamId.value = result.stream_id!;
-    void runStreamLoop(result.stream_id!, reply.id, text);
   } catch (error) {
     pushErrorBubble(normalizeError(error), text);
   } finally {
-    steering = false;
     startingStream.value = false;
   }
 }
@@ -1151,10 +1133,6 @@ watch(() => {
   return last?.text?.length ?? 0;
 }, () => { if (!isScrolledUp.value) scrollToBottom(); });
 
-function onProjectChanged() {
-  void loadActiveSession();
-}
-
 onMounted(async () => {
   // Chat history now lives in the backend (per project); drop the old
   // global localStorage copy so it can't resurface.
@@ -1164,7 +1142,6 @@ onMounted(async () => {
     messagesContainer.value?.addEventListener('scroll', handleScroll, { passive: true });
   });
   document.addEventListener('keydown', handleGlobalKeydown);
-  window.addEventListener('kiassist-project-changed', onProjectChanged);
   if (await waitForApi(10_000)) {
     await prov.loadProviders();
     void prov.loadGemmaModels();
@@ -1174,9 +1151,10 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   unmounted = true;
+  stopEvents();
   messagesContainer.value?.removeEventListener('scroll', handleScroll);
   document.removeEventListener('keydown', handleGlobalKeydown);
-  window.removeEventListener('kiassist-project-changed', onProjectChanged);
+  clearInterval(clock);
 });
 
 defineExpose({ insertText, startContextQA, exitContextQA, contextQAMode });
@@ -1376,44 +1354,37 @@ defineExpose({ insertText, startContextQA, exitContextQA, contextQAMode });
             </div>
 
             <div
-              v-if="message.sender === 'assistant' && message.isStreaming && !(message.text || '').trim() && !message.errorCard"
+              v-if="message.sender === 'assistant' && message.isStreaming && !partsOf(message).length && !message.errorCard"
               class="streaming-stub"
             >
               <span v-if="message.provider" class="model-badge">
                 {{ message.provider }} / {{ modelLabel(message.provider, message.model) || '?' }}
               </span>
-              <span v-if="message.toolActivity" class="tool-activity-label">{{ message.toolActivity }}</span>
+              <span v-if="activityText(message)" class="tool-activity-label">{{ activityText(message) }}</span>
               <span v-else class="tool-activity-label muted">Waiting for response…</span>
             </div>
 
-            <div
-              v-if="message.sender === 'assistant' && message.text"
-              class="message-text markdown-content"
-              v-html="renderMarkdown(message.text)"
-            ></div>
-            <div v-else-if="message.sender === 'user'" class="message-text" v-html="renderMarkdown(message.text, true)"></div>
+            <template v-if="message.sender === 'assistant'">
+              <template v-for="(part, partIndex) in partsOf(message)" :key="partIndex">
+                <div v-if="part.type === 'text'" class="message-text markdown-content" v-html="renderMarkdown(part.text)"></div>
+                <ToolStep
+                  v-else-if="message.toolHistory?.[part.index]"
+                  :step="message.toolHistory[part.index]" :seconds="activitySeconds(message)"
+                />
+              </template>
+            </template>
+            <template v-else>
+              <div class="message-text" v-html="renderMarkdown(message.text, true)"></div>
+              <div v-if="message.selection" class="message-selection">Selected in KiCad: {{ message.selection }}</div>
+            </template>
 
-            <details
-              v-if="message.sender === 'assistant' && message.toolHistory && message.toolHistory.length > 0"
-              class="tool-history-block"
-            >
-              <summary class="tool-history-summary">
-                <span class="material-icons">build</span>
-                Tools used ({{ message.toolHistory.length }})
-              </summary>
-              <ul class="tool-history-list">
-                <li
-                  v-for="(t, ti) in message.toolHistory"
-                  :key="ti"
-                  :class="['tool-history-item', t.is_error ? 'tool-error' : '']"
-                  :title="t.content_summary"
-                >
-                  <code class="tool-history-name">{{ t.name }}</code>
-                  <span class="tool-history-duration">{{ t.duration_ms }}ms</span>
-                  <span v-if="t.is_error" class="tool-history-flag">error</span>
-                </li>
-              </ul>
-            </details>
+            <PlacedDraft v-for="id in placedDrafts(message)" :key="id" :draft-id="id" />
+
+            <ApprovalCard
+              v-if="message.isStreaming && message.approval"
+              :request="message.approval"
+              @answer="answerApproval(message, $event)"
+            />
 
             <div class="message-footer">
               <span class="message-time">{{ message.timestamp.toLocaleTimeString() }}</span>
@@ -1431,7 +1402,7 @@ defineExpose({ insertText, startContextQA, exitContextQA, contextQAMode });
               >🪵 log</button>
               <span v-if="message.isStreaming" class="streaming-indicator">
                 <span class="streaming-dot"></span>
-                <span v-if="message.toolActivity" class="tool-activity-label">{{ message.toolActivity }}</span>
+                <span v-if="activityText(message)" class="tool-activity-label">{{ activityText(message) }}</span>
               </span>
               <div class="message-actions" v-if="!message.note">
                 <button
@@ -1594,6 +1565,16 @@ defineExpose({ insertText, startContextQA, exitContextQA, contextQAMode });
         >
           <span class="material-icons">{{ rawMode ? 'code_off' : 'code' }}</span>
           <span class="raw-label">Raw</span>
+        </button>
+        <button
+          v-if="editsAllowed"
+          class="raw-mode-btn active"
+          title="The assistant edits this project without asking. Click to be asked again."
+          @click="stopAllowingEdits"
+        >
+          <span class="material-icons">edit</span>
+          <span class="raw-label">Edits allowed</span>
+          <span class="material-icons">close</span>
         </button>
       </div>
     </div>
@@ -1886,6 +1867,12 @@ defineExpose({ insertText, startContextQA, exitContextQA, contextQAMode });
   color: var(--text-primary);
   border: 1px solid var(--border-color);
   border-bottom-left-radius: var(--radius-sm);
+}
+
+.message-selection {
+  margin-top: 0.25rem;
+  font-size: 0.75rem;
+  opacity: 0.8;
 }
 
 .message-text {
@@ -3302,51 +3289,6 @@ code {
 }
 
 /* === Tool history strip (P1.13) === */
-.tool-history-block {
-  margin-top: 0.5rem;
-  font-size: 0.8rem;
-  border: 1px solid var(--border-color, rgba(127, 127, 127, 0.2));
-  border-radius: 4px;
-  padding: 0.25rem 0.5rem;
-  background-color: var(--bg-tertiary, rgba(127, 127, 127, 0.05));
-}
-.tool-history-summary {
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-  user-select: none;
-}
-.tool-history-summary .material-icons {
-  font-size: 1rem;
-}
-.tool-history-list {
-  list-style: none;
-  margin: 0.4rem 0 0;
-  padding: 0;
-}
-.tool-history-item {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  padding: 0.15rem 0;
-}
-.tool-history-item.tool-error {
-  color: var(--error-color, #d33);
-}
-.tool-history-name {
-  font-family: monospace;
-}
-.tool-history-duration {
-  opacity: 0.7;
-  font-size: 0.75rem;
-}
-.tool-history-flag {
-  font-size: 0.7rem;
-  padding: 0 0.25rem;
-  border-radius: 3px;
-  background-color: rgba(220, 50, 50, 0.15);
-}
 
 /* === Inline error card (P1.12) === */
 .error-card {

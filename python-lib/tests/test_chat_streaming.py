@@ -24,6 +24,8 @@ KiAssistAPI = _main.KiAssistAPI
 class _Provider:
     """Scriptable fake provider."""
 
+    hides_deferred_tools = False
+
     def __init__(self, text="alpha beta gamma", delay=0.0, thinking="", tool_calls=None, gate=None):
         self.text = text
         self.delay = delay
@@ -88,9 +90,8 @@ def _use(api, monkeypatch, provider):
 def _wait_done(api, stream_id=None, timeout=5.0):
     deadline = time.time() + timeout
     while time.time() < deadline:
-        poll = api.poll_stream(stream_id)
-        if poll["done"]:
-            return poll
+        if (run := api._run) and run.done and stream_id in (None, run.stream_id):
+            return run.snapshot()
         time.sleep(0.02)
     raise AssertionError("stream did not finish")
 
@@ -100,16 +101,44 @@ def _store(api):
 
 
 class TestStreamLifecycle:
-    def test_delta_polling(self, api, monkeypatch):
+    def test_reply_and_reasoning(self, api, monkeypatch):
         _use(api, monkeypatch, _Provider("one two three", thinking="hmm"))
         start = api.start_stream_message("hi")
-        poll = _wait_done(api, start["stream_id"])
-        assert poll["text"] == "one two three "
-        assert poll["thinking"] == "hmm"  # reasoning chunks routed to thinking
-        delta = api.poll_stream(start["stream_id"], text_from=4, thinking_from=3)
-        assert delta["text"] == "two three "
-        assert delta["thinking"] == ""
-        assert delta["text_len"] == len("one two three ")
+        run = _wait_done(api, start["stream_id"])
+        assert run["text"] == "one two three "
+        assert run["thinking"] == "hmm"
+
+    def test_windows_follow_a_reply_from_any_point(self, api, monkeypatch):
+        gate = threading.Event()
+        _use(api, monkeypatch, _Provider("one two three", thinking="hmm", gate=gate))
+        early, late = [], []
+        state, _ = api.events.subscribe(early.append, api.window_state)
+        assert state["run"] is None
+        start = api.start_stream_message("hi")
+        joined, stop = api.events.subscribe(late.append, api.window_state)
+        assert joined["run"]["stream_id"] == start["stream_id"] and joined["run"]["user_text"] == "hi"
+        gate.set()
+        _wait_done(api, start["stream_id"])
+        assert early[0]["type"] == "run_started" and early[-1]["type"] == "run_finished"
+        for events in (early, late):
+            assert "".join(e["text"] for e in events if e["type"] == "text") == "one two three "
+            assert events[-1]["run"]["done"] and events[-1]["run"]["assistant_message_id"]
+        stop()
+        count = len(late)
+        api.new_chat_session()
+        assert len(late) == count and early[-1] == {"type": "session", "session_id": api.current_session_id}
+        assert api.get_active_session()["messages"] == []  # the new chat, not the one before
+
+    def test_selection_goes_to_the_model_but_not_into_the_bubble(self, api, monkeypatch):
+        _use(api, monkeypatch, _Provider("ok"))
+        selected = {"file": "/p/a.kicad_sch", "sheet": "/Power/", "kind": "schematic", "count": 1, "items": [
+            {"kind": "symbol", "id": "1", "reference": "C11", "value": "100nF"}]}
+        start = api.start_stream_message("add 10 uF next to this", selection=selected)
+        assert _wait_done(api, start["stream_id"])["selection"] == "C11"
+        sent = _store(api).load_session(api.current_session_id)[0].content
+        assert "C11 (100nF)" in sent and "/Power/" in sent
+        shown = api.get_active_session()["messages"][0]
+        assert shown["content"] == "add 10 uF next to this" and shown["meta"]["selection"] == "C11"
 
     def test_second_start_while_streaming_is_rejected(self, api, monkeypatch):
         gate = threading.Event()
@@ -172,7 +201,7 @@ class TestCancelAndSteer:
         assert steer["success"] is True
         assert steer["stream_id"] != first["stream_id"]
         _wait_done(api, steer["stream_id"])
-        assert api.poll_stream(first["stream_id"])["success"] is False  # superseded
+        assert api.cancel_stream(first["stream_id"])["message"] == "No active stream."
 
         msgs = _store(api).load_session(api.current_session_id)
         assert [m.role for m in msgs] == ["user", "assistant", "user", "assistant"]

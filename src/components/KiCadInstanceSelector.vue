@@ -1,11 +1,16 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, computed, watch } from 'vue';
-import type { KiCadInstance, RecentProject } from '../types/pywebview';
+import type { KiCadInstance, RecentProject } from '../types/backend';
 import { getApi, waitForApi } from '../composables/useApi';
+import { useKiCadSetup } from '../composables/useKiCadSetup';
+import { onEvent } from '../shared/backend';
 
 const emit = defineEmits<{
   (e: 'context-questions-ready', questions: Array<{ question: string; suggestions: string[] }>): void;
 }>();
+
+const { status: setup, ready: connected, check: checkSetup } = useKiCadSetup();
+const openSetup = () => window.dispatchEvent(new CustomEvent('kiassist-open-settings', { detail: { tab: 'kicad' } }));
 
 // Configuration
 const MAX_VISIBLE_RECENT = 5;
@@ -47,11 +52,11 @@ async function refreshProjectsList() {
     const apiAvailable = await waitForAPI();
     
     if (!apiAvailable) {
-      error.value = 'pywebview API not available';
+      error.value = 'KiAssist’s backend does not answer. Restart KiAssist.';
       return;
     }
     
-    const result = await window.pywebview!.api.get_projects_list();
+    const result = await getApi()!.get_projects_list();
     
     if (result.success) {
       openProjects.value = result.open_projects;
@@ -100,14 +105,8 @@ async function refreshProjectsList() {
       error.value = result.error || 'Failed to get projects list';
     }
   } catch (err) {
-    // Ignore stale callback errors from pywebview (e.g. during HMR reload)
-    const errStr = String(err);
-    if (errStr.includes('_returnValuesCallbacks')) {
-      console.warn('[KiCadInstanceSelector] Stale pywebview callback (likely HMR reload), ignoring.');
-    } else {
-      error.value = `Error getting projects: ${err}`;
-      console.error('Error getting projects:', err);
-    }
+    error.value = `Error getting projects: ${err}`;
+    console.error('Error getting projects:', err);
   } finally {
     loading.value = false;
     refreshInFlight = false;
@@ -119,14 +118,14 @@ async function browseForProject() {
   try {
     const apiAvailable = await waitForAPI();
     if (!apiAvailable) {
-      error.value = 'pywebview API not available';
+      error.value = 'KiAssist’s backend does not answer. Restart KiAssist.';
       return;
     }
     
-    const result = await window.pywebview!.api.browse_for_project();
+    const result = await getApi()!.browse_for_project();
     
     if (result.success && result.path) {
-      await window.pywebview!.api.add_recent_project(result.path);
+      await getApi()!.add_recent_project(result.path);
       await refreshProjectsList();
       const newProject = recentProjects.value.find(p => p.path === result.path);
       if (newProject) {
@@ -146,7 +145,7 @@ function selectProject(project: KiCadInstance | RecentProject, isOpen: boolean) 
   switcherOpen.value = false;
   
   if (!isOpen && 'path' in project) {
-    window.pywebview?.api.add_recent_project(project.path)
+    getApi()?.add_recent_project(project.path)
       ?.catch((err: unknown) => console.error('[KiCadInstanceSelector] Failed to add recent project:', err));
   }
 }
@@ -278,8 +277,8 @@ async function checkRequirementsFile() {
   }
   
   try {
-    if (window.pywebview?.api) {
-      const result = await window.pywebview.api.check_requirements_file(selectedProjectDir.value);
+    if (getApi()) {
+      const result = await getApi()!.check_requirements_file(selectedProjectDir.value);
       if (result.success) {
         requirementsExists.value = result.requirements_exists || false;
         todoExists.value = result.todo_exists || false;
@@ -381,25 +380,35 @@ const selectedProjectPath = computed(() => {
 
 watch(selectedProjectPath, async (projectPath) => {
   checkRequirementsFile();
-  if (!projectPath || !window.pywebview?.api) return;
+  if (!projectPath || !getApi()) return;
   try {
-    const result = await window.pywebview.api.set_project_path(projectPath);
-    if (result.success && result.changed) {
-      // The backend switched conversation history to this project.
-      window.dispatchEvent(new CustomEvent('kiassist-project-changed', { detail: { projectPath } }));
-    }
+    // The chat follows the backend's "project" event.
+    await getApi()!.set_project_path(projectPath);
   } catch (err) {
     console.error('Failed to set project path on backend:', err);
   }
 }, { immediate: true });
 
+/** The dock can choose a project too. */
+const stopEvents = onEvent((event) => {
+  if (event.type !== 'project') return;
+  const samePlace = (path: string) => event.path === path || event.path.startsWith(path + '/') || event.path.startsWith(path + '\\');
+  if (selectedProjectPath.value && samePlace(selectedProjectPath.value)) return;
+  const known = [...openProjects.value, ...recentProjects.value].find(
+    project => samePlace('socket_path' in project ? project.project_path : project.path),
+  );
+  if (known) selectedProject.value = known;
+});
+
 onMounted(() => {
   refreshProjectsList();
+  void waitForAPI().then((available) => { if (available) void checkSetup(); });
   startRefreshTimer();
   document.addEventListener('click', handleClickOutside);
 });
 
 onUnmounted(() => {
+  stopEvents();
   stopRefreshTimer();
   stopContextPolling();
   document.removeEventListener('click', handleClickOutside);
@@ -473,6 +482,8 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <button v-if="setup && !connected" class="connect" @click="openSetup">Connect KiAssist to KiCad</button>
+
     <!-- Error -->
     <div v-if="error" class="error-message">
       <span class="material-icons error-icon">warning</span>
@@ -537,6 +548,20 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.connect {
+  margin: 0.5rem 0.75rem 0;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--accent-color);
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--accent-color);
+  font-size: 0.8125rem;
+  cursor: pointer;
+}
+.connect:focus-visible {
+  outline: 2px solid var(--accent-color);
+  outline-offset: 2px;
+}
 .kicad-selector {
   padding: 0.625rem 0.75rem 0.75rem;
   display: flex;

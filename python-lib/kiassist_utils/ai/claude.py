@@ -3,49 +3,48 @@
 Implements :class:`~kiassist_utils.ai.base.AIProvider` using the
 ``anthropic`` Python SDK.  The provider supports:
 
-* Multi-turn conversations.
-* MCP tool schemas converted to Anthropic ``ToolParam`` dicts.
-* Synchronous and streaming response modes.
-* Extended thinking for complex operations.
+* Multi-turn conversations with MCP tools, streaming and non-streaming.
+* Adaptive thinking, with a readable summary streamed to the UI, and an
+  effort setting.
+* Prompt caching of the tool list, the system prompt and the conversation.
+* Reading model names and limits from the Models API.
 
-Supported models (``model`` parameter shortcuts):
+Model shortcuts (``model`` parameter):
 
 ====================  =========================================
 Shortcut              Actual model ID
 ====================  =========================================
-``sonnet``            ``claude-sonnet-4-5``
-``sonnet-4``          ``claude-sonnet-4-5``
-``opus``              ``claude-opus-4-5``
-``opus-4``            ``claude-opus-4-5``
-``haiku``             ``claude-haiku-4-5``
+``opus``              ``claude-opus-5-5``
+``sonnet``            ``claude-sonnet-5-5``
+``haiku``             ``claude-haiku-5-5``
+``fable``             ``claude-fable-5-2``
 ====================  =========================================
 
-The ``anthropic`` package is an optional dependency.  Importing this module
+The ``anthropic`` package is an optional dependency.  Creating a provider
 without it installed raises :class:`ImportError` with a helpful message.
 """
 
 from __future__ import annotations
 
-from typing import Any, AsyncIterator, Dict, List, Optional
+import logging
+from dataclasses import dataclass
+from typing import AbstractSet, Any, AsyncIterator, Dict, List, Optional, Tuple
 
 from .base import (
+    EFFORT_LEVELS,
     AIChunk,
     AIMessage,
     AIProvider,
+    AIProviderError,
     AIResponse,
     AIToolCall,
-    AIToolResult,
     ToolSchema,
+    UNREADABLE_ARGUMENTS,
+    parse_tool_arguments,
 )
 
 try:
     import anthropic as _anthropic
-    from anthropic.types import (
-        MessageParam,
-        TextBlockParam,
-        ToolResultBlockParam,
-        ToolUseBlockParam,
-    )
     _ANTHROPIC_AVAILABLE = True
 except ImportError:
     import types as _types
@@ -54,34 +53,158 @@ except ImportError:
     _anthropic.AsyncAnthropic = None  # type: ignore[attr-defined]
     _ANTHROPIC_AVAILABLE = False
 
+logger = logging.getLogger(__name__)
+
 # ---------------------------------------------------------------------------
-# Model map
+# Models
 # ---------------------------------------------------------------------------
 
 _MODEL_MAP: Dict[str, str] = {
-    "sonnet": "claude-sonnet-4-5",
-    "sonnet-4": "claude-sonnet-4-5",
-    "opus": "claude-opus-4-5",
-    "opus-4": "claude-opus-4-5",
-    "haiku": "claude-haiku-4-5",
+    "opus": "claude-opus-5-5",
+    "sonnet": "claude-sonnet-5-5",
+    "haiku": "claude-haiku-5-5",
+    "fable": "claude-fable-5-2",
+    # Shortcuts saved by older versions of KiAssist.
+    "opus-4": "claude-opus-5-5",
+    "sonnet-4": "claude-sonnet-5-5",
 }
 
 _DEFAULT_MODEL = "sonnet"
 
-_CONTEXT_WINDOWS: Dict[str, int] = {
-    "claude-sonnet-4-5": 200_000,
-    "claude-opus-4-5": 200_000,
-    "claude-haiku-4-5": 200_000,
+
+def resolve_model(model: str) -> str:
+    """Return the full model ID for a shortcut; other names pass through."""
+    return _MODEL_MAP.get(model, model)
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """What a Claude model accepts, used to build valid requests."""
+
+    context_window: int = 200_000
+    max_output: int = 32_000
+    adaptive_thinking: bool = False
+    efforts: Tuple[str, ...] = ()
+    default_effort: str = "medium"
+
+
+#: Used for a model the Models API could not describe.  It asks for nothing
+#: that an older or newer model might reject.
+_UNKNOWN_MODEL = ModelSpec()
+
+#: Current models, so that no lookup is needed for the usual choices.
+_CURRENT = ModelSpec(1_000_000, 128_000, adaptive_thinking=True, efforts=EFFORT_LEVELS)
+_SPECS: Dict[str, ModelSpec] = {
+    "claude-opus-5-5": _CURRENT,
+    "claude-sonnet-5-5": _CURRENT,
+    "claude-haiku-5-5": _CURRENT,
+    "claude-fable-5-2": ModelSpec(
+        1_000_000, 128_000, adaptive_thinking=True, efforts=EFFORT_LEVELS, default_effort="high",
+    ),
 }
 
-_MAX_OUTPUT_TOKENS: Dict[str, int] = {
-    "claude-sonnet-4-5": 8_192,
-    "claude-opus-4-5": 8_192,
-    "claude-haiku-4-5": 4_096,
-}
+#: Models whose safety classifiers can decline a request, and for which the
+#: API can continue on another model by itself.
+_SERVER_FALLBACK_MODELS = frozenset({
+    "claude-fable-5-2",
+    "claude-fable-5-1",
+    "claude-opus-5-5",
+    "claude-opus-5",
+    "claude-sonnet-5-5",
+})
+_FALLBACK_BETA = "server-side-fallback-2026-07-01"
+_THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
+
+_STREAM_MAX_TOKENS = 64_000
+_CHAT_MAX_TOKENS = 16_000  # larger non-streaming requests can time out
+
+
+def _supported(node: Any, *path: str) -> bool:
+    """Read a ``supported`` flag from a Models API capability tree."""
+    for key in path:
+        node = getattr(node, key, None)
+    return getattr(node, "supported", None) is True
+
+
+def _spec_from_model_info(info: Any) -> ModelSpec:
+    """Convert a Models API entry to a :class:`ModelSpec`."""
+    caps = getattr(info, "capabilities", None)
+
+    def _limit(name: str, default: int) -> int:
+        value = getattr(info, name, None)
+        return value if isinstance(value, int) and value > 0 else default
+
+    known = _SPECS.get(getattr(info, "id", ""), _UNKNOWN_MODEL)
+    return ModelSpec(
+        context_window=_limit("max_input_tokens", known.context_window),
+        max_output=_limit("max_tokens", known.max_output),
+        adaptive_thinking=_supported(caps, "thinking", "types", "adaptive"),
+        efforts=tuple(level for level in EFFORT_LEVELS if _supported(caps, "effort", level)),
+        default_effort=known.default_effort,
+    )
+
+
+def list_models(api_key: str) -> List[Dict[str, str]]:
+    """Return the Claude models this API key can use, newest first.
+
+    Raises:
+        AIProviderError: When the request fails.
+    """
+    client = _anthropic.Anthropic(api_key=api_key, timeout=15.0)
+    models: List[Dict[str, str]] = []
+    try:
+        for info in client.models.list():
+            if getattr(info, "lifecycle", "") == "retired":
+                continue
+            _SPECS[info.id] = _spec_from_model_info(info)
+            models.append({"id": info.id, "name": info.display_name})
+    except _anthropic.AnthropicError as exc:
+        raise _provider_error(exc) from exc
+    return models
+
 
 # ---------------------------------------------------------------------------
-# Schema conversion helpers
+# Errors
+# ---------------------------------------------------------------------------
+
+
+def _provider_error(exc: Exception) -> AIProviderError:
+    """Turn an SDK exception into a message the user can act on."""
+    detail = getattr(exc, "message", None) or str(exc)
+    if isinstance(exc, _anthropic.AuthenticationError):
+        text = "the API key was rejected. Check the Claude key in Settings."
+    elif isinstance(exc, _anthropic.PermissionDeniedError):
+        text = f"this API key is not allowed to do that. {detail}"
+    elif isinstance(exc, _anthropic.NotFoundError):
+        text = f"the model is not available to this API key. {detail}"
+    elif isinstance(exc, _anthropic.RateLimitError):
+        text = "the rate limit was reached. Wait a moment and try again."
+    elif isinstance(exc, _anthropic.APITimeoutError):
+        text = "the request timed out. Try again."
+    elif isinstance(exc, _anthropic.APIConnectionError):
+        text = "could not reach the Claude API. Check the network connection."
+    elif isinstance(exc, _anthropic.APIStatusError) and exc.status_code >= 500:
+        text = "the service is overloaded or unavailable. Try again shortly."
+    else:
+        text = detail
+    return AIProviderError(f"Claude API error: {text}")
+
+
+def _refusal_error(message: Any) -> AIProviderError:
+    details = getattr(message, "stop_details", None)
+    explanation = getattr(details, "explanation", None)
+    category = getattr(details, "category", None)
+    text = "Claude declined this request"
+    if isinstance(category, str) and category:
+        text += f" (category: {category})"
+    text += "."
+    if isinstance(explanation, str) and explanation:
+        text += f" {explanation}"
+    return AIProviderError(text)
+
+
+# ---------------------------------------------------------------------------
+# Conversion helpers
 # ---------------------------------------------------------------------------
 
 
@@ -94,20 +217,29 @@ def _mcp_schema_to_claude(tool: ToolSchema) -> Dict[str, Any]:
     Returns:
         Dict compatible with ``anthropic.types.ToolParam``.
     """
-    return {
+    converted: Dict[str, Any] = {
         "name": tool["name"],
         "description": tool.get("description", ""),
         "input_schema": tool.get("inputSchema", {"type": "object", "properties": {}}),
     }
+    if tool.get("deferred"):
+        converted["defer_loading"] = True
+    return converted
 
 
-def _messages_to_claude(messages: List[AIMessage]) -> List[Dict[str, Any]]:
+def _messages_to_claude(
+    messages: List[AIMessage], tool_names: AbstractSet[str] = frozenset()
+) -> List[Dict[str, Any]]:
     """Convert :class:`AIMessage` list to Anthropic ``MessageParam`` list.
 
     System messages are filtered out (handled via the ``system`` parameter).
+    An assistant turn that still carries Claude's own content is sent back
+    exactly as it was received, which keeps its thinking blocks valid.
 
     Args:
-        messages: Ordered conversation turns.
+        messages:   Ordered conversation turns.
+        tool_names: Tools of the request.  A result that loads some of them
+                    refers to them, and the API then shows them to Claude.
 
     Returns:
         List of message dicts accepted by the Anthropic client.
@@ -118,12 +250,15 @@ def _messages_to_claude(messages: List[AIMessage]) -> List[Dict[str, Any]]:
             continue
 
         if msg.role == "user":
-            if msg.content:
+            if msg.content.strip():
                 result.append({"role": "user", "content": msg.content})
 
         elif msg.role == "assistant":
+            if isinstance(msg.provider_content, ClaudeContent):
+                result.append({"role": "assistant", "content": list(msg.provider_content.blocks)})
+                continue
             content: List[Dict[str, Any]] = []
-            if msg.content:
+            if msg.content.strip():
                 content.append({"type": "text", "text": msg.content})
             for tc in msg.tool_calls:
                 content.append({
@@ -139,10 +274,14 @@ def _messages_to_claude(messages: List[AIMessage]) -> List[Dict[str, Any]]:
             # Tool results are sent as a user message with tool_result blocks
             content = []
             for tr in msg.tool_results:
+                references = [
+                    {"type": "tool_reference", "tool_name": name}
+                    for name in tr.tool_names if name in tool_names
+                ]
                 content.append({
                     "type": "tool_result",
                     "tool_use_id": tr.tool_call_id,
-                    "content": tr.content,
+                    "content": references or tr.content,
                     "is_error": tr.is_error,
                 })
             if content:
@@ -151,42 +290,82 @@ def _messages_to_claude(messages: List[AIMessage]) -> List[Dict[str, Any]]:
     return result
 
 
-def _extract_tool_calls(response: Any) -> List[AIToolCall]:
-    """Extract tool calls from an Anthropic response.
+@dataclass(frozen=True)
+class ClaudeContent:
+    """An assistant turn's content blocks, kept to be sent back unchanged."""
 
-    Args:
-        response: An ``anthropic.types.Message`` object.
+    blocks: Tuple[Any, ...]
 
-    Returns:
-        List of :class:`AIToolCall`.
+
+def _block_type(block: Any) -> str:
+    return getattr(block, "type", "") or ""
+
+
+def _content_to_replay(blocks: List[Any]) -> List[Any]:
+    """Return the blocks of a finished turn that may be sent back.
+
+    When the API moved to another model part-way through the turn, a
+    ``fallback`` block marks the spot.  Thinking and tool calls from the model
+    that stopped are not valid after it; text is.
     """
-    tool_calls: List[AIToolCall] = []
-    for block in getattr(response, "content", []):
-        if getattr(block, "type", None) == "tool_use":
-            tool_calls.append(
-                AIToolCall(
-                    id=block.id,
-                    name=block.name,
-                    arguments=dict(block.input) if block.input else {},
-                )
-            )
-    return tool_calls
+    boundary = max(
+        (i for i, block in enumerate(blocks) if _block_type(block) == "fallback"), default=-1
+    )
+    return [
+        block for i, block in enumerate(blocks)
+        if i >= boundary or _block_type(block) in ("text", "fallback")
+    ]
 
 
-def _extract_text(response: Any) -> str:
-    """Extract plain text from an Anthropic response.
+def _extract_text(blocks: List[Any]) -> str:
+    """Concatenate the text blocks of a response."""
+    return "".join(block.text for block in blocks if _block_type(block) == "text")
 
-    Args:
-        response: An ``anthropic.types.Message`` object.
 
-    Returns:
-        Concatenated text from all text blocks.
+def _extract_tool_calls(blocks: List[Any]) -> List[AIToolCall]:
+    """Extract tool calls whose input the API has already parsed."""
+    return [
+        AIToolCall(id=block.id, name=block.name, arguments=dict(block.input) if block.input else {})
+        for block in blocks
+        if _block_type(block) == "tool_use"
+    ]
+
+
+def _mark_cut_off_call(calls: List[AIToolCall], stop_reason: str) -> None:
+    """Stop a call from running when the output limit may have cut it short.
+
+    A shortened input can still be valid JSON, so the stop reason is the only
+    reliable sign.
     """
-    parts: List[str] = []
-    for block in getattr(response, "content", []):
-        if getattr(block, "type", None) == "text":
-            parts.append(block.text)
-    return "".join(parts)
+    if calls and stop_reason in ("max_tokens", "model_context_window_exceeded"):
+        calls[-1].parse_error = (
+            "This call was cut off by the output limit, so it was not run. "
+            "Send it again with less data, or split it into several calls."
+        )
+
+
+def _usage_dict(usage: Any) -> Dict[str, int]:
+    """Convert a usage object, counting cached input as input.
+
+    The API's ``input_tokens`` leaves out the cached part of the prompt, which
+    would make a long conversation look almost empty.
+    """
+    def _n(name: str) -> int:
+        value = getattr(usage, name, 0)
+        return value if isinstance(value, int) else 0
+
+    if not usage:
+        return {}
+    cache_read, cache_write = _n("cache_read_input_tokens"), _n("cache_creation_input_tokens")
+    result = {
+        "input_tokens": _n("input_tokens") + cache_read + cache_write,
+        "output_tokens": _n("output_tokens"),
+    }
+    if cache_read:
+        result["cache_read_tokens"] = cache_read
+    if cache_write:
+        result["cache_write_tokens"] = cache_write
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -198,34 +377,37 @@ class ClaudeProvider(AIProvider):
     """Anthropic Claude AI provider.
 
     Args:
-        api_key:         Anthropic API key.
-        model:           Model shortcut or full model ID.
-        enable_thinking: Enable extended thinking (Sonnet/Opus only).
-        thinking_budget: Token budget for extended thinking (default 5000).
+        api_key: Anthropic API key.
+        model:   Model shortcut or full model ID.
+        effort:  How much work Claude puts into a reply (one of
+                 :data:`~kiassist_utils.ai.base.EFFORT_LEVELS`).  ``None`` uses the model's default;
+                 a level the model lacks is ignored.
 
     Raises:
         ImportError: If the ``anthropic`` package is not installed.
     """
 
+    # Loading a tool then keeps the cached prompt and Claude's reasoning valid,
+    # which a changed tool list does not.
+    hides_deferred_tools = True
+
     def __init__(
         self,
         api_key: str,
         model: str = _DEFAULT_MODEL,
-        enable_thinking: bool = False,
-        thinking_budget: int = 5_000,
+        effort: Optional[str] = None,
     ) -> None:
         # Both conditions must be true: flag not set AND stub not patched.
         # The `and` allows tests to bypass this guard by patching _anthropic.Anthropic.
         if not _ANTHROPIC_AVAILABLE and _anthropic.Anthropic is None:
             raise ImportError(
                 "The 'anthropic' package is required for ClaudeProvider. "
-                "Install it with: pip install anthropic>=0.30.0"
+                "Install it with: pip install 'kiassist-utils[ai]'"
             )
         self._api_key = api_key
         self._model_shortcut = model
-        self._model_name = _MODEL_MAP.get(model, model)
-        self._enable_thinking = enable_thinking
-        self._thinking_budget = thinking_budget
+        self._model_name = resolve_model(model)
+        self._effort = effort
         self._client = _anthropic.Anthropic(api_key=api_key)
         self._async_client = _anthropic.AsyncAnthropic(api_key=api_key)
 
@@ -234,13 +416,95 @@ class ClaudeProvider(AIProvider):
     # ------------------------------------------------------------------
 
     def get_context_window(self) -> int:
-        return _CONTEXT_WINDOWS.get(self._model_name, 200_000)
+        return self._spec().context_window
 
     def get_max_output_tokens(self) -> int:
-        return _MAX_OUTPUT_TOKENS.get(self._model_name, 8_192)
+        return self._spec().max_output
 
     def supports_tool_calling(self) -> bool:
         return True
+
+    @property
+    def effort(self) -> str:
+        """The effort level requests are sent with (``""`` if not supported)."""
+        spec = self._spec()
+        if not spec.efforts:
+            return ""
+        return self._effort if self._effort in spec.efforts else spec.default_effort
+
+    def _spec(self) -> ModelSpec:
+        """Return the model's limits, asking the Models API the first time."""
+        spec = _SPECS.get(self._model_name)
+        if spec is None:
+            try:
+                spec = _spec_from_model_info(self._client.models.retrieve(self._model_name))
+            except Exception as exc:  # noqa: BLE001 - the request itself will report it
+                logger.warning("Could not read the limits of %s: %s", self._model_name, exc)
+                spec = _UNKNOWN_MODEL
+            _SPECS[self._model_name] = spec
+        return spec
+
+    def _request(
+        self,
+        messages: List[AIMessage],
+        tools: Optional[List[ToolSchema]],
+        system_prompt: Optional[str],
+        *,
+        streaming: bool,
+    ) -> Dict[str, Any]:
+        """Build the keyword arguments shared by both request modes."""
+        spec = self._spec()
+        ephemeral = {"type": "ephemeral"}
+        # A prompt may fill 80 % of the window before it is summarised, so the
+        # reply must fit in what is left.
+        max_tokens = min(
+            _STREAM_MAX_TOKENS if streaming else _CHAT_MAX_TOKENS,
+            spec.max_output,
+            spec.context_window // 6,
+        )
+        kwargs: Dict[str, Any] = {
+            "model": self._model_name,
+            "max_tokens": max_tokens,
+            "messages": _messages_to_claude(messages, {t["name"] for t in tools or ()}),
+            # Caches the conversation up to its last block.
+            "cache_control": ephemeral,
+        }
+        betas: List[str] = []
+
+        if tools:
+            converted = [_mcp_schema_to_claude(t) for t in tools]
+            if streaming:
+                # Large inputs arrive as they are written.  The API then no
+                # longer checks them, so they are parsed strictly below.
+                for tool in converted:
+                    tool["eager_input_streaming"] = True
+            # Tools that are loaded later are not part of the cached prompt.
+            loaded = [tool for tool in converted if not tool.get("defer_loading")]
+            (loaded or converted)[-1]["cache_control"] = ephemeral
+            kwargs["tools"] = converted
+
+        if system_prompt:
+            kwargs["system"] = [
+                {"type": "text", "text": system_prompt, "cache_control": ephemeral}
+            ]
+
+        if spec.adaptive_thinking:
+            kwargs["thinking"] = {
+                "type": "adaptive",
+                "display": "summarized",
+                # Reasoning is only valid in the conversation that produced
+                # it.  If history was edited, go on without it.
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+            }
+            betas.append(_THINKING_BINDING_BETA)
+        if self.effort:
+            kwargs["output_config"] = {"effort": self.effort}
+        if self._model_name in _SERVER_FALLBACK_MODELS:
+            kwargs["fallbacks"] = "default"
+            betas.append(_FALLBACK_BETA)
+        if betas:
+            kwargs["betas"] = betas
+        return kwargs
 
     def chat(
         self,
@@ -259,44 +523,28 @@ class ClaudeProvider(AIProvider):
             :class:`AIResponse` with text content and/or tool calls.
 
         Raises:
-            Exception: On Anthropic API errors.
+            AIProviderError: On API errors, or when Claude declines.
         """
-        claude_messages = _messages_to_claude(messages)
-
-        kwargs: Dict[str, Any] = {
-            "model": self._model_name,
-            "max_tokens": self.get_max_output_tokens(),
-            "messages": claude_messages,
-        }
-
-        if system_prompt:
-            kwargs["system"] = system_prompt
-
-        if tools:
-            kwargs["tools"] = [_mcp_schema_to_claude(t) for t in tools]
-
-        if self._enable_thinking:
-            kwargs["thinking"] = {
-                "type": "enabled",
-                "budget_tokens": self._thinking_budget,
-            }
-
+        kwargs = self._request(messages, tools, system_prompt, streaming=False)
         try:
-            response = self._client.messages.create(**kwargs)
-        except Exception as exc:
-            raise Exception(f"Claude API error: {exc}") from exc
+            response = self._client.beta.messages.create(**kwargs)
+        except _anthropic.AnthropicError as exc:
+            raise _provider_error(exc) from exc
 
-        tool_calls = _extract_tool_calls(response)
-        text = _extract_text(response) if not tool_calls else ""
+        stop_reason = str(response.stop_reason or "")
+        if stop_reason == "refusal":
+            raise _refusal_error(response)
 
-        usage: Dict[str, int] = {}
-        if hasattr(response, "usage") and response.usage:
-            usage = {
-                "input_tokens": getattr(response.usage, "input_tokens", 0) or 0,
-                "output_tokens": getattr(response.usage, "output_tokens", 0) or 0,
-            }
-
-        return AIResponse(content=text, tool_calls=tool_calls, usage=usage)
+        blocks = _content_to_replay(list(response.content))
+        tool_calls = _extract_tool_calls(blocks)
+        _mark_cut_off_call(tool_calls, stop_reason)
+        return AIResponse(
+            content=_extract_text(blocks),
+            tool_calls=tool_calls,
+            usage=_usage_dict(response.usage),
+            stop_reason=stop_reason,
+            provider_content=ClaudeContent(tuple(blocks)),
+        )
 
     async def chat_stream(
         self,
@@ -305,11 +553,6 @@ class ClaudeProvider(AIProvider):
         system_prompt: Optional[str] = None,
     ) -> AsyncIterator[AIChunk]:
         """Stream a Claude response using the native async client.
-
-        Uses :class:`anthropic.AsyncAnthropic` so the event loop is not
-        blocked during network streaming.  The same ``thinking`` configuration
-        applied in :meth:`chat` is also applied here so streaming and
-        non-streaming behaviour remain consistent.
 
         Args:
             messages:      Conversation history.
@@ -320,84 +563,76 @@ class ClaudeProvider(AIProvider):
             :class:`AIChunk`; final chunk has ``is_final=True``.
 
         Raises:
-            Exception: On Anthropic API errors.
+            AIProviderError: On API errors, or when Claude declines.
         """
-        import json as _json
+        kwargs = self._request(messages, tools, system_prompt, streaming=True)
 
-        claude_messages = _messages_to_claude(messages)
-
-        kwargs: Dict[str, Any] = {
-            "model": self._model_name,
-            "max_tokens": self.get_max_output_tokens(),
-            "messages": claude_messages,
-        }
-
-        if system_prompt:
-            kwargs["system"] = system_prompt
-
-        if tools:
-            kwargs["tools"] = [_mcp_schema_to_claude(t) for t in tools]
-
-        if self._enable_thinking:
-            kwargs["thinking"] = {
-                "type": "enabled",
-                "budget_tokens": self._thinking_budget,
-            }
-
-        accumulated_tool_calls: List[AIToolCall] = []
-        current_tool_name: Optional[str] = None
-        current_tool_id: Optional[str] = None
-        current_tool_input: str = ""
-        usage: Dict[str, int] = {}
+        # Tool input exactly as streamed, by call id, in arrival order.
+        raw_inputs: Dict[str, str] = {}
+        names: Dict[str, str] = {}
+        current_call: Optional[str] = None
+        unreadable_call: Optional[str] = None
+        seen_thinking = False
+        final: Any = None
 
         try:
-            async with self._async_client.messages.stream(**kwargs) as stream:
-                async for event in stream:
-                    event_type = getattr(event, "type", None)
-
-                    if event_type == "content_block_start":
-                        block = getattr(event, "content_block", None)
-                        if block and getattr(block, "type", None) == "tool_use":
-                            current_tool_name = block.name
-                            current_tool_id = block.id
-                            current_tool_input = ""
-
-                    elif event_type == "content_block_delta":
-                        delta = getattr(event, "delta", None)
-                        if delta:
+            async with self._async_client.beta.messages.stream(**kwargs) as stream:
+                try:
+                    async for event in stream:
+                        kind = getattr(event, "type", None)
+                        if kind == "content_block_start":
+                            block = event.content_block
+                            current_call = None
+                            if _block_type(block) == "tool_use":
+                                current_call = block.id
+                                names[block.id] = block.name
+                                raw_inputs[block.id] = ""
+                            elif _block_type(block) == "thinking":
+                                if seen_thinking:
+                                    yield AIChunk(thinking="\n\n")
+                                seen_thinking = True
+                            elif _block_type(block) == "fallback":
+                                # Calls made by the model that stopped are void.
+                                names.clear()
+                                raw_inputs.clear()
+                        elif kind == "content_block_delta":
+                            delta = event.delta
                             delta_type = getattr(delta, "type", None)
                             if delta_type == "text_delta":
-                                yield AIChunk(text=getattr(delta, "text", ""))
-                            elif delta_type == "input_json_delta":
-                                current_tool_input += getattr(
-                                    delta, "partial_json", ""
-                                )
+                                yield AIChunk(text=delta.text)
+                            elif delta_type == "thinking_delta":
+                                yield AIChunk(thinking=delta.thinking)
+                            elif delta_type == "input_json_delta" and current_call:
+                                raw_inputs[current_call] += delta.partial_json
+                    final = await stream.get_final_message()
+                except ValueError as exc:
+                    # The SDK could not make sense of a tool input at all, and
+                    # raised before handing over the text it choked on.
+                    if current_call is None:
+                        raise AIProviderError(f"Claude API error: unreadable reply ({exc})") from exc
+                    logger.warning("Claude sent an unreadable tool input: %s", exc)
+                    unreadable_call = current_call
+        except _anthropic.AnthropicError as exc:
+            raise _provider_error(exc) from exc
 
-                    elif event_type == "content_block_stop":
-                        if current_tool_name and current_tool_id:
-                            try:
-                                args = _json.loads(current_tool_input) if current_tool_input else {}
-                            except _json.JSONDecodeError:
-                                args = {}
-                            accumulated_tool_calls.append(
-                                AIToolCall(
-                                    id=current_tool_id,
-                                    name=current_tool_name,
-                                    arguments=args,
-                                )
-                            )
-                            current_tool_name = None
-                            current_tool_id = None
-                            current_tool_input = ""
+        stop_reason = str(getattr(final, "stop_reason", "") or "")
+        if stop_reason == "refusal":
+            raise _refusal_error(final)
 
-                final_msg = await stream.get_final_message()
-                if hasattr(final_msg, "usage") and final_msg.usage:
-                    usage = {
-                        "input_tokens": getattr(final_msg.usage, "input_tokens", 0) or 0,
-                        "output_tokens": getattr(final_msg.usage, "output_tokens", 0) or 0,
-                    }
+        tool_calls: List[AIToolCall] = []
+        for call_id, raw in raw_inputs.items():
+            arguments, parse_error = parse_tool_arguments(raw)
+            if call_id == unreadable_call:
+                arguments, parse_error = {}, UNREADABLE_ARGUMENTS
+            tool_calls.append(AIToolCall(call_id, names[call_id], arguments, parse_error))
+        _mark_cut_off_call(tool_calls, stop_reason)
 
-        except Exception as exc:
-            raise Exception(f"Claude stream error: {exc}") from exc
-
-        yield AIChunk(is_final=True, tool_calls=accumulated_tool_calls, usage=usage)
+        yield AIChunk(
+            is_final=True,
+            tool_calls=tool_calls,
+            usage=_usage_dict(getattr(final, "usage", None)),
+            stop_reason=stop_reason,
+            provider_content=(
+                ClaudeContent(tuple(_content_to_replay(list(final.content)))) if final else None
+            ),
+        )

@@ -1,0 +1,416 @@
+"""Tool calls in the chat loop: approval, limits, Stop, paging and refresh."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List
+
+import pytest
+
+from kiassist_utils import tool_texts
+from kiassist_utils.ai.base import AIChunk, AIMessage, AIToolCall
+from tests.test_chat_streaming import _Provider, _store, _use, _wait_done, api  # noqa: F401
+
+
+class _Scripted(_Provider):
+    """Fake model that plays a list of tool-call rounds, then says "done"."""
+
+    def __init__(self, *rounds: List[AIToolCall], usage: Dict[str, int] | None = None) -> None:
+        super().__init__()
+        self.rounds = list(rounds)
+        self.usage = usage or {"input_tokens": 10}
+        self.seen: List[List[AIMessage]] = []
+        self.tool_lists: List[List[str]] = []
+
+    @property
+    def tools(self) -> List[str]:
+        """The tools of the last request."""
+        return self.tool_lists[-1]
+
+    def supports_tool_calling(self):
+        return True
+
+    async def chat_stream(self, messages, tools=None, system_prompt=None):
+        self.seen.append(list(messages))
+        self.tool_lists.append([t["name"] for t in tools or []])
+        if self.rounds:
+            yield AIChunk(is_final=True, tool_calls=self.rounds.pop(0), usage=self.usage)
+        else:
+            yield AIChunk(text="done")
+            yield AIChunk(is_final=True, usage=self.usage)
+
+    def results(self) -> List[Any]:
+        return [r for m in self.seen[-1] if m.role == "tool" for r in m.tool_results]
+
+
+@pytest.fixture
+def ran(api, monkeypatch) -> List[str]:  # noqa: F811
+    """Replace the tools with a recorder that always succeeds."""
+    calls: List[str] = []
+
+    async def execute(name: str, arguments: dict):
+        calls.append(name)
+        return json.dumps({"status": "ok", "data": {"ran": name}}), False
+
+    monkeypatch.setattr(api, "_execute_mcp_tool", execute)
+    return calls
+
+
+@pytest.fixture
+def elsewhere(tmp_path_factory) -> Path:
+    """A folder outside the project.  "/elsewhere" would not be a full path on Windows."""
+    return tmp_path_factory.mktemp("elsewhere")
+
+
+def _call(name: str, call_id: str = "c1", /, **arguments: Any) -> AIToolCall:
+    return AIToolCall(call_id, name, arguments)
+
+
+def _add(api, call_id: str = "c1") -> AIToolCall:  # noqa: F811
+    path = str(Path(api._current_project_path) / "a.kicad_sym")
+    return _call("symbol_lib_create_symbol", call_id, path=path, name="LM358")
+
+
+def _remove(api, call_id: str = "c2") -> AIToolCall:  # noqa: F811
+    path = str(Path(api._current_project_path) / "a.kicad_sym")
+    return _call("symbol_lib_delete_symbol", call_id, path=path, name="LM358")
+
+
+def _wait_for(condition: Callable[[], Any], timeout: float = 5.0) -> Any:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if value := condition():
+            return value
+        time.sleep(0.01)
+    raise AssertionError("condition not met")
+
+
+def _shown(api, stream_id: str) -> Dict[str, Any]:  # noqa: F811
+    assert api._run.stream_id == stream_id
+    return api._run.snapshot()
+
+
+def _approval(api, stream_id: str) -> Dict[str, Any]:  # noqa: F811
+    return _wait_for(lambda: _shown(api, stream_id)["approval"])
+
+
+class TestApproval:
+    def test_reads_run_without_asking(self, api, monkeypatch, ran):  # noqa: F811
+        model = _Scripted([_call("schematic_open", path="/elsewhere/a.kicad_sch")])
+        _use(api, monkeypatch, model)
+        poll = _wait_done(api, api.start_stream_message("open it")["stream_id"])
+        assert ran == ["schematic_open"] and poll["text"].strip() == "done"
+
+    def test_change_waits_for_the_answer(self, api, monkeypatch, ran):  # noqa: F811
+        model = _Scripted([_add(api)])
+        _use(api, monkeypatch, model)
+        stream = api.start_stream_message("add it")["stream_id"]
+        approval = _approval(api, stream)
+        assert ran == []
+        assert approval["changes"][0]["summary"] == "Create the symbol LM358"
+        assert approval["changes"][0]["access"] == "write"
+        assert approval["can_allow_edits"] is True
+        assert api.respond_to_approval(stream, approval["id"], "allow")["success"]
+        poll = _wait_done(api, stream)
+        assert ran == ["symbol_lib_create_symbol"]
+        assert poll["approval"] is None and api.window_state()["edits_allowed"] is False
+
+    def test_one_question_covers_a_whole_round(self, api, monkeypatch, ran):  # noqa: F811
+        model = _Scripted([_add(api, "c1"), _add(api, "c2"), _remove(api, "c3")])
+        _use(api, monkeypatch, model)
+        stream = api.start_stream_message("go")["stream_id"]
+        approval = _approval(api, stream)
+        assert [c["access"] for c in approval["changes"]] == ["write", "write", "delete"]
+        api.respond_to_approval(stream, approval["id"], "allow")
+        _wait_done(api, stream)
+        assert len(ran) == 3
+
+    def test_denied_change_is_not_made_and_the_model_is_told(self, api, monkeypatch, ran):  # noqa: F811
+        model = _Scripted([_add(api)])
+        _use(api, monkeypatch, model)
+        stream = api.start_stream_message("add it")["stream_id"]
+        api.respond_to_approval(stream, _approval(api, stream)["id"], "deny")
+        _wait_done(api, stream)
+        assert ran == []
+        (result,) = model.results()
+        assert result.is_error and "declined" in result.content
+        assert tool_texts.outcome("kicad_place", result.content, True) == "You declined"
+
+    def test_allowing_edits_covers_later_edits_but_never_deletes(self, api, monkeypatch, ran):  # noqa: F811
+        model = _Scripted([_add(api)], [_add(api)], [_remove(api)])
+        _use(api, monkeypatch, model)
+        stream = api.start_stream_message("go")["stream_id"]
+        api.respond_to_approval(stream, _approval(api, stream)["id"], "allow_edits")
+        approval = _wait_for(
+            lambda: (a := _shown(api, stream)["approval"]) and a["changes"][0]["access"] == "delete" and a
+        )
+        assert ran == ["symbol_lib_create_symbol"] * 2
+        assert approval["can_allow_edits"] is False
+        api.respond_to_approval(stream, approval["id"], "allow")
+        _wait_done(api, stream)
+        assert api.window_state()["edits_allowed"] is True
+        # Another chat starts without the permission.
+        api.new_chat_session()
+        _use(api, monkeypatch, _Scripted([_add(api)]))
+        second = api.start_stream_message("again")["stream_id"]
+        assert _approval(api, second)
+        api.cancel_stream(second)
+        _wait_done(api, second)
+
+    def test_old_answer_does_not_approve_a_new_question(self, api, monkeypatch, ran):  # noqa: F811
+        model = _Scripted([_add(api)], [_remove(api)])
+        _use(api, monkeypatch, model)
+        stream = api.start_stream_message("go")["stream_id"]
+        first = _approval(api, stream)["id"]
+        api.respond_to_approval(stream, first, "allow")
+        _wait_for(lambda: (a := _shown(api, stream)["approval"]) and a["id"] != first)
+        assert api.respond_to_approval(stream, first, "allow")["success"] is False
+        assert ran == ["symbol_lib_create_symbol"]
+        api.cancel_stream(stream)
+        _wait_done(api, stream)
+        assert ran == ["symbol_lib_create_symbol"]
+
+    def test_change_outside_the_project_is_refused_without_asking(self, api, monkeypatch, ran, elsewhere):  # noqa: F811
+        model = _Scripted([_call("symbol_lib_create_symbol", path=str(elsewhere / "a.kicad_sym"), name="X")])
+        _use(api, monkeypatch, model)
+        _wait_done(api, api.start_stream_message("go")["stream_id"])
+        assert ran == []
+        assert "outside the open project" in model.results()[0].content
+
+
+class TestToolLoop:
+    def test_bad_arguments_go_back_to_the_model(self, api, monkeypatch, ran):  # noqa: F811
+        model = _Scripted([AIToolCall("c1", "schematic_open", {}, parse_error="not valid JSON")])
+        _use(api, monkeypatch, model)
+        _wait_done(api, api.start_stream_message("go")["stream_id"])
+        assert ran == []
+        assert model.results()[0].is_error and "not valid JSON" in model.results()[0].content
+
+    def test_stop_works_while_a_tool_is_blocking(self, api, monkeypatch):  # noqa: F811
+        async def stuck(name, arguments):
+            time.sleep(8)  # blocks its thread, like a slow parser would
+            return "{}", False
+
+        monkeypatch.setattr(api, "_execute_mcp_tool", stuck)
+        model = _Scripted([_call("schematic_open", path="/a.kicad_sch")])
+        _use(api, monkeypatch, model)
+        stream = api.start_stream_message("go")["stream_id"]
+        _wait_for(lambda: _shown(api, stream)["activity_ms"] > 50)
+        started = time.time()
+        api.cancel_stream(stream)
+        assert _wait_done(api, stream)["cancelled"] is True
+        assert time.time() - started < 3
+        # The call is still answered, so the next request is well-formed.
+        tool = [m for m in _store(api).load_session(api.current_session_id) if m.role == "tool"][0]
+        assert "Stopped" in tool.tool_results[0].content
+
+    def test_stopping_a_change_says_it_may_have_happened(self, api, monkeypatch):  # noqa: F811
+        async def slow(name, arguments):
+            time.sleep(4)
+            return "{}", False
+
+        monkeypatch.setattr(api, "_execute_mcp_tool", slow)
+        _use(api, monkeypatch, _Scripted([_add(api)]))
+        stream = api.start_stream_message("go")["stream_id"]
+        api.respond_to_approval(stream, _approval(api, stream)["id"], "allow")
+        _wait_for(lambda: _shown(api, stream)["activity_ms"] > 50)
+        api.cancel_stream(stream)
+        _wait_done(api, stream)
+        tool = [m for m in _store(api).load_session(api.current_session_id) if m.role == "tool"][0]
+        assert "may still have been completed" in tool.tool_results[0].content
+
+    def test_large_result_can_be_read_to_the_end(self, api, monkeypatch):  # noqa: F811
+        rows = [{"reference": f"R{i}", "value": "10k", "note": "x" * 40} for i in range(1_000)]
+
+        async def execute(name, arguments):
+            return json.dumps({"status": "ok", "data": {"symbols": rows}}), False
+
+        monkeypatch.setattr(api, "_execute_mcp_tool", execute)
+
+        class _Reader(_Scripted):
+            """Follows the paging notes until there is nothing left."""
+
+            def __init__(self):
+                super().__init__([_call("schematic_list_symbols", path="/a.kicad_sch")])
+                self.rows: List[dict] = []
+
+            async def chat_stream(self, messages, tools=None, system_prompt=None):
+                if messages[-1].role == "tool":
+                    reply = json.loads(messages[-1].tool_results[0].content)
+                    data = reply["data"]
+                    self.rows += data["symbols"] if isinstance(data, dict) else data
+                    page = reply["_pages"][0]
+                    if page["next_offset"] is not None:
+                        self.rounds.append([_call(
+                            "tool_result_page", f"p{page['next_offset']}",
+                            result_id=page["result_id"], path=page["path"], offset=page["next_offset"],
+                        )])
+                async for chunk in super().chat_stream(messages, tools, system_prompt):
+                    yield chunk
+
+        model = _Reader()
+        _use(api, monkeypatch, model)
+        _wait_done(api, api.start_stream_message("list")["stream_id"])
+        assert "tool_result_page" in model.tools
+        assert model.rows == rows
+
+    def test_long_tool_loop_is_not_summarised_early(self, api, monkeypatch, ran):  # noqa: F811
+        """Twenty requests of 10 % each used to look like 200 % of the window."""
+        rounds = [[_call("schematic_open", f"c{i}", path="/a.kicad_sch")] for i in range(15)]
+        model = _Scripted(*rounds, usage={"input_tokens": 10_000, "output_tokens": 100})
+        model.chat = lambda *a, **k: pytest.fail("must not summarise")
+        _use(api, monkeypatch, model)
+        _wait_done(api, api.start_stream_message("go")["stream_id"])
+        assert model.seen[-1][0].content == "go"
+        assert len(model.results()) == 15
+
+
+class TestLoadingTools:
+    def test_more_tools_after_asking_for_them(self, api, monkeypatch, ran):  # noqa: F811
+        model = _Scripted([_call("load_tools", groups=["web", "part_import"])])
+        _use(api, monkeypatch, model)
+        stream = api.start_stream_message("go")["stream_id"]
+        _wait_done(api, stream)
+        before, after = model.tool_lists
+        assert "web_search" not in before
+        # At the end, so that a local model does not read the others again.
+        assert after == [*before, "web_search", "part_lookup", "part_import"]
+        assert ran == []
+
+    def test_they_stay_for_the_rest_of_the_chat(self, api, monkeypatch, ran):  # noqa: F811
+        _use(api, monkeypatch, _Scripted([_call("load_tools", groups=["web"])]))
+        _wait_done(api, api.start_stream_message("go")["stream_id"])
+        model = _Scripted()
+        _use(api, monkeypatch, model)
+        _wait_done(api, api.start_stream_message("and now")["stream_id"])
+        assert model.tools[-1] == "web_search"
+        api.new_chat_session()
+        _wait_done(api, api.start_stream_message("other chat")["stream_id"])
+        assert "web_search" not in model.tools
+
+    def test_skill_is_read(self, api, monkeypatch, ran):  # noqa: F811
+        model = _Scripted([_call("load_skill", name="part-import")])
+        _use(api, monkeypatch, model)
+        _wait_done(api, api.start_stream_message("import it")["stream_id"])
+        assert model.results()[0].content.startswith("# Import a part")
+
+    def test_model_is_told_about_a_wrong_group(self, api, monkeypatch, ran):  # noqa: F811
+        model = _Scripted([_call("load_tools", groups=["everything"])])
+        _use(api, monkeypatch, model)
+        _wait_done(api, api.start_stream_message("go")["stream_id"])
+        assert model.results()[0].is_error and "web" in model.results()[0].content
+
+    def test_provider_that_hides_them_gets_all_at_once(self, api, monkeypatch, ran):  # noqa: F811
+        model = _Scripted([_call("load_tools", groups=["web"])])
+        model.hides_deferred_tools = True
+        _use(api, monkeypatch, model)
+        _wait_done(api, api.start_stream_message("go")["stream_id"])
+        assert model.tool_lists[0] == model.tool_lists[1]
+        assert model.results()[0].tool_names == ["web_search"]
+
+
+class _Draft:
+    """A draft that was made earlier, without KiCad."""
+
+    id, state, removes_parts, sync = "d1", "draft", False, None
+    summary = "Add R7"
+
+    def __init__(self, root: Path) -> None:
+        self.design = type("Design", (), {"root": root, "folder": root.parent})()
+        self.sentences = ["Add R7"]
+
+    def to_dict(self, *, pictures: bool = False) -> Dict[str, Any]:
+        return {"draft_id": self.id, "changes": self.sentences, **({"pictures": ["svg"]} if pictures else {})}
+
+
+class TestPlacingDrafts:
+    @pytest.fixture
+    def draft(self, api, monkeypatch):  # noqa: F811
+        from kiassist_utils.kicad.drafts import drafts
+
+        made = _Draft(Path(api._current_project_path) / "a.kicad_sch")
+        monkeypatch.setitem(drafts._drafts, "d1", made)
+        return made
+
+    def test_user_sees_the_draft_before_it_is_placed(self, api, monkeypatch, ran, draft):  # noqa: F811
+        _use(api, monkeypatch, _Scripted([_call("kicad_place", draft_id="d1")]))
+        stream = api.start_stream_message("go")["stream_id"]
+        approval = _approval(api, stream)
+        [change] = approval["changes"]
+        assert change["summary"] == "Add R7" and change["draft"]["draft_id"] == "d1"
+        assert ran == []
+        # The pictures are large, so they are not sent with every poll.
+        assert "pictures" not in change["draft"]
+        assert api.get_draft("d1")["draft"]["pictures"] == ["svg"]
+        api.respond_to_approval(stream, approval["id"], "allow")
+        _wait_done(api, stream)
+        assert ran == ["kicad_place"]
+
+    def test_user_leaves_a_change_out(self, api, monkeypatch, ran, draft):  # noqa: F811
+        from kiassist_utils.kicad.drafts import drafts
+
+        smaller = _Draft(draft.design.root)
+        smaller.id, smaller.sentences = "d2", ["Add C1"]
+        monkeypatch.setitem(drafts._drafts, "d2", smaller)
+        asked = []
+        monkeypatch.setattr(drafts, "without", lambda draft_id, skip: asked.append((draft_id, skip)) or smaller)
+        _use(api, monkeypatch, _Scripted([_call("kicad_place", draft_id="d1")]))
+        stream = api.start_stream_message("go")["stream_id"]
+        question = _approval(api, stream)["id"]
+        assert api.skip_changes(stream, question, "d1", [0]) == {"success": True}
+        assert asked == [("d1", [0])]
+        [change] = _approval(api, stream)["changes"]
+        assert change["draft"]["draft_id"] == "d2" and change["skipped"] == [0]
+        assert change["all_changes"] == draft.sentences
+        assert api.skip_changes(stream, "older question", "d1", [0])["success"] is False
+        assert api.respond_to_approval(stream, question, "allow")["success"]
+        _wait_done(api, stream)
+        assert ran == ["kicad_place"] and drafts.get("d1") is smaller
+
+    def test_removing_parts_always_asks(self, api, monkeypatch, ran, draft):  # noqa: F811
+        draft.removes_parts = True
+        _use(api, monkeypatch, _Scripted([_add(api)], [_call("kicad_place", draft_id="d1")]))
+        stream = api.start_stream_message("go")["stream_id"]
+        api.respond_to_approval(stream, _approval(api, stream)["id"], "allow_edits")
+        approval = _wait_for(
+            lambda: (a := _shown(api, stream)["approval"]) and a["changes"][0]["tool"] == "kicad_place" and a
+        )
+        assert approval["changes"][0]["access"] == "delete"
+        api.cancel_stream(stream)
+        _wait_done(api, stream)
+
+    def test_design_outside_the_project_is_refused(self, api, monkeypatch, ran, draft, elsewhere):  # noqa: F811
+        draft.design.root = elsewhere / "a.kicad_sch"
+        model = _Scripted([_call("kicad_place", draft_id="d1")])
+        _use(api, monkeypatch, model)
+        _wait_done(api, api.start_stream_message("go")["stream_id"])
+        assert ran == [] and "outside the open project" in model.results()[0].content
+
+    def test_unknown_draft(self, api):  # noqa: F811
+        assert api.get_draft("d99")["success"] is False
+        assert "no draft" in api.undo_draft("d99")["error"]
+
+
+class TestContextRefresh:
+    def test_header_follows_changes_to_the_design(self, api):  # noqa: F811
+        project = Path(api._current_project_path)
+        api._refresh_project_context()
+        assert "**Sheet count:** 0" in api._project_header_cache
+        (project / "new.kicad_sch").write_text("(kicad_sch (version 20231120))")
+        api._refresh_project_context()
+        assert "**Sheet count:** 1" in api._project_header_cache
+
+    def test_saved_request_sizes_do_not_shorten_history(self, api):  # noqa: F811
+        """A reply's token count is that of its request, not of the reply."""
+        from kiassist_utils.context.tokens import ContextWindowManager
+
+        store = _store(api)
+        session = store.new_session()
+        for i in range(6):
+            store.append(session, AIMessage(role="user", content=f"q{i}"))
+            store.append(session, AIMessage(role="assistant", content=f"a{i}"), token_count=50_000)
+        manager = ContextWindowManager(context_window=100_000)
+        history = api._build_conversation_messages(store, session, ctx_mgr=manager)
+        assert len(history) == 12

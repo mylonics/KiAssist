@@ -58,11 +58,14 @@ def _tool_call_to_dict(tc: AIToolCall) -> Dict[str, Any]:
 
 
 def _tool_result_to_dict(tr: AIToolResult) -> Dict[str, Any]:
-    return {
+    entry: Dict[str, Any] = {
         "tool_call_id": tr.tool_call_id,
         "content": tr.content,
         "is_error": tr.is_error,
     }
+    if tr.tool_names:
+        entry["tool_names"] = list(tr.tool_names)
+    return entry
 
 
 def _tool_call_from_dict(d: Dict[str, Any]) -> AIToolCall:
@@ -74,6 +77,7 @@ def _tool_result_from_dict(d: Dict[str, Any]) -> AIToolResult:
         tool_call_id=d["tool_call_id"],
         content=d.get("content", ""),
         is_error=d.get("is_error", False),
+        tool_names=list(d.get("tool_names") or []),
     )
 
 

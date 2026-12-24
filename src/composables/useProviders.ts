@@ -16,7 +16,7 @@ import type {
   LocalModelSettings,
   ProviderInfo,
   ProviderModel,
-} from '../types/pywebview';
+} from '../types/backend';
 import { getApi, normalizeError } from './useApi';
 
 export interface ProviderNotice {
@@ -96,10 +96,22 @@ async function loadProviders(): Promise<void> {
     const gemma = result.providers.find(p => p.id === 'gemma4');
     if (gemma?.server_status) gemmaServerStatus.value = gemma.server_status;
     providersLoaded.value = true;
+    void loadClaudeModelsOnce();
     if (gemmaServerStatus.value.state === 'starting') pollServerStatus();
   } catch (e) {
     console.error('[providers] get_providers failed:', e);
   }
+}
+
+let claudeModelsLoaded = false;
+
+/** Replace the built-in Claude model list with the one the key can use. */
+async function loadClaudeModelsOnce(): Promise<void> {
+  if (claudeModelsLoaded || !providers.value.find(p => p.id === 'claude')?.has_key) return;
+  claudeModelsLoaded = true;
+  // Without a connection the built-in list stays; the setup page can retry.
+  const error = await refreshProviderModels('claude');
+  if (error) console.warn('[providers] could not list Claude models:', error);
 }
 
 function applyResultNotice(result: { success: boolean; error?: string; warning?: string }) {
@@ -170,6 +182,18 @@ async function refreshProviderModels(provider: string): Promise<string | null> {
     return null;
   } catch (e) {
     return normalizeError(e);
+  }
+}
+
+/** Set how hard Claude works; an empty level is the model's own default. */
+async function setClaudeEffort(effort: string): Promise<void> {
+  const api = getApi();
+  if (!api) return;
+  try {
+    applyResultNotice(await api.set_claude_effort(effort || null));
+    await loadProviders();
+  } catch (e) {
+    setNotice({ kind: 'error', text: normalizeError(e) });
   }
 }
 
@@ -391,7 +415,7 @@ export function useProviders() {
     gemmaHasDownloadedModel, engineInstalled, providerReady, providerNotReadyReason, anyProviderReady,
     // actions
     modelName, setNotice, loadProviders, setProvider, setSecondary, saveApiKey, refreshProviderModels,
-    saveLocalBaseUrl,
+    saveLocalBaseUrl, setClaudeEffort,
     loadGemmaModels, downloadGemmaModel, cancelGemmaDownload, deleteGemmaModel,
     startGemmaServer, stopGemmaServer, stopStrayServer, pollServerStatus,
     loadEngineStatus, installEngine, cancelEngineInstall, loadLocalSettings, saveLocalSettings,

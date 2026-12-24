@@ -1,0 +1,743 @@
+/** What KiAssist's backend offers and sends (python-lib/kiassist_utils/main.py, server.py). */
+
+export interface KiCadInstance {
+  socket_path: string;
+  project_name: string;
+  display_name: string;
+  version: string;
+  project_path: string;
+  pcb_path: string;
+  schematic_path: string;
+  pcb_open: boolean;
+  schematic_open: boolean;
+  /** KiCad waits for a dialog and does not answer. */
+  busy?: boolean;
+}
+
+export interface RecentProject {
+  path: string;
+  name: string;
+  last_opened: string;
+  pcb_path?: string;
+  schematic_path?: string;
+}
+
+export interface ApiResult {
+  success: boolean;
+  error?: string;
+  warning?: string;
+  cancelled?: boolean;
+  /** Canonical provider id applied (set_provider/set_secondary_model). */
+  provider?: string;
+  /** Canonical model id applied (set_provider/set_secondary_model). */
+  model?: string;
+}
+
+export interface SendMessageResult extends ApiResult {
+  response?: string;
+}
+
+/** A single tool call executed during a stream (persisted on the message). */
+export interface StreamToolEntry {
+  name: string;
+  label: string;
+  arguments: Record<string, unknown>;
+  /** Missing in chats of earlier versions. */
+  running?: boolean;
+  duration_ms: number;
+  is_error: boolean;
+  /** The result in a few words.  Missing in chats of earlier versions. */
+  result?: string;
+  content_summary: string;
+}
+
+/** One change the assistant wants to make. */
+export interface ApprovalChange {
+  tool: string;
+  summary: string;
+  access: 'write' | 'delete';
+  paths: string[];
+  arguments: Record<string, unknown>;
+  /** What would change in the design, when this places a draft. */
+  draft?: DraftSummary | null;
+  /** Once the user left something out: every change, and the numbers of those. */
+  all_changes?: string[];
+  skipped?: number[];
+}
+
+export interface DraftIssue {
+  severity: string;
+  message: string;
+  items: string[];
+}
+
+/** An edit that was worked out on a copy of the design. */
+export interface DraftSummary {
+  draft_id: string;
+  file: string;
+  /** One sentence per change. */
+  changes: string[];
+  /** One sentence per pin whose net is different. */
+  nets: string[];
+  warnings: string[];
+  check: 'ERC' | 'DRC';
+  /** The last entry may be text such as "3 more". */
+  new_issues: (DraftIssue | string)[];
+  fixed_issues: string[];
+  issue_count: number;
+  /** Changes that the user did not want. */
+  left_out: string[];
+  /** Single changes can be left out. */
+  can_skip: boolean;
+  /** "open" or "files" once it is in the design, by where it was placed. */
+  state: 'draft' | 'open' | 'files' | 'undone';
+  /** Only from `get_draft`. */
+  pictures?: DraftPicture[];
+}
+
+export interface DraftMark {
+  kind: 'added' | 'changed' | 'removed';
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** One sheet or board. All lengths are millimetres from the page corner. */
+export interface DraftPicture {
+  title: string;
+  image: string;
+  width: number;
+  height: number;
+  /** The part of the page worth showing: left, top, width, height. */
+  view: [number, number, number, number];
+  marks: DraftMark[];
+}
+
+/** Changes waiting for the user's answer. */
+export interface ApprovalRequest {
+  id: string;
+  changes: ApprovalChange[];
+  /** False when every change would ask again anyway (removals). */
+  can_allow_edits: boolean;
+}
+
+export type ApprovalDecision = 'allow' | 'allow_edits' | 'deny';
+
+/** A reply in the order it came. */
+export type RunPart = { type: 'text'; text: string } | { type: 'tool'; index: number };
+
+/** One reply of the model, as `Run.snapshot()` in runs.py. */
+export interface RunState {
+  stream_id: string;
+  session_id: string;
+  provider: string;
+  model: string;
+  user_text: string;
+  /** What was selected in KiCad, in a few words. */
+  selection: string;
+  /** History entry from which on this run replaced everything. */
+  replaces: string | null;
+  user_message_id: string | null;
+  assistant_message_id: string | null;
+  text: string;
+  thinking: string;
+  parts: RunPart[];
+  tool_history: StreamToolEntry[];
+  activity: string | null;
+  activity_ms: number;
+  approval: ApprovalRequest | null;
+  usage: Record<string, number>;
+  context_window: number;
+  log_id: string | null;
+  error: string | null;
+  cancelled: boolean;
+  done: boolean;
+}
+
+export interface KiCadDocument {
+  file: string;
+  kind: 'schematic' | 'board';
+  sheet: string;
+  unsaved_changes: boolean;
+  project_dir: string;
+  project_name: string;
+}
+
+export interface KiCadSelection {
+  file: string;
+  kind: 'schematic' | 'board';
+  sheet: string;
+  count: number;
+  items: { kind: string; id: string; reference?: string; value?: string; name?: string }[];
+  /** The selection in a few words, such as "C11". */
+  label: string;
+}
+
+/** What happens in KiAssist, for every window. */
+export type BackendEvent =
+  | { type: 'state'; project_path: string | null; session_id: string | null; edits_allowed: boolean; run: RunState | null }
+  | { type: 'disconnected' }
+  | { type: 'project'; path: string }
+  | { type: 'session'; session_id: string | null }
+  | { type: 'edits_allowed'; session_id: string; allowed: boolean }
+  | { type: 'draft'; draft_id: string }
+  | { type: 'kicad'; documents: KiCadDocument[]; selection: KiCadSelection | null; busy: boolean }
+  | { type: 'run_started' | 'run_finished'; run: RunState }
+  | { type: 'text' | 'thinking'; stream_id: string; text: string }
+  | { type: 'activity'; stream_id: string; label: string | null }
+  | { type: 'tool'; stream_id: string; index: number; step: StreamToolEntry }
+  | { type: 'approval'; stream_id: string; approval: ApprovalRequest | null }
+  | { type: 'usage'; stream_id: string; usage: Record<string, number>; context_window: number }
+  | { type: 'log'; stream_id: string; log_id: string | null };
+
+/** What is missing before KiAssist works inside KiCad. */
+export interface KiCadSetup extends ApiResult {
+  kicad_version?: string;
+  can_edit?: boolean;
+  opened_once?: boolean;
+  running?: boolean;
+  api_on?: boolean;
+  dock_added?: boolean;
+  panel_address?: string;
+}
+
+export interface StartStreamResult extends ApiResult {
+  stream_id?: string;
+  session_id?: string;
+  user_message_id?: string;
+  /** "busy" when another stream is still running. */
+  code?: string;
+  log_id?: string | null;
+}
+
+export interface LLMLogEntry {
+  id: string;
+  timestamp: number;
+  provider: string;
+  model: string;
+  system_prompt: string;
+  messages: Array<{
+    role: string;
+    content: string;
+    tool_calls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
+    tool_results?: Array<{ tool_call_id: string; content: string; is_error: boolean }>;
+  }>;
+  tool_count: number;
+  tool_names: string[];
+  response_text: string;
+  response_tool_calls: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
+  usage: Record<string, number>;
+  duration_ms: number;
+  is_stream: boolean;
+  error: string;
+  done: boolean;
+}
+
+export interface LLMLogResult extends ApiResult {
+  entries: LLMLogEntry[];
+}
+
+export interface ProjectValidationResult extends ApiResult {
+  valid?: boolean;
+  project_path?: string;
+  project_dir?: string;
+  project_name?: string;
+  pcb_path?: string;
+  schematic_path?: string;
+}
+
+export interface BrowseProjectResult extends ProjectValidationResult {
+  path?: string;
+}
+
+export interface ProjectsListResult extends ApiResult {
+  open_projects: KiCadInstance[];
+  recent_projects: RecentProject[];
+}
+
+// Requirements Wizard types
+export interface WizardQuestion {
+  id: string;
+  category: string;
+  question: string;
+  placeholder?: string;
+  multiline?: boolean;
+}
+
+export interface WizardQuestionsResult extends ApiResult {
+  questions?: WizardQuestion[];
+}
+
+export interface RequirementsFileResult extends ApiResult {
+  requirements_exists?: boolean;
+  requirements_path?: string;
+  todo_exists?: boolean;
+  todo_path?: string;
+}
+
+export interface RequirementsContentResult extends ApiResult {
+  content?: string;
+}
+
+export interface SaveRequirementsResult extends ApiResult {
+  saved_files?: string[];
+}
+
+export interface SynthesizeResult extends ApiResult {
+  requirements?: string;
+  todo?: string;
+}
+
+// Context Lifecycle types
+export interface ContextLifecycleQA {
+  question: string;
+  answer: string;
+}
+
+export interface ContextLifecycleState extends ApiResult {
+  state?: string;
+  raw_context?: string;
+  questions?: string[];
+  current_question_index?: number;
+  answers?: ContextLifecycleQA[];
+  requirements?: string;
+  synthesized_context?: string;
+  error?: string;
+}
+
+// Multi-provider AI types
+export interface ProviderModel {
+  id: string;
+  name: string;
+  /** gemma4 only: whether the GGUF is on disk. */
+  downloaded?: boolean;
+}
+
+export interface ProviderInfo {
+  id: string;
+  name: string;
+  models: ProviderModel[];
+  default_model: string;
+  key_url: string;
+  key_prefix: string;
+  key_min_length: number;
+  has_key: boolean;
+  /** Single-source-of-truth readiness flag (key configured AND server reachable / model downloaded). */
+  ready?: boolean;
+  /** Human-readable reason when not ready. */
+  not_ready_reason?: string;
+  /** claude only: how hard the model works, and the levels to choose from. */
+  effort?: string;
+  effort_levels?: string[];
+  /** Base URL for local model providers (id === 'local') */
+  base_url?: string;
+  /** Server status for Gemma 4 provider (id === 'gemma4') */
+  server_status?: GemmaServerStatus;
+  /** gemma4 only: whether the llama.cpp engine is installed. */
+  engine_installed?: boolean;
+}
+
+export interface ModelSelection {
+  provider: string;
+  model: string;
+}
+
+export interface ModelConfig {
+  primary: ModelSelection;
+  secondary: ModelSelection;
+}
+
+export interface ModelConfigResult extends ApiResult, ModelConfig {}
+
+export interface ProvidersResult extends ApiResult {
+  providers?: ProviderInfo[];
+  current_provider?: string;
+  current_model?: string;
+  secondary_provider?: string;
+  secondary_model?: string;
+}
+
+export interface LocalModelsResult extends ApiResult {
+  models: ProviderModel[];
+  base_url?: string;
+}
+
+// Gemma 4 local model types
+export interface GemmaModelInfo {
+  id: string;
+  name: string;
+  filename: string;
+  size_label: string;
+  size_bytes: number;
+  description: string;
+  context_window: number;
+  release_tag: string;
+  downloaded: boolean;
+  path: string;
+}
+
+export interface GemmaServerStatus {
+  running: boolean;
+  /** stopped | starting | running */
+  state?: 'stopped' | 'starting' | 'running';
+  url: string | null;
+  model_id: string | null;
+  starting_model_id?: string | null;
+  port: number;
+  /** Effective context size of the running server (tokens). */
+  n_ctx?: number | null;
+  /** Server was started by an earlier KiAssist session and adopted. */
+  adopted?: boolean;
+  /** Why the most recent start failed. */
+  last_error?: string | null;
+  /** A foreign process occupying the default port. */
+  stray?: { pid: number | null; name: string | null } | null;
+}
+
+export interface LlamaInstallProgress {
+  status: 'idle' | 'downloading' | 'extracting' | 'completed' | 'error' | 'cancelled';
+  backend: string;
+  build: string;
+  asset: string;
+  asset_index: number;
+  asset_count: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  speed_bytes_per_sec: number;
+  percent: number;
+  error: string;
+}
+
+export interface LlamaEngineStatus extends ApiResult {
+  installed: boolean;
+  active: { binary: string; source: 'env' | 'installed' | 'path'; build?: string; backend?: string } | null;
+  pinned_build: string;
+  preferred_backend: string;
+  recommended_backend: string;
+  planned_assets: string[];
+  plan_error: string;
+  update_available: boolean;
+  gpu: { nvidia: boolean; nvidia_name: string; cuda_driver_version: string | null; vulkan: boolean };
+  platform: string;
+  install: LlamaInstallProgress;
+}
+
+export interface LocalModelSettings extends ApiResult {
+  backend: string;
+  /** null = default (32K), 0 = let llama.cpp fit it to memory. */
+  n_ctx: number | null;
+  tools_enabled: boolean;
+}
+
+export interface GemmaModelsResult extends ApiResult {
+  models: GemmaModelInfo[];
+  server_status: GemmaServerStatus;
+}
+
+export interface GemmaDownloadProgress {
+  model_id: string;
+  filename: string;
+  total_bytes: number;
+  downloaded_bytes: number;
+  speed_bytes_per_sec: number;
+  eta_seconds: number;
+  status: 'idle' | 'downloading' | 'completed' | 'error' | 'cancelled';
+  error: string;
+  percent: number;
+}
+
+export interface GemmaServerResult extends ApiResult {
+  url?: string;
+  model_id?: string;
+  /** Returned by the non-blocking start: poll get_gemma_server_status. */
+  starting?: boolean;
+  code?: string;
+}
+
+// Session management types
+export interface SessionInfo {
+  session_id: string;
+  started_at: string;
+  last_at: string;
+  message_count: number;
+  /** First user message (truncated). */
+  title?: string;
+}
+
+export interface SessionsResult extends ApiResult {
+  sessions: SessionInfo[];
+  current_session_id?: string | null;
+}
+
+/** Display metadata persisted with an assistant turn. */
+export interface SessionMessageMeta {
+  provider?: string;
+  model?: string;
+  log_id?: string | null;
+  usage?: Record<string, number>;
+  thinking?: string;
+  tool_history?: StreamToolEntry[];
+  /** Text and tool calls in order.  Missing in chats of earlier versions. */
+  parts?: RunPart[];
+  /** What was selected in KiCad. */
+  selection?: string;
+  display_text?: string;
+  cancelled?: boolean;
+  error?: string;
+  /** UI-created note (context Q&A, notices). */
+  note?: boolean;
+  error_card?: { title: string; body: string; openSettingsFor?: string; retryable?: boolean };
+  retry_text?: string;
+}
+
+export interface SessionMessage {
+  /** History entry id (used to rewind for regenerate / edit). */
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  timestamp: string | null;
+  meta: SessionMessageMeta;
+  ui_only: boolean;
+}
+
+export interface ResumeSessionResult extends ApiResult {
+  session_id?: string | null;
+  messages?: SessionMessage[];
+  project_path?: string | null;
+  edits_allowed?: boolean;
+}
+
+export interface ExportSessionResult extends ApiResult {
+  content?: string;
+}
+
+// Web component search types
+export interface WebSearchResult {
+  title: string;
+  url: string;
+  snippet?: string;
+}
+
+export interface ComponentSearchResult extends ApiResult {
+  response?: string;
+  search_results?: WebSearchResult[];
+  query?: string;
+  /** Which search backend was used: 'google' (Gemini grounding) or 'duckduckgo' */
+  grounding?: 'google' | 'duckduckgo';
+}
+
+// Library Analyzer types
+
+export interface AnalyzerIssue {
+  severity: 'error' | 'warning' | 'info';
+  category: string;
+  entity: string;
+  message: string;
+  fixable: boolean;
+  fix_action: string;
+  details: Record<string, unknown>;
+}
+
+export interface AnalyzerReport {
+  file_path: string;
+  file_type: string;
+  total: number;
+  errors: number;
+  warnings: number;
+  infos: number;
+  fixable: number;
+  issues: AnalyzerIssue[];
+}
+
+export interface AnalyzerLibInfo {
+  nickname: string;
+  uri: string;
+  resolved_path: string;
+  is_default: boolean;
+}
+
+export interface AnalyzerScanResult extends ApiResult {
+  symbol_libraries: AnalyzerLibInfo[];
+  footprint_libraries: AnalyzerLibInfo[];
+}
+
+export interface AnalyzerReportResult extends ApiResult, AnalyzerReport {}
+
+export interface AnalyzerFootprintResult extends ApiResult {
+  reports: AnalyzerReport[];
+  total_issues: number;
+  total_errors: number;
+  total_warnings: number;
+  total_fixable: number;
+}
+
+export interface AnalyzerFixResult extends ApiResult {
+  fixes_applied: number;
+  report?: AnalyzerReport;
+  details?: Record<string, number>;
+}
+
+export interface AnalyzerLibEntry {
+  nickname: string;
+  path: string;
+  type: 'sym' | 'fp';
+}
+
+export interface AnalyzerBatchResult extends AnalyzerReport {
+  nickname: string;
+  type: 'sym' | 'fp';
+  file_count?: number;
+  error?: string;
+}
+
+export interface AnalyzerBatchScanResult extends ApiResult {
+  results: AnalyzerBatchResult[];
+}
+
+export interface AnalyzerBatchFixEntry {
+  nickname: string;
+  type: string;
+  fixes_applied: number;
+  error?: string;
+}
+
+export interface AnalyzerBatchFixResult extends ApiResult {
+  total_fixed: number;
+  results: AnalyzerBatchFixEntry[];
+}
+
+export interface BackendApi {
+  echo_message: (message: string) => Promise<string>;
+  detect_kicad_instances: () => Promise<KiCadInstance[]>;
+  // API key management (provider-aware)
+  check_api_key: (provider?: string) => Promise<boolean>;
+  set_api_key: (apiKey: string, provider?: string) => Promise<ApiResult>;
+  // Provider management
+  get_providers: () => Promise<ProvidersResult>;
+  set_provider: (provider: string, model: string) => Promise<ApiResult>;
+  set_claude_effort: (effort: string | null) => Promise<ApiResult & { effort?: string }>;
+  // Dual-model (primary / secondary) configuration
+  get_model_config: () => Promise<ModelConfigResult>;
+  set_secondary_model: (provider: string, model: string) => Promise<ApiResult>;
+  // Local model management
+  get_local_models: () => Promise<LocalModelsResult>;
+  set_local_base_url: (baseUrl: string) => Promise<ApiResult>;
+  // Gemma 4 local model management
+  get_gemma_models: () => Promise<GemmaModelsResult>;
+  download_gemma_model: (modelId: string) => Promise<ApiResult>;
+  cancel_gemma_download: () => Promise<ApiResult>;
+  get_gemma_download_progress: () => Promise<GemmaDownloadProgress>;
+  delete_gemma_model: (modelId: string) => Promise<ApiResult>;
+  start_gemma_server: (modelId: string, nCtx?: number | null, nGpuLayers?: number | null, wait?: boolean) => Promise<GemmaServerResult>;
+  stop_gemma_server: () => Promise<ApiResult>;
+  get_gemma_server_status: () => Promise<GemmaServerStatus>;
+  stop_stray_server: () => Promise<ApiResult & { pid?: number }>;
+  // llama.cpp engine
+  get_llama_engine_status: () => Promise<LlamaEngineStatus>;
+  install_llama_engine: (backend?: string | null) => Promise<ApiResult & { backend?: string; assets?: string[] }>;
+  get_llama_engine_install_progress: () => Promise<LlamaInstallProgress>;
+  cancel_llama_engine_install: () => Promise<ApiResult>;
+  get_local_model_settings: () => Promise<LocalModelSettings>;
+  set_local_model_settings: (backend?: string | null, nCtx?: number | null, toolsEnabled?: boolean | null) => Promise<LocalModelSettings>;
+  // Chat API
+  send_message: (message: string, model?: string) => Promise<SendMessageResult>;
+  // Streaming API
+  start_stream_message: (message: string, model?: string | null, raw_mode?: boolean, replaceFromId?: string | null, selection?: KiCadSelection | null) => Promise<StartStreamResult>;
+  steer_stream: (message: string, model?: string | null, selection?: KiCadSelection | null) => Promise<StartStreamResult>;
+  cancel_stream: (streamId?: string | null) => Promise<ApiResult>;
+  get_kicad_setup: () => Promise<KiCadSetup>;
+  set_up_kicad: () => Promise<KiCadSetup>;
+  open_dock: () => Promise<ApiResult>;
+  open_main_window: () => Promise<ApiResult>;
+  get_draft: (draftId: string) => Promise<ApiResult & { draft?: DraftSummary }>;
+  get_draft_before: (draftId: string) => Promise<ApiResult & { pictures?: DraftPicture[] }>;
+  skip_changes: (streamId: string, approvalId: string, draftId: string, skip: number[]) => Promise<ApiResult>;
+  open_review: () => Promise<ApiResult>;
+  close_review: () => Promise<ApiResult>;
+  undo_draft: (draftId: string) => Promise<ApiResult>;
+  respond_to_approval: (streamId: string, approvalId: string, decision: ApprovalDecision) => Promise<ApiResult>;
+  set_edits_allowed: (allowed: boolean) => Promise<ApiResult & { edits_allowed?: boolean }>;
+  // LLM interaction log
+  get_llm_log: (sinceId?: string | null) => Promise<LLMLogResult>;
+  clear_llm_log: () => Promise<ApiResult>;
+  // Context inspection (debug)
+  get_last_llm_context: () => Promise<ApiResult & {
+    system_prompt: string;
+    tool_names: string[];
+    project_path: string;
+  }>;
+  dry_run_message: (message: string, model?: string) => Promise<ApiResult & {
+    system_prompt: string;
+    messages: Array<{ role: string; content: string }>;
+    tool_names: string[];
+    provider: string;
+    model: string;
+  }>;
+  // Provider model discovery
+  fetch_provider_models: (provider: string) => Promise<ApiResult & {
+    models?: ProviderModel[];
+  }>;
+  // Session reset
+  new_chat_session: () => Promise<ApiResult>;
+  // Project API
+  get_recent_projects: () => Promise<RecentProject[]>;
+  add_recent_project: (projectPath: string) => Promise<ApiResult>;
+  remove_recent_project: (projectPath: string) => Promise<ApiResult>;
+  validate_project_path: (path: string) => Promise<ProjectValidationResult>;
+  browse_for_project: () => Promise<BrowseProjectResult>;
+  get_projects_list: () => Promise<ProjectsListResult>;
+  set_project_path: (path: string) => Promise<ApiResult & { changed?: boolean }>;
+  // Session management
+  get_sessions: (projectPath?: string) => Promise<SessionsResult>;
+  resume_session: (sessionId: string, projectPath?: string) => Promise<ResumeSessionResult>;
+  get_active_session: () => Promise<ResumeSessionResult>;
+  rewind_session: (messageId: string) => Promise<ApiResult & { removed?: number }>;
+  add_ui_note: (role: 'user' | 'assistant', content: string, meta?: SessionMessageMeta) => Promise<ApiResult & { id?: string }>;
+  export_session: (sessionId: string, projectPath?: string) => Promise<ExportSessionResult>;
+  save_session_export: (sessionId: string) => Promise<ApiResult & { path?: string }>;
+  // Requirements Wizard API
+  get_wizard_questions: () => Promise<WizardQuestionsResult>;
+  check_requirements_file: (projectDir: string) => Promise<RequirementsFileResult>;
+  get_requirements_content: (projectDir: string) => Promise<RequirementsContentResult>;
+  save_requirements: (projectDir: string, requirementsContent: string, todoContent?: string) => Promise<SaveRequirementsResult>;
+  refine_wizard_questions: (initialAnswers: Record<string, string>, model?: string) => Promise<WizardQuestionsResult>;
+  synthesize_requirements: (questions: WizardQuestion[], answers: Record<string, string>, projectName?: string, model?: string) => Promise<SynthesizeResult>;
+  // Context Lifecycle API
+  start_context_lifecycle: () => Promise<ContextLifecycleState>;
+  get_context_lifecycle_state: () => Promise<ContextLifecycleState>;
+  submit_context_answer: (answer: string) => Promise<ContextLifecycleState>;
+  cancel_context_lifecycle: () => Promise<ContextLifecycleState>;
+  // Web component search
+  web_search_components: (query: string, model?: string) => Promise<ComponentSearchResult>;
+  // Library Analyzer / Scanner API
+  analyzer_scan_libraries: (libType?: string) => Promise<AnalyzerScanResult>;
+  analyzer_analyze_symbol_library: (path: string) => Promise<AnalyzerReportResult>;
+  analyzer_analyze_footprint_library: (path: string) => Promise<AnalyzerFootprintResult>;
+  analyzer_fix_symbol_library: (inputPath: string, outputPath?: string) => Promise<AnalyzerFixResult>;
+  analyzer_fix_footprint_library: (inputPath: string, outputPath?: string) => Promise<AnalyzerFixResult>;
+  analyzer_batch_scan: (libraries: AnalyzerLibEntry[]) => Promise<AnalyzerBatchScanResult>;
+  analyzer_batch_fix: (libraries: AnalyzerLibEntry[]) => Promise<AnalyzerBatchFixResult>;
+  // Symbol field defaults
+  get_symbol_field_defaults: () => Promise<ApiResult & { fields?: Array<{ key: string; enabled: string | boolean; description?: string }> }>;
+  set_symbol_field_defaults: (fields: Array<{ key: string; enabled: string }>) => Promise<ApiResult>;
+  // Importer API
+  importer_lcsc_available: () => Promise<{ available: boolean }>;
+  importer_get_sym_libraries: () => Promise<ApiResult & { libraries?: Array<{ nickname: string; uri: string }> }>;
+  importer_get_fp_libraries: () => Promise<ApiResult & { libraries?: Array<{ nickname: string; uri: string }> }>;
+  importer_get_library_defaults: () => Promise<ApiResult & { sym_lib?: string; fp_lib?: string; models_dir?: string }>;
+  importer_browse_sym_library: () => Promise<ApiResult & { path?: string }>;
+  importer_browse_fp_library: () => Promise<ApiResult & { path?: string }>;
+  importer_browse_models_dir: () => Promise<ApiResult & { path?: string }>;
+  importer_browse_zips: () => Promise<ApiResult & { paths?: string[] }>;
+  importer_reload_libraries: () => Promise<ApiResult & { status?: unknown }>;
+  importer_import_progress: () => Promise<{ status?: string }>;
+  importer_library_index_status: () => Promise<{ ready: boolean; building: boolean; symbol_count: number; footprint_count: number; build_time: number; from_cache: boolean }>;
+  // Project context
+  get_raw_project_context: () => Promise<ApiResult & { context?: string }>;
+  get_synthesized_project_context: () => Promise<ApiResult & { context?: string }>;
+  get_cached_project_context: () => Promise<ApiResult & { raw?: string; synthesized?: string }>;
+  // Allow calling backend methods not yet fully typed above
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  [method: string]: (...args: any[]) => Promise<any>;
+}

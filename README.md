@@ -1,11 +1,13 @@
 # KiAssist
 
-AI assistance for KiCad: a desktop app that chats about your project, reads and edits schematics through KiCad's IPC API and MCP tools, and imports and cleans up symbol / footprint libraries.
+AI assistance for KiCad: a desktop app that chats about your project, reads and edits schematics and boards through KiCad 11, and imports and cleans up symbol / footprint libraries.
 
 - **Choose your model.** You can use Google Gemini, Anthropic Claude or OpenAI with your own API key. You can use Ollama or LM Studio. Or you can run Gemma models entirely on your computer through the built-in llama.cpp engine.
 - **Project-aware chat.** KiAssist uses the open KiCad project as context. Conversations are saved per project, and the model can call KiCad tools, for example to list symbols, add parts, wire nets or search libraries.
+- **Changes you see first.** Every edit is worked out on a copy and checked with ERC or DRC. You see a picture and the list of changes before it goes into your design, where one Undo takes it back.
+- **Beside your schematic.** The dock sits in KiCad's Schematic Editor and knows what you selected. The same tools also work in Claude Code.
 - **Library tools.** You can import parts (LCSC, ZIP, KiCad libraries), generate symbols with AI, and scan and fix libraries.
-- **Desktop app.** The window is Python + [pywebview](https://pywebview.flowrl.com/) + Vue 3, and it runs on Windows, macOS and Linux.
+- **Desktop app.** The window is Python + [pywebview](https://pywebview.flowrl.com/) + Vue 3, the dock is React, and it runs on Windows, macOS and Linux.
 
 ## Install (users)
 
@@ -17,7 +19,22 @@ Download the latest build from the [Actions / Releases page](https://github.com/
 | macOS | `KiAssist-<version>-macos.dmg` | Drag KiAssist.app to Applications |
 | Linux | `KiAssist-<version>-x86_64.AppImage` | `chmod +x` it, then run |
 
-On first launch, open **Settings → Models & Keys** and either add a cloud API key or download a local model. KiCad 9 or later must have its IPC API enabled (Preferences → Plugins) for KiAssist to see open projects.
+On first launch, open **Settings → Models & Keys** and either add a cloud API key or download a local model. Editing schematics and boards needs **KiCad 11** (release candidate 1 or later); reading works without it. [KICAD_INTERFACE_REFERENCE.md](KICAD_INTERFACE_REFERENCE.md) has the details.
+
+### Connect it to KiCad
+
+Open KiCad and its Schematic Editor once, close KiCad, and click **Settings → KiCad → Set up KiCad**. This turns on KiCad's API and adds the dock to the Schematic Editor's **Remote Symbols** panel (**View → Panels → Remote Symbols**). The PCB Editor has no such panel; **Open the dock** shows it as a small window that stays above KiCad. The dock works while KiAssist runs.
+
+### Use the tools in Claude Code
+
+Needs [uv](https://docs.astral.sh/uv/) and KiCad 11:
+
+```
+/plugin marketplace add mylonics/KiAssist
+/plugin install kiassist@kiassist
+```
+
+Claude Code then asks before a change goes into your design, and the question lists exactly what changes. Other MCP clients can start the server with `uv run --no-project --script <repository>/plugin/server.py`.
 
 ## Development
 
@@ -51,6 +68,8 @@ This creates `venv/` and installs `python-lib` in editable mode with the AI and 
 
 The start scripts only re-run `pip install` when `pyproject.toml` changes, and `npm ci` when `package-lock.json` changes. They only rebuild the frontend when `src/` is newer than `dist/`, so they're quick after the first run. The logic lives in [`scripts/dev_env.py`](scripts/dev_env.py).
 
+The windows talk to KiAssist's local server on `127.0.0.1:42001`; `KIASSIST_PORT` picks another port. KiCad's panel has that address in its settings, so set KiCad up again after a change.
+
 In VS Code you can also debug with `python -m kiassist_utils.main --dev --debug` while `npm run dev` is running. With `--debug`, right-click in the window and choose **Inspect** to open the browser DevTools.
 
 ### Tests
@@ -62,7 +81,7 @@ cd python-lib
 npm run typecheck                        # frontend (from the repository root)
 ```
 
-Tests never touch your real settings: `tests/conftest.py` points `KIASSIST_HOME` at a temporary directory.
+Tests never touch your real settings: `tests/conftest.py` points `KIASSIST_HOME` at a temporary directory. Tests that run the real KiCad 11 are skipped when it is not installed; `-m "not kicad"` leaves them out.
 
 ### Building installers
 
@@ -92,7 +111,7 @@ The **main model** handles chat. The **quick model** handles background work suc
 KiAssist runs GGUF models with the official [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server`. It downloads a pinned prebuilt release, so no compiler or CUDA toolkit is needed:
 
 - **Acceleration:** Automatic picks CUDA when the NVIDIA driver supports a published CUDA build, then Vulkan, then CPU. macOS builds use Metal. You can override the choice in Settings.
-- **Context size:** defaults to 32K tokens. *Auto* lets llama.cpp choose the largest context that fits in memory. The full KiCad tool list needs about 13K tokens, so small contexts automatically drop the tools for that message.
+- **Context size:** defaults to 32K tokens. *Auto* lets llama.cpp choose the largest context that fits in memory. The KiCad tools need about 4K tokens, more when the model asks for further ones. Small contexts automatically drop the tools for that message.
 - **Tools:** local models can call KiCad tools, and you can turn this off in Settings.
 - The server starts when you first chat (or when you click **Load**). It stops when KiAssist closes, and on Windows it stops even if KiAssist crashes.
 - CLI: `python -m kiassist_utils.llama_engine status|install [--backend cpu|vulkan|cuda]`
@@ -102,7 +121,7 @@ KiAssist runs GGUF models with the official [llama.cpp](https://github.com/ggml-
 
 | Location | Contents |
 |---|---|
-| `~/.kiassist/config.json` | Settings, model selections, file-fallback API keys |
+| `~/.kiassist/config.json` | Settings, model selections, the local server's key, file-fallback API keys |
 | `~/.kiassist/models/` | Downloaded GGUF models (override: `KIASSIST_MODELS_DIR`) |
 | `~/.kiassist/llama.cpp/` | The llama-server engine (override: `KIASSIST_ENGINE_DIR`) |
 | `~/.kiassist/logs/` | `kiassist.log` (rotating) and `llama-server.log` |
@@ -115,26 +134,35 @@ Set `KIASSIST_HOME` to relocate everything under `~/.kiassist` (useful for porta
 ## Troubleshooting
 
 - **The window says "Frontend not found".** Run `npm run build`, or use a start script, which builds it for you.
+- **KiCad's panel shows an error or "KiAssist is not running".** Start KiAssist. If another program uses port 42001, KiAssist takes a free port and the panel cannot find it; the log says so.
 - **"Another program is using the model server port".** A server from an older KiAssist version may still be running. Use **Stop it** in Settings → Models & Keys → Gemma.
-- **A local model replies with nothing, or with "does not fit the context window".** Increase the context size in Settings, focus an agent to reduce the tool list, or switch tools off for local models. `~/.kiassist/logs/llama-server.log` has the details.
+- **A local model replies with nothing, or with "does not fit the context window".** Increase the context size in Settings, or switch tools off for local models. `~/.kiassist/logs/llama-server.log` has the details.
 - **Something else.** Start with `start_debug.bat` / `./start.sh --debug` and check `~/.kiassist/logs/kiassist.log`.
 
 ## Project structure
 
 ```
 KiAssist/
-├── src/                       Vue 3 + TypeScript frontend
-│   ├── components/            ChatBox, ModelSettings, KiCadInstanceSelector, importers, …
-│   └── composables/           useProviders (shared model state), useApi, useAppSettings, …
-├── public/agents/             System prompt + focused agent personas (copied into dist/)
+├── src/                       TypeScript frontend
+│   ├── components/            Main window (Vue 3): ChatBox, settings, importers, …
+│   ├── composables/           useProviders (shared model state), useApi, useAppSettings, …
+│   ├── dock/                  Dock and review window (React)
+│   └── shared/                Calls, events and Markdown for both
+├── public/agents/             System prompt + skills (copied into dist/)
 ├── python-lib/kiassist_utils/ Python backend
-│   ├── main.py                pywebview API (chat streaming, sessions, projects, settings)
+│   ├── main.py                Backend (chat, sessions, projects, settings) and windows
+│   ├── server.py              Local server behind every window
+│   ├── events.py, runs.py     What the windows are told, and the running reply
 │   ├── local_llm.py           Gemma downloads + llama-server lifecycle
 │   ├── llama_engine.py        llama.cpp engine download / resolution
 │   ├── ai/                    Gemini, Claude, OpenAI, Ollama providers
 │   ├── mcp_server.py          KiCad MCP tools (also runnable as `kiassist-mcp`)
-│   ├── ipc_workflow.py        Save → edit → reload pipeline for open schematics
+│   ├── tool_catalog.py        Which tools the model gets, and when
+│   ├── tool_policy.py         What each tool may change
+│   ├── kicad/                 Drafts, checks and pictures through KiCad 11
+│   ├── kicad_parser/          Readers for KiCad files, writers for libraries
 │   └── context/               Conversation history, prompts, project context
+├── plugin/, .claude-plugin/   Plugin for Claude Code
 ├── scripts/dev_env.py         Dependency / build freshness checks used by the scripts
 ├── kiassist.spec              PyInstaller spec
 └── installer.iss              Inno Setup script

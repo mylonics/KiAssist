@@ -1,4 +1,7 @@
 Plan: KiAssist Architecture Evolution — MCP Tools, Multi-Provider AI, Context Management
+
+> This is the original plan, kept for its history. KiAssist no longer writes schematics and boards itself; KICAD_INTERFACE_REFERENCE.md describes how it works now.
+
 TL;DR
 Transform KiAssist from a simple Gemini chat wrapper into a full AI-powered KiCad engineering tool. Build a custom S-expression parser for all 4 KiCad file types (.kicad_sch, .kicad_sym, .kicad_mod, .kicad_pcb), expose operations through a single unified MCP server, add multi-provider AI support (Gemini + Claude + OpenAI) with function-calling, and implement Claude Code-inspired context management for persistent, multi-turn design sessions. The IPC save/reload workflow bridges live KiCad instances with file-based editing.
 

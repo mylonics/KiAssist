@@ -85,7 +85,9 @@ def _find_latest_version_dir(base: Path) -> Optional[Path]:
 def _kicad_config_dir() -> Path:
     """Return the platform-specific KiCad user configuration directory."""
     system = platform.system()
-    if system == "Windows":
+    if override := os.environ.get("KICAD_CONFIG_HOME", ""):
+        base = Path(override)
+    elif system == "Windows":
         appdata = os.environ.get("APPDATA", "")
         base = Path(appdata) / "kicad"
     elif system == "Darwin":

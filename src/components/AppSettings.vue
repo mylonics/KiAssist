@@ -2,13 +2,14 @@
 import { ref, onMounted } from 'vue';
 import { useAppSettings, type FieldDefault, FIELD_DESCRIPTIONS } from '../composables/useAppSettings';
 import { getApi } from '../composables/useApi';
+import KiCadSetup from './KiCadSetup.vue';
 import ModelSettings from './ModelSettings.vue';
 
 // -----------------------------------------------------------------------
 // Props & Emits
 // -----------------------------------------------------------------------
 
-type SettingsTab = 'models' | 'fields' | 'libraries' | 'variants';
+type SettingsTab = 'models' | 'kicad' | 'fields' | 'libraries' | 'variants';
 
 const props = defineProps<{
   initialTab?: SettingsTab;
@@ -386,6 +387,13 @@ onMounted(async () => {
           Models &amp; Keys
         </button>
         <button
+          :class="['dialog-tab', { active: activeTab === 'kicad' }]"
+          @click="activeTab = 'kicad'"
+        >
+          <span class="material-icons tab-icon">memory</span>
+          KiCad
+        </button>
+        <button
           :class="['dialog-tab', { active: activeTab === 'fields' }]"
           @click="activeTab = 'fields'"
         >
@@ -412,6 +420,8 @@ onMounted(async () => {
       <div class="dialog-body">
         <!-- ===== Models & Keys Tab ===== -->
         <ModelSettings v-if="activeTab === 'models'" :initial-provider="initialProvider" />
+
+        <KiCadSetup v-if="activeTab === 'kicad'" />
 
         <!-- ===== Symbol Field Defaults Tab ===== -->
         <div v-if="activeTab === 'fields'" class="tab-content">
