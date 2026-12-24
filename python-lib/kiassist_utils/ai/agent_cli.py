@@ -36,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import weakref
 from abc import ABC, abstractmethod
 from collections import deque
@@ -202,6 +203,24 @@ def _signal(process: subprocess.Popen, force: bool) -> None:
             os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
 
 
+def _delete(folder: str) -> None:
+    """Delete *folder*, also when a program that was just ended still holds it.
+
+    Windows does not delete the working folder of a running process.  Behind a
+    ``.cmd`` file, as npm installs them, is a second process that ends a
+    moment after the one that KiAssist started.
+    """
+    deadline = time.monotonic() + 5
+    while True:
+        shutil.rmtree(folder, ignore_errors=True)
+        if not os.path.exists(folder):
+            return
+        if time.monotonic() > deadline:
+            logger.warning("Could not delete %s", folder)
+            return
+        time.sleep(0.05)
+
+
 def _clean_up(process: subprocess.Popen, job: Any, folder: str) -> None:
     try:
         process.wait(3)
@@ -213,7 +232,7 @@ def _clean_up(process: subprocess.Popen, job: Any, folder: str) -> None:
         job.close()
     with contextlib.suppress(OSError, ValueError):
         process.stdin.close()  # type: ignore[union-attr]
-    shutil.rmtree(folder, ignore_errors=True)
+    _delete(folder)
 
 
 def _end(process: subprocess.Popen, job: Any, folder: str) -> None:

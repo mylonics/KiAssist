@@ -272,6 +272,21 @@ def test_a_program_ends_with_its_provider(program):
     assert not folder.exists()
 
 
+def test_a_folder_that_is_still_in_use_is_deleted_later(tmp_path, monkeypatch):
+    """As on Windows, until the last process in it has ended."""
+    folder, delete, tries = tmp_path / "chat", agent_cli.shutil.rmtree, []
+
+    def rmtree(path, ignore_errors):
+        tries.append(path)
+        if len(tries) == 3:
+            delete(path, ignore_errors=ignore_errors)
+
+    folder.mkdir()
+    monkeypatch.setattr(agent_cli.shutil, "rmtree", rmtree)
+    agent_cli._delete(str(folder))
+    assert len(tries) == 3 and not folder.exists()
+
+
 def test_a_program_ends_with_kiassist(program, api):
     """Also one that is in the middle of a reply that nobody reads any more."""
     provider = program.agent.provider("default")
