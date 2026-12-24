@@ -54,7 +54,7 @@ _SIZE = re.compile(r"(?:^|_)(01005|0201|0402|0603|0805|1206|1210|1812|2010|2512)
 _AMOUNT = re.compile(r"(\d+(?:\.\d+)?\s?[pnuµμmkMG]?)(Ω|F|H)(?![A-Za-z])")
 
 #: A basic part that JLCPCB always lists, to tell "not found" from "no answer".
-_KNOWN_PART = "C1525"
+KNOWN_PART = "C1525"
 _MAX_AGE = timedelta(days=1)
 _SUGGESTIONS = 3
 
@@ -386,13 +386,13 @@ class _Answers:
             rows = jlcpcb_parts(search, limit)
             if not rows:  # also when the request failed
                 self.stop_if_asked()
-                self._reachable = bool(jlcpcb_parts(_KNOWN_PART, 1))
+                self._reachable = bool(jlcpcb_parts(KNOWN_PART, 1))
                 if not self._reachable:
                     return None
             self._known[key] = {"checked": datetime.now(timezone.utc).isoformat(timespec="seconds"), "parts": rows}
             self._write()
         answer = self._known[key]
-        return [_offer(row, answer["checked"]) for row in answer["parts"]]
+        return [offer_of(row, answer["checked"]) for row in answer["parts"]]
 
 
 def _fresh(checked: str) -> bool:
@@ -400,7 +400,8 @@ def _fresh(checked: str) -> bool:
     return timedelta() <= age < _MAX_AGE
 
 
-def _offer(row: Dict[str, Any], checked: str) -> Offer:
+def offer_of(row: Dict[str, Any], checked: str) -> Offer:
+    """Return a row of :func:`~..importer.part_lookup.jlcpcb_parts` as an offer."""
     prices = sorted((int(step["quantity"]), float(step["price"])) for step in row.get("price_breaks") or [])
     return Offer(
         lcsc=row.get("lcsc_pn") or "", mpn=row.get("mpn") or "", manufacturer=row.get("brand") or "",

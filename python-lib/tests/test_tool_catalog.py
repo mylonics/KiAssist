@@ -60,7 +60,7 @@ class TestToolList:
 class TestAnswers:
     def test_groups(self):
         text, is_error, names = answer_chat_tool("load_tools", {"groups": ["web", "web", "part_import"]})
-        assert not is_error and names == ["web_search", "part_lookup", "part_import"]
+        assert not is_error and names == ["web_search", "part_search", "part_lookup", "part_import"]
         assert "web_search" in text
 
     @pytest.mark.parametrize("groups", [None, [], ["nope"], ["web", "nope"], 3])

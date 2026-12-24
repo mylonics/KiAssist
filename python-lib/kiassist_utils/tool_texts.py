@@ -67,6 +67,7 @@ _RUNNING: Dict[str, str] = {
     "project_get_context": "Reading the project",
     "project_read_memory": "Reading the project notes",
     "project_write_memory": "Writing the project notes",
+    "part_search": "Looking for parts",
     "part_lookup": "Looking the part up",
     "part_import": "Importing the part",
     ASK_USER_NAME: "Asking you",
@@ -159,6 +160,7 @@ _DONE: Dict[str, Callable[[Any], str]] = {
     "order_files": lambda d: d["summary"],
     "simulate_circuit": lambda d: "; ".join(d["summary"][:2]) or count(len(d["results"]), "result"),
     "datasheet_read": _datasheet,
+    "part_search": lambda d: f"{len(d['in_design']) + len(d['in_libraries']) + len(d['found'])} found",
     "project_requirement": lambda d: count(len(d["requirements"]), "requirement"),
 }
 

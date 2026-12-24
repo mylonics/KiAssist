@@ -71,7 +71,7 @@ RULES: Dict[str, ToolRule] = {
         "pcb_get_footprint", "pcb_list_tracks", "pcb_list_vias", "pcb_run_drc",
         "kicad_status", "kicad_get_project_info", "kicad_draft", "kicad_show", "kicad_picture",
         "project_get_context", "project_read_memory",
-        "library_search", "part_lookup", "web_search", "block_list", "block_draft",
+        "library_search", "part_search", "part_lookup", "web_search", "block_list", "block_draft",
         "design_check", "design_power_tree", "design_pinout", "design_bom", "design_compare",
         "order_check", "simulate_circuit", "datasheet_read", "calculate",
     ),
@@ -223,5 +223,7 @@ def annotations(name: str) -> Dict[str, bool]:
     return {
         "readOnlyHint": rule.access is Access.READ,
         "destructiveHint": rule.access is Access.DELETE,
-        "openWorldHint": name in ("web_search", "part_lookup", "part_import", "datasheet_read", "design_bom", "order_check"),
+        "openWorldHint": name in (
+            "web_search", "part_search", "part_lookup", "part_import", "datasheet_read", "design_bom", "order_check",
+        ),
     }
