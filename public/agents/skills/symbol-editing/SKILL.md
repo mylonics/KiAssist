@@ -12,4 +12,4 @@ If its tools are missing, load the group `symbol_library` with `load_tools`.
 - Pin types: `power_in` for supplies and ground, `power_out` for regulator outputs, `input`, `output`, `bidirectional`, `open_collector`, `passive`, `no_connect`.
 - Pins sit on the 2.54 mm grid. Supplies on top, ground at the bottom, inputs on the left, outputs on the right.
 - Set Reference (`U`, `R`, `J` ...), Value, Footprint and Datasheet.
-- Read the symbol back afterwards and compare it with the datasheet pin by pin.
+- Compare the symbol and its footprint with the datasheet afterwards: `part_check_pins` (group `cross_checks`).

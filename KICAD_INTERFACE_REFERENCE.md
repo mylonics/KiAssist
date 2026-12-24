@@ -43,12 +43,19 @@ touch its files.
 | `checks.py` | ERC and DRC, before and after |
 | `pictures.py` | pictures with the changes marked |
 | `drafts.py`, `saved_drafts.py` | make, place, undo; placed drafts can be taken back after a restart |
-| `board_making.py`, `repeat_layout.py` | outline, mounting holes, zones; the same layout for copies of a sheet |
+| `board_making.py`, `enclosure.py`, `repeat_layout.py` | outline, mounting holes, zones, keep-outs; an outline for an enclosure; the same layout for copies of a sheet |
+| `board_rules.py` | net classes, minimum sizes and custom rules |
+| `placement.py` | how long the missing connections are, and where they cross |
+| `router.py`, `router_install.py` | routes a draft with KiCadRoutingTools; downloads that program |
 | `circuit.py`, `values.py`, `kinds.py` | parts, pins and nets of a design, and what they mean |
 | `rules.py`, `requirements_check.py`, `findings.py` | electrical rules, the user's requirements, what was found and dismissed |
 | `power_tree.py`, `calculator.py` | supplies and pinouts; formulas with standard values |
 | `simulation.py`, `ngspice_worker.py` | small analog circuits in KiCad's ngspice, in a process of its own |
+| `part_check.py` | compares a symbol and its footprint with the pin table of the datasheet |
+| `firmware_pins.py` | compares the pins a firmware uses with the schematic |
 | `bom.py`, `order_check.py`, `fabrication.py` | parts to buy, what stands in the way of an order, the files for it |
+| `jlcpcb.py` | rotations and positions as JLCPCB counts them, from `data/jlcpcb_rotations.csv` |
+| `bench.py`, `fit_print.py` | the plan for the first tests; a drawing in real size |
 | `versions.py` | what changed since a commit or since the last save |
 | `libraries.py` | lets KiCad load a library before it is saved |
 | `editor.py` | status, nets, showing parts, new projects |
@@ -59,11 +66,29 @@ In the review window the user can leave out single changes. That makes a new dra
 (`DraftStore.without`), which is checked again. `kicad_place` then places the new one and tells
 the model what is missing.
 
+### Routing
+
+KiAssist has no router of its own. The edit `route` uses
+[KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools) (MIT), a separate program.
+`router_install` downloads it after the user agreed: a fixed version, checked by its SHA-256, with a
+Python of its own in `~/.kiassist/router/`. It is made for macOS, Windows and Linux on common
+processors; `_PLATFORMS` in `router_install.py` lists them.
+
+1. The router gets a copy of the draft in a temporary folder. Tracks and vias that are there are
+   locked, and it runs without the user's environment variables.
+2. What it adds is put into the draft: tracks, vias and copper areas.
+3. KiCad's DRC has the last word. Connections that break a rule are taken out and reported as open.
+
+A board with two layers and 50 connections takes about 20 seconds, one with 300 some minutes. After
+15 minutes it is stopped.
+
 ### Limits
 
 - Projects with several top-level sheets, and sheets outside the project folder, are refused.
 - Tracks and wires do not follow a part that moves.
-- There is no autorouter.
+- KiCad's API for custom rules drops comments and rules for a kind of layer. So `board_rules.py`
+  changes the text of the `.kicad_dru` file and lets KiCad check it.
+- Net classes and custom rules are not part of KiCad's Undo. `kicad_undo` takes them back.
 - An open board can only be updated from its schematic when both are open in the same KiCad.
   That update can only be undone in KiCad.
 
@@ -78,11 +103,12 @@ the others with `load_tools`, by group. Skills are read with `load_skill`; see
 | Core | `schematic_open` `schematic_search` `schematic_get_symbol` `schematic_get_nets` `schematic_run_erc` `pcb_open` `pcb_get_footprint` `pcb_run_drc` `library_search` `design_check` `datasheet_read` `calculate` `kicad_status` `kicad_draft` `kicad_place` `kicad_undo` `kicad_show` `kicad_picture` |
 | `blocks` | `block_list` `block_draft` `block_save` |
 | `schematic_details` | `design_power_tree` `design_pinout` `schematic_list_symbols` `schematic_find_pins` `schematic_get_power_pins` `schematic_query` `schematic_lint` |
-| `board_details` | `pcb_get_layer_stackup` `pcb_list_nets` `pcb_list_footprints` `pcb_list_tracks` `pcb_list_vias` |
+| `board_details` | `pcb_get_layer_stackup` `pcb_list_nets` `pcb_list_footprints` `pcb_list_tracks` `pcb_list_vias` `pcb_get_rules` `pcb_score_placement` `board_fit_print` `router_install` |
 | `symbol_library` | `symbol_lib_…`: list, open, get, create, modify, add pin, bulk update, delete |
 | `footprint_library` | `footprint_…`: list, open, get, create, modify, add, remove and renumber pads |
 | `part_import` | `part_search` `part_lookup` `part_import` |
 | `order` | `design_bom` `order_check` `order_files` `design_compare` |
+| `cross_checks` | `part_check_pins` `design_firmware_pins` `design_bench_plan` |
 | `simulation` | `simulate_circuit` |
 | `project` | `project_requirement` `project_get_context` `project_read_memory` `project_write_memory` `project_create` `kicad_get_project_info` |
 | `web` | `web_search` |
@@ -108,8 +134,8 @@ libraries are refused.
 
 Datasheets load without a question from the makers and distributors in `datasheet_sites.py`.
 From any other site `datasheet_read` refuses and says where to look first. If the model finds
-nothing better, KiAssist shows the address and asks. It also asks before it reads a PDF outside
-the project.
+nothing better, KiAssist shows the address and asks. It also asks before it reads a PDF or a
+firmware outside the project (`outside_read`), and each time before it installs the router.
 
 ### Adding a tool
 

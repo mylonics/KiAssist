@@ -6,7 +6,9 @@ AI assistance for KiCad: a desktop app that chats about your project, reads and 
 - **Project-aware chat.** KiAssist uses the open KiCad project as context. Conversations are saved per project, and the model can call KiCad tools, for example to list symbols, add parts, wire nets or search libraries.
 - **Changes you see first.** Every edit is worked out on a copy and checked with ERC or DRC. You see a picture and the list of changes before it goes into your design, where one Undo takes it back. You can comment on the picture, leave parts of a change out, or say what should be different.
 - **Checks with evidence.** Electrical rules, your own requirements and, if you like, a model that compares the design with the datasheets. Each finding says how it is known, and what nobody looked at is listed too.
-- **Up to the order.** Supplies and pinouts at a glance, a parts list with stock and prices, a check before you order, the files for the board maker, and what changed since an earlier version.
+- **From the schematic to a routed board.** Hierarchical sheets, an outline that fits your enclosure, net classes and design rules, a score for the placement, and automatic routing with [KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools), which KiAssist downloads when you first need it and agree.
+- **Compared with the real thing.** A symbol and its footprint with the pin table of the datasheet, the schematic with the pins your firmware uses, and the board with your enclosure on a print in real size.
+- **Up to the first test.** Supplies and pinouts at a glance, a parts list with stock and prices, a check before you order, the files for the board maker with part rotations as JLCPCB counts them, a plan for the first measurements, and what changed since an earlier version.
 - **Beside your schematic.** The dock sits in KiCad's Schematic Editor and knows what you selected. The same tools also work in Claude Code.
 - **Find a part.** Say what it has to do. KiAssist looks through your design and libraries first, then lists parts from JLCPCB with their values, stock and price, side by side if you like, and imports the one you pick.
 - **Library tools.** You can import parts (LCSC, ZIP, KiCad libraries), generate symbols with AI, and scan and fix libraries.
@@ -135,7 +137,7 @@ KiAssist starts the installed program in the background and talks to it over its
 KiAssist runs GGUF models with the official [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server`. It downloads a pinned prebuilt release, so no compiler or CUDA toolkit is needed:
 
 - **Acceleration:** Automatic picks CUDA when the NVIDIA driver supports a published CUDA build, then Vulkan, then CPU. macOS builds use Metal. You can override the choice in Settings.
-- **Context size:** defaults to 32K tokens. *Auto* lets llama.cpp choose the largest context that fits in memory. The KiCad tools need about 4K tokens, more when the model asks for further ones. Small contexts automatically drop the tools for that message.
+- **Context size:** defaults to 32K tokens. *Auto* lets llama.cpp choose the largest context that fits in memory. The KiCad tools need about 5K tokens, more when the model asks for further ones. Small contexts automatically drop the tools for that message.
 - **Tools:** local models can call KiCad tools, and you can turn this off in Settings.
 - The server starts when you first chat (or when you click **Load**). It stops when KiAssist closes, and on Windows it stops even if KiAssist crashes.
 - CLI: `python -m kiassist_utils.llama_engine status|install [--backend cpu|vulkan|cuda]`
@@ -148,9 +150,10 @@ KiAssist runs GGUF models with the official [llama.cpp](https://github.com/ggml-
 | `~/.kiassist/config.json` | Settings, model selections, the local server's key, file-fallback API keys |
 | `~/.kiassist/models/` | Downloaded GGUF models (override: `KIASSIST_MODELS_DIR`) |
 | `~/.kiassist/llama.cpp/` | The llama-server engine (override: `KIASSIST_ENGINE_DIR`) |
+| `~/.kiassist/router/` | KiCadRoutingTools with its own Python, once you installed it |
 | `~/.kiassist/logs/` | `kiassist.log` (rotating) and `llama-server.log` |
 | `~/.kiassist/history.jsonl` | Chats held while no project is selected |
-| `<project>/.kiassist/` | That project's chat history, datasheets and caches, which git ignores, and your requirements, dismissed findings, blocks and skills, which it keeps |
+| `<project>/.kiassist/` | That project's chat history, datasheets and caches, which git ignores, and your requirements, dismissed findings, parts compared with their datasheet, blocks and skills, which it keeps |
 | `%APPDATA%\KiAssist` or `~/.config/kiassist` | Recent projects, library index cache |
 
 Set `KIASSIST_HOME` to relocate everything under `~/.kiassist` (useful for portable installs and tests).
@@ -201,3 +204,5 @@ KiAssist/
 KiAssist is licensed under the [Apache License 2.0](LICENSE).
 
 The packages it uses keep their own licenses. Two of them have conditions of their own when you pass on a built KiAssist: `easyeda2kicad`, which imports parts from LCSC, is under AGPL-3.0, and `occt-import-js`, which shows 3D models, is under LGPL-2.1.
+
+The router KiCadRoutingTools is not part of KiAssist. It is under the MIT License and downloaded only when you agree. The list of part rotations for JLCPCB comes from [pcb-kit](https://github.com/somebox/pcb-kit), also under the MIT License; its notice is in the file.
