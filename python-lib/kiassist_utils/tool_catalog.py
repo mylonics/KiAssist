@@ -82,6 +82,9 @@ GROUPS: Dict[str, ToolGroup] = {
         "order, what changed since an earlier version",
         ("design_bom", "order_check", "order_files", "design_compare"),
     ),
+    "cross_checks": ToolGroup(
+        "plan the first tests of a new board at the bench", ("design_bench_plan",),
+    ),
     "simulation": ToolGroup(
         "simulate a small analog circuit of the schematic with SPICE", ("simulate_circuit",),
     ),

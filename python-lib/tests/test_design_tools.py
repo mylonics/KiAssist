@@ -122,5 +122,7 @@ class TestOrder:
         assert "not routed" in call("order_files", path=schematic)["message"]
 
     def test_only_kicad_files(self, tmp_path):
-        for tool in ("design_bom", "order_check", "order_files", "design_compare", "simulate_circuit"):
+        for tool in (
+            "design_bom", "order_check", "order_files", "design_compare", "simulate_circuit", "design_bench_plan",
+        ):
             assert call(tool, path=str(tmp_path / "notes.txt"))["status"] == "error"

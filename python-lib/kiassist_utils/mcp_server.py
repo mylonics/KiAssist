@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 from . import blocks, datasheets
 from .exceptions import PathValidationError
 from .kicad import editor as kicad_editor
+from .kicad.bench import plan_of
 from .kicad.bom import read_bom
 from .kicad.calculator import calculate as run_calculation
 from .kicad.circuit import read_circuit
@@ -2402,6 +2403,25 @@ def simulate_circuit(
             path, analysis, probes or (), sources=sources, time=time, from_hz=from_hz, to_hz=to_hz,
             leave_out=leave_out or (), ideal_opamps=ideal_opamps or (),
         ))
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def design_bench_plan(path: str) -> Dict[str, Any]:
+    """Plan the first tests of a board that was just made: what to measure where, in which order, and what is right.
+
+    The order goes from a check without power to each supply and the programming connector.  ``missing`` says where
+    there is nothing to measure on: test points can still be added before the order.  Look up what is in
+    ``open_questions``, or ask the user.  ``order_files`` writes the same plan as a file.
+
+    Args:
+        path: Absolute path of the project, schematic or board.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
+        return _err(err)
+    try:
+        return _ok(plan_of(path))
     except KiCadError as exc:
         return _err(str(exc))
 

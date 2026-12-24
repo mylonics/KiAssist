@@ -266,8 +266,9 @@ def test_order_a_board(ready):
     assert names == {file.name for file in made.files} >= {
         "gerbers/ready-F_Cu.gtl", "gerbers/ready-B_Cu.gbl", "gerbers/ready-Edge_Cuts.gm1", "gerbers/ready-PTH.drl",
         "ready_gerbers.zip", "ready_positions.csv", "ready_bom.csv", "ready_assembly-front.pdf", "ready.step",
-        "manifest.json",
+        "manifest.json", "ready_first-tests.md",
     }
+    assert "Look at the board" in (made.folder / "ready_first-tests.md").read_text(encoding="utf-8")
     with zipfile.ZipFile(made.folder / "ready_gerbers.zip") as archive:
         zipped = {f"gerbers/{name}" for name in archive.namelist()}
     assert zipped == {name for name in names if name.startswith("gerbers/")}

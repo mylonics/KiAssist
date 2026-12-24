@@ -23,6 +23,7 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from . import session
 from ..kicad_parser.pcb import PCBBoard
+from .bench import bench_plan, sides_of
 from .bom import Bom, bill_of_materials, listed, to_csv
 from .circuit import Circuit, reference_key
 from .cli import MIN_API_VERSION, find_kicad_cli, run_kicad_cli
@@ -368,6 +369,16 @@ def _make_parts_list(work: _Work, bom: Optional[Bom], jlcpcb: bool) -> None:
 # --------------------------------------------------------------- the package
 
 
+def _make_bench_plan(work: _Work) -> None:
+    """Say how to test the boards when they arrive."""
+    if work.circuit is None:
+        return
+    name = f"{work.name}_first-tests.md"
+    text = bench_plan(work.circuit, sides_of(work.source)).markdown(work.name)
+    (work.folder / name).write_text(text, encoding="utf-8")
+    work.purposes[name] = "What to measure first when the boards arrive"
+
+
 def _zip_gerbers(work: _Work) -> None:
     """Pack what a board maker gets into one file."""
     name = f"{work.name}_gerbers.zip"
@@ -394,6 +405,7 @@ def _make_files(work: _Work, bom: Optional[Bom], options: PackageOptions) -> Lis
         jobs.append(lambda: _make_step(work))
     at_once(*jobs)
     _make_parts_list(work, bom, options.jlcpcb)
+    _make_bench_plan(work)
     _zip_gerbers(work)
     if options.jlcpcb:
         work.settings.append("Parts list and position file with the columns JLCPCB reads.")
