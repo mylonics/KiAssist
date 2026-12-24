@@ -126,7 +126,7 @@ KiAssist runs GGUF models with the official [llama.cpp](https://github.com/ggml-
 | `~/.kiassist/llama.cpp/` | The llama-server engine (override: `KIASSIST_ENGINE_DIR`) |
 | `~/.kiassist/logs/` | `kiassist.log` (rotating) and `llama-server.log` |
 | `~/.kiassist/history.jsonl` | Chats held while no project is selected |
-| `<project>/.kiassist/` | That project's chat history and caches, which git ignores, and your skills, which it keeps |
+| `<project>/.kiassist/` | That project's chat history, datasheets and caches, which git ignores, and your skills, which it keeps |
 | `%APPDATA%\KiAssist` or `~/.config/kiassist` | Recent projects, library index cache |
 
 Set `KIASSIST_HOME` to relocate everything under `~/.kiassist` (useful for portable installs and tests).
@@ -159,6 +159,7 @@ KiAssist/
 │   ├── mcp_server.py          KiCad MCP tools (also runnable as `kiassist-mcp`)
 │   ├── tool_catalog.py        Which tools the model gets, and when
 │   ├── tool_policy.py         What each tool may change
+│   ├── datasheets.py          Finds, keeps and searches datasheets
 │   ├── kicad/                 Drafts, checks and pictures through KiCad 11
 │   ├── kicad_parser/          Readers for KiCad files, writers for libraries
 │   └── context/               Conversation history, prompts, project context

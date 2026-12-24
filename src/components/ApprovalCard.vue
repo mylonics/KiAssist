@@ -31,6 +31,7 @@ function decline() {
 
 const deletes = computed(() => props.request.changes.filter(c => c.access === 'delete').length);
 const title = computed(() => {
+  if (props.request.changes.every(c => c.access === 'read')) return 'Allow this?';
   const count = props.request.changes.length;
   if (count === 1) return deletes.value ? 'Allow this removal?' : 'Allow this change?';
   return deletes.value ? `Allow these ${count} changes? ${deletes.value} remove or replace something.` : `Allow these ${count} changes?`;

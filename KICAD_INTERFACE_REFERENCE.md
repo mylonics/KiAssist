@@ -43,6 +43,7 @@ touch its files.
 | `pictures.py` | pictures with the changes marked |
 | `drafts.py` | make, place, undo |
 | `circuit.py`, `values.py` | parts, pins and nets of a design, and what they mean |
+| `calculator.py` | formulas with standard values |
 | `libraries.py` | lets KiCad load a library before it is saved |
 | `editor.py` | status, nets, showing parts, new projects |
 | `selection.py` | what is open and selected, for the dock and the model |
@@ -68,7 +69,7 @@ the others with `load_tools`, by group. Skills are read with `load_skill`; see
 
 | | Tools |
 |---|---|
-| Core | `schematic_open` `schematic_search` `schematic_get_symbol` `schematic_get_nets` `schematic_run_erc` `pcb_open` `pcb_get_footprint` `pcb_run_drc` `library_search` `kicad_status` `kicad_draft` `kicad_place` `kicad_undo` `kicad_show` |
+| Core | `schematic_open` `schematic_search` `schematic_get_symbol` `schematic_get_nets` `schematic_run_erc` `pcb_open` `pcb_get_footprint` `pcb_run_drc` `library_search` `datasheet_read` `calculate` `kicad_status` `kicad_draft` `kicad_place` `kicad_undo` `kicad_show` `kicad_picture` |
 | `schematic_details` | `schematic_list_symbols` `schematic_find_pins` `schematic_get_power_pins` `schematic_query` `schematic_lint` |
 | `board_details` | `pcb_get_layer_stackup` `pcb_list_nets` `pcb_list_footprints` `pcb_list_tracks` `pcb_list_vias` |
 | `symbol_library` | `symbol_lib_…`: list, open, get, create, modify, add pin, bulk update, delete |
@@ -95,6 +96,11 @@ script installs that package with pip on the first start.
 and the arguments that hold paths. KiAssist asks before every change. "Allow edits in this
 chat" covers later edits, but not removals. Changes outside the project and the chosen
 libraries are refused.
+
+Datasheets load without a question from the makers and distributors in `datasheet_sites.py`.
+From any other site `datasheet_read` refuses and says where to look first. If the model finds
+nothing better, KiAssist shows the address and asks. It also asks before it reads a PDF outside
+the project.
 
 ### Adding a tool
 

@@ -17,7 +17,9 @@ In-process usage (no network overhead)::
 
 from __future__ import annotations
 
+import base64
 import difflib
+import functools
 import json
 import logging
 import os
@@ -28,16 +30,20 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
 
 logger = logging.getLogger(__name__)
 
+from . import datasheets
 from .exceptions import PathValidationError
 from .kicad import editor as kicad_editor
+from .kicad.calculator import calculate as run_calculation
 from .kicad.design import current_board, current_file
 from .kicad.drafts import drafts
 from .kicad.libraries import check_library
+from .kicad.pictures import design_picture
+from .kicad.png import data_url
 from .kicad.session import KiCadError, running_editors
 from .kicad_parser.footprint import NEW_FOOTPRINT_FORMAT, Footprint
 from .kicad_parser.library import LibraryDiscovery
@@ -82,6 +88,8 @@ _KICAD_EXTENSIONS = frozenset({
     ".kicad_sch", ".kicad_sym", ".kicad_mod", ".kicad_pcb",
     ".kicad_pro", ".kicad_dru",
 })
+#: What a tool about a whole design can be given.
+_DESIGN = frozenset({".kicad_pro", ".kicad_sch", ".kicad_pcb"})
 
 
 def _validate_path(path: str, *, allowed_extensions: frozenset[str] | None = None) -> str | None:
@@ -1317,7 +1325,7 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
         nets:    The nets whose connections you mean to change, for example ``["+3V3", "GND"]``, or ``[]`` for none.
                  The draft fails when it would join or leave any other net, so always give it for a schematic.
     """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pro", ".kicad_sch", ".kicad_pcb"})):
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
         return _err(err)
     try:
         return _ok(drafts.make(path, changes, nets).to_dict())
@@ -1371,6 +1379,39 @@ def kicad_show(
         return _ok(kicad_editor.show(path, references or (), ids or (), nets or ()))
     except KiCadError as exc:
         return _err(str(exc))
+
+
+@_tool
+def kicad_picture(
+    path: str = "", draft_id: str = "", references: Optional[List[str]] = None, sheet: str = "", side: str = "",
+) -> Dict[str, Any]:
+    """Look at a schematic sheet, a board or a draft as a picture.
+
+    For what a list of parts and nets does not tell: how a sheet is arranged,
+    texts on top of each other, where parts are on the board.  Values and
+    connections are read better with the other tools.
+
+    Args:
+        path:       Absolute path of the project, schematic, sheet or board.
+        draft_id:   A draft instead, with what it adds framed in green, changes in blue and removes in red.
+        references: Only the surroundings of these parts.
+        sheet:      The sheet, for example ``/Power/``. The first one by default.
+        side:       ``front`` or ``back`` of a board.
+    """
+    try:
+        if draft_id:
+            drawn = drafts.get(draft_id).pictures
+            if not drawn:
+                return _err("There is no picture of this draft.")
+            shows, pictures = ", ".join(one.title for one in drawn), [one.for_model() for one in drawn]
+        elif err := _validate_path(path, allowed_extensions=_DESIGN):
+            return _err(err)
+        else:
+            shows, png = design_picture(path, references or (), sheet, side)
+            pictures = [png]
+    except (KiCadError, OSError, ValueError) as exc:
+        return _err(str(exc))
+    return _ok({"shows": shows, "images": [data_url(png) for png in pictures]})
 
 
 @_tool
@@ -2085,6 +2126,76 @@ def project_write_memory(project_path: str, content: str) -> Dict[str, Any]:
 
 
 # ===========================================================================
+# Datasheets and calculations
+# ===========================================================================
+
+
+@_tool
+def datasheet_read(
+    source: str, project_path: str = "", question: str = "", pages: str = "", picture: bool = False,
+    unknown_site: bool = False,
+) -> Dict[str, Any]:
+    """Read a datasheet. Do this before you state or use a value from one, and name the page.
+
+    Start with a question: it returns the pages that answer it best. Without
+    question and pages it returns the table of contents.
+
+    Args:
+        source:       A part of the project such as ``U1``, a web address, the path of a PDF, or the id of a
+                      datasheet that was read before.
+        project_path: Absolute path of the project. Needed for a part.
+        question:     What to look for, for example ``absolute maximum input voltage``.
+        pages:        Pages to read in full, for example ``12`` or ``12-14``.
+        picture:      Also show the first of these pages as a picture, for a drawing or a graph.
+        unknown_site: Load a web address that is neither the maker's nor a distributor's. Only when these have no
+                      datasheet, or the user gave the address. The user decides: KiAssist's chat asks by itself,
+                      anywhere else ask before you set it.
+    """
+    try:
+        sheet = datasheets.find_datasheet(source, project_path or None, unknown_site)
+        if pages:
+            found = datasheets.read_pages(sheet, pages)
+            if picture:
+                found["images"] = [data_url(datasheets.page_picture(sheet, found["pages"][0]["page"]))]
+        elif question:
+            found = datasheets.search(sheet, question)
+        else:
+            found = datasheets.outline(sheet)
+    except (KiCadError, OSError) as exc:
+        return _err(str(exc))
+    return _ok(found)
+
+
+@_tool
+def calculate(kind: str, inputs: Dict[str, Any]) -> Dict[str, Any]:
+    """Work out values that can be bought, with the error, the worst case and the formula.
+
+    Use this instead of calculating yourself. Inputs in brackets are optional;
+    values are texts such as ``4k7``, ``100nF`` or ``3.3V``, tolerances are in
+    percent, ``series`` is E6 to E192.
+
+    * divider: vin and vout, or vref and vout for a feedback divider; and one of total, current, r_top, r_bottom
+      [ratio, load, tolerance, vref_tolerance, vin_tolerance]
+    * rc_filter: frequency, or r and c [at, c_series, c_tolerance]
+    * lc_filter: frequency with one of l, c, impedance; or l and c [c_series, c_tolerance]
+    * led_resistor: supply, vf, current [leds, vf_min, vf_max]; or resistance instead of current
+    * pull_up: voltage, speed, capacitance (I2C) [rise_time, sink_current, low_voltage, resistance]
+    * crystal_load: load, stray [c]
+    * parallel, series: value [existing], or values
+    * nearest: value [series]
+    * trace_width: current or width [temperature_rise, thickness, layer, length, ambient]
+
+    Args:
+        kind:   One of the kinds above.
+        inputs: The inputs by name, for example ``{"vref": "0.8V", "vout": "3.3V", "total": "100k"}``.
+    """
+    try:
+        return _ok(run_calculation(kind, **{str(name): value for name, value in inputs.items()}))
+    except (KiCadError, TypeError) as exc:
+        return _err(str(exc))
+
+
+# ===========================================================================
 # Web search tool
 # ===========================================================================
 
@@ -2194,17 +2305,30 @@ def _place_as_shown(draft_id: str, changes: List[str]) -> Dict[str, Any]:
     return kicad_place(draft_id)
 
 
+def _with_pictures(function: Any) -> Any:
+    """Return a tool that gives its pictures in the way MCP has for them."""
+    @functools.wraps(function)
+    def call(**arguments: Any) -> List[Any]:
+        answer = function(**arguments)
+        urls = answer.get("data", {}).pop("images", [])
+        pictures = [Image(data=base64.b64decode(url.partition(",")[2]), format="png") for url in urls]
+        return [json.dumps(answer, ensure_ascii=False), *pictures]
+
+    return call
+
+
 def serve_other_agents() -> FastMCP:
     """Return the server as agents outside KiAssist get it.
 
     Their permission prompt shows a call's arguments and nothing else, so
     placing a draft has to name its changes there.  They search the web
-    themselves.
+    themselves, and get pictures as pictures.
     """
-    for name in ("web_search", "kicad_place"):
+    for name in ("web_search", "kicad_place", "kicad_picture", "datasheet_read"):
         mcp.remove_tool(name)
-    hints = ToolAnnotations(**annotations("kicad_place"))
-    mcp.add_tool(_place_as_shown, name="kicad_place", annotations=hints)
+    mcp.add_tool(_place_as_shown, name="kicad_place", annotations=ToolAnnotations(**annotations("kicad_place")))
+    for tool in (kicad_picture, datasheet_read):
+        mcp.add_tool(_with_pictures(tool), annotations=ToolAnnotations(**annotations(tool.__name__)), structured_output=False)
     return mcp
 
 

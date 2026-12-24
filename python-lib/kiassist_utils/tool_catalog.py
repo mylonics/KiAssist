@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .ai.base import AIMessage, ToolSchema
+from .chat_tools import SCHEMAS as TALKING_TOOLS
 from .context.skills import list_skills, read_skill
 from .context.tool_results import PAGE_TOOL_NAME, PAGE_TOOL_SCHEMA
 
@@ -26,7 +27,7 @@ LOAD_TOOLS_NAME = "load_tools"
 LOAD_SKILL_NAME = "load_skill"
 
 #: Tools answered by the chat.  They change nothing.
-CHAT_TOOLS = frozenset({PAGE_TOOL_NAME, LOAD_TOOLS_NAME, LOAD_SKILL_NAME})
+CHAT_TOOLS = frozenset({PAGE_TOOL_NAME, LOAD_TOOLS_NAME, LOAD_SKILL_NAME, *(schema["name"] for schema in TALKING_TOOLS)})
 
 #: Sent with every message.
 CORE_TOOLS: Tuple[str, ...] = (
@@ -39,11 +40,14 @@ CORE_TOOLS: Tuple[str, ...] = (
     "pcb_get_footprint",
     "pcb_run_drc",
     "library_search",
+    "datasheet_read",
+    "calculate",
     "kicad_status",
     "kicad_draft",
     "kicad_place",
     "kicad_undo",
     "kicad_show",
+    "kicad_picture",
 )
 
 
@@ -145,6 +149,7 @@ def build_tool_list(schemas: Sequence[ToolSchema], project_dir: Optional[Path] =
     others = [name for name in by_name if name not in CORE_TOOLS and name not in grouped]
     return [
         *(by_name[name] for name in (*CORE_TOOLS, *others) if name in by_name),
+        *TALKING_TOOLS,
         *_load_skill_schema(project_dir),
         _load_tools_schema(),
         PAGE_TOOL_SCHEMA,

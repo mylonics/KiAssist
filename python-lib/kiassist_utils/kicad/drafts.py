@@ -464,6 +464,22 @@ class DraftStore:
             result["note"] += " The user did not want the changes in left_out. Do not make them again."
         return result
 
+    def errors_left(self, draft_ids: Sequence[str]) -> List[Issue]:
+        """Return the ERC errors that placed drafts brought and none of them solved."""
+        left: Dict[Tuple[Path, Any], Issue] = {}
+        for draft_id in draft_ids:
+            try:
+                draft = self.get(draft_id)
+            except KiCadError:
+                continue
+            # A board has unrouted connections until it is finished.
+            if draft.state not in ("open", "files") or draft.design.is_board:
+                continue
+            left.update({(draft.design.root, i.key): i for i in draft.new_issues if i.severity == "error"})
+            for issue in draft.fixed_issues:
+                left.pop((draft.design.root, issue.key), None)
+        return list(left.values())
+
     # ---------------------------------------------------------------- undo
 
     @_plain_errors

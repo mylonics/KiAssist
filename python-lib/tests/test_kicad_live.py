@@ -166,6 +166,19 @@ class TestFinding:
             assert sheet == "" and "R1" in seen and items
 
 
+class TestPictures:
+    def test_a_design_and_a_part_of_it(self, project):
+        sheet = _call("kicad_picture", path=str(project / "kicad11.kicad_sch"))["data"]
+        assert sheet["shows"] == "/" and sheet["images"][0].startswith("data:image/png;base64,")
+        part = _call("kicad_picture", path=str(project / "kicad11.kicad_pcb"), references=["U1"])["data"]
+        assert part["shows"] == "Board, front" and len(part["images"][0]) < len(sheet["images"][0])
+        assert "R99" in _call("kicad_picture", path=str(project / "kicad11.kicad_sch"), references=["R99"])["message"]
+
+    def test_a_draft(self, project):
+        draft = drafts.make(str(project / "kicad11.kicad_sch"), CAPACITOR)
+        assert len(_call("kicad_picture", draft_id=draft.id)["data"]["images"]) == 1
+
+
 class TestLibraries:
     def test_new_library_is_one_that_kicad_loads(self, tmp_path):
         """Every save is checked by KiCad, so success means that it loads."""

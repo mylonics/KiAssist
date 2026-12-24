@@ -45,6 +45,9 @@ class _FakeProvider:
     def __init__(self, response_text: str = "Hello from AI"):
         self._response = response_text
 
+    def supports_images(self) -> bool:
+        return False
+
     def chat(self, messages, tools=None, system_prompt=None) -> AIResponse:  # type: ignore[override]
         return AIResponse(content=self._response, tool_calls=[], usage={})
 
@@ -790,11 +793,12 @@ class TestShutdown:
 
 class TestToolList:
     def test_every_mcp_tool_is_there_once(self, api):
+        from kiassist_utils.tool_catalog import CHAT_TOOLS
         from kiassist_utils.tool_policy import RULES
 
         names = [tool["name"] for tool in api._get_tool_list()]
         assert len(names) == len(set(names))
-        assert set(RULES) | {"load_tools", "load_skill", "tool_result_page"} == set(names)
+        assert set(RULES) | set(CHAT_TOOLS) == set(names)
 
     def test_it_is_read_once(self, api):
         assert api._get_tool_list() is api._get_tool_list()

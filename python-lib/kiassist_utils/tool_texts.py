@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, Callable, Dict, Mapping
 
+from .chat_tools import ASK_USER_NAME, PROPOSE_PLAN_NAME, UPDATE_PLAN_NAME
 from .context.tool_results import PAGE_TOOL_NAME
 from .tool_catalog import LOAD_SKILL_NAME, LOAD_TOOLS_NAME
 
@@ -47,12 +48,18 @@ _RUNNING: Dict[str, str] = {
     "kicad_place": "Placing the change",
     "kicad_undo": "Taking the change back",
     "kicad_show": "Showing it in KiCad",
+    "kicad_picture": "Looking at it",
+    "datasheet_read": "Reading the datasheet",
+    "calculate": "Calculating",
     "project_create": "Creating the project",
     "project_get_context": "Reading the project",
     "project_read_memory": "Reading the project notes",
     "project_write_memory": "Writing the project notes",
     "part_lookup": "Looking the part up",
     "part_import": "Importing the part",
+    ASK_USER_NAME: "Asking you",
+    PROPOSE_PLAN_NAME: "Making a plan",
+    UPDATE_PLAN_NAME: "Following the plan",
     LOAD_TOOLS_NAME: "Getting more tools",
     LOAD_SKILL_NAME: "Reading instructions",
     PAGE_TOOL_NAME: "Reading on",
@@ -95,6 +102,12 @@ def _draft(data: Mapping[str, Any]) -> str:
     return f"{count(len(changes), 'change')}, {count(len(new), 'new finding') if new else 'nothing new in the check'}"
 
 
+def _datasheet(data: Mapping[str, Any]) -> str:
+    pages = [entry["page"] for entry in data.get("pages") or data.get("found") or []]
+    named = f", page {', '.join(map(str, dict.fromkeys(pages)))}" if pages else ""
+    return f"{data['datasheet']['title']}{named}"
+
+
 def _listed(thing: str) -> Callable[[Any], str]:
     return lambda data: count(len(data), thing)
 
@@ -122,6 +135,8 @@ _DONE: Dict[str, Callable[[Any], str]] = {
     "kicad_place": lambda d: "In the design",
     "kicad_undo": lambda d: "Taken back",
     "kicad_show": lambda d: ", ".join(map(str, d.get("shown", []))),
+    "kicad_picture": lambda d: d["shows"],
+    "datasheet_read": _datasheet,
 }
 
 
@@ -138,7 +153,11 @@ def outcome(name: str, content: str, is_error: bool) -> str:
     if is_error:
         message = answer.get("message") if isinstance(answer, dict) else content
         return str(message or "It did not work.")
-    if name in (LOAD_TOOLS_NAME, LOAD_SKILL_NAME, PAGE_TOOL_NAME):
+    if name == ASK_USER_NAME:
+        return "You answered" if isinstance(answer, dict) else "You skipped it"
+    if name == PROPOSE_PLAN_NAME:
+        return "You agreed" if content.startswith("The user agreed") else "You want another plan"
+    if name in (UPDATE_PLAN_NAME, LOAD_TOOLS_NAME, LOAD_SKILL_NAME, PAGE_TOOL_NAME):
         return "Done"
     data = answer.get("data", answer) if isinstance(answer, dict) else answer
     try:

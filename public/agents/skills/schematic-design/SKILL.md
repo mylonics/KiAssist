@@ -13,5 +13,5 @@ Follow what the project does already, then `KIASSIST.md`, then this list.
 - Wire what belongs together directly. Use labels for signals that go further, and hierarchical labels between sheets. Name them after the function: `SENSOR_SCL`, not `NET1`.
 - Every unused pin gets a no-connect flag, unless the datasheet wants it tied.
 - Give each part a value and a footprint. Values with units people know: 100nF, 4.7k, 22uH.
-- Say how you worked out values that matter, such as a divider or a current limit.
+- Work out values with `calculate`, and say how, for those that matter, such as a divider or a current limit.
 - KiCad gives references itself. Use the ones the draft reports.

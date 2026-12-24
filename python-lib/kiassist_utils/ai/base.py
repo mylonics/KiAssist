@@ -24,6 +24,7 @@ Data flow::
 
 from __future__ import annotations
 
+import base64
 import json
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -54,6 +55,22 @@ class AIToolCall:
     parse_error: str = ""
 
 
+@dataclass(frozen=True)
+class AIImage:
+    """A picture for models that can see."""
+
+    data: bytes = field(repr=False)
+    media_type: str = "image/png"
+
+    @property
+    def base64(self) -> str:
+        return base64.b64encode(self.data).decode("ascii")
+
+    @property
+    def data_url(self) -> str:
+        return f"data:{self.media_type};base64,{self.base64}"
+
+
 @dataclass
 class AIToolResult:
     """The result of executing a tool call.
@@ -63,12 +80,15 @@ class AIToolResult:
         content:      String representation of the result.
         is_error:     True if the tool raised an exception.
         tool_names:   Tools that the model can use from here on.
+        images:       Pictures that belong to the result.  They are not kept
+                      in the history: a later draft has its own.
     """
 
     tool_call_id: str
     content: str
     is_error: bool = False
     tool_names: List[str] = field(default_factory=list)
+    images: List[AIImage] = field(default_factory=list)
 
 
 @dataclass
@@ -88,6 +108,7 @@ class AIMessage:
                       it, for providers that need it sent back unchanged
                       (Claude's thinking blocks).  Only that provider reads
                       it, and it is dropped whenever earlier history changes.
+        images:       Pictures the user added to a user message.
     """
 
     role: str  # "system" | "user" | "assistant" | "tool"
@@ -95,6 +116,7 @@ class AIMessage:
     tool_calls: List[AIToolCall] = field(default_factory=list)
     tool_results: List[AIToolResult] = field(default_factory=list)
     provider_content: Any = field(default=None, repr=False, compare=False)
+    images: List[AIImage] = field(default_factory=list)
 
 
 @dataclass
@@ -251,6 +273,10 @@ class AIProvider(ABC):
     @abstractmethod
     def supports_tool_calling(self) -> bool:
         """Return True if the current model supports function/tool calling."""
+
+    def supports_images(self) -> bool:
+        """Return True if the current model can see pictures."""
+        return False
 
     #: True when the provider takes the whole tool list, with those marked
     #: ``deferred`` hidden from the model until a result names them.  Others

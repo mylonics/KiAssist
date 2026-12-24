@@ -18,6 +18,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
+from .datasheet_sites import address_of, is_known, site_of
 from .kicad.drafts import Draft, drafts
 from .kicad.session import KiCadError
 
@@ -68,9 +69,10 @@ RULES: Dict[str, ToolRule] = {
         "footprint_open", "footprint_get_details", "footprint_list_libraries",
         "pcb_open", "pcb_get_layer_stackup", "pcb_list_nets", "pcb_list_footprints",
         "pcb_get_footprint", "pcb_list_tracks", "pcb_list_vias", "pcb_run_drc",
-        "kicad_status", "kicad_get_project_info", "kicad_draft", "kicad_show",
+        "kicad_status", "kicad_get_project_info", "kicad_draft", "kicad_show", "kicad_picture",
         "project_get_context", "project_read_memory",
         "library_search", "part_lookup", "web_search",
+        "datasheet_read", "calculate",
     ),
     # Schematics and boards.  What a draft does is only known from the draft
     # itself, see _review_draft.
@@ -118,17 +120,23 @@ class CallReview:
     new_place: bool = False
     #: The draft that would be placed.
     draft: Optional[Draft] = None
+    #: For the user to decide each time, whatever they allowed before.
+    each_time: bool = False
 
     @property
     def always_ask(self) -> bool:
         """True when "allow edits for this chat" does not cover the call."""
-        return self.access is Access.DELETE or self.new_place
+        return self.access is Access.DELETE or self.new_place or self.each_time
 
 
 def review(name: str, arguments: Mapping[str, Any]) -> CallReview:
     """Work out what calling *name* with *arguments* would do."""
     if name in ("kicad_place", "kicad_undo"):
         return _review_draft(name, str(arguments.get("draft_id", "")))
+    if name == "datasheet_read" and arguments.get("unknown_site") and (address := address_of(arguments.get("source"))):
+        if not is_known(address):
+            summary = f"Load a datasheet from {site_of(address)}, which is no maker or distributor KiAssist knows: {address}"
+            return CallReview(name, Access.READ, summary, (), each_time=True)
     rule = RULES.get(name, _UNKNOWN)
     paths = tuple(
         str(arguments[key]) for key in rule.paths
@@ -202,5 +210,5 @@ def annotations(name: str) -> Dict[str, bool]:
     return {
         "readOnlyHint": rule.access is Access.READ,
         "destructiveHint": rule.access is Access.DELETE,
-        "openWorldHint": name in ("web_search", "part_lookup", "part_import"),
+        "openWorldHint": name in ("web_search", "part_lookup", "part_import", "datasheet_read"),
     }

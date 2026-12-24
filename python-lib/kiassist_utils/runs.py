@@ -46,6 +46,10 @@ class Run:
         self.tool_history: List[Dict[str, Any]] = []
         self.activity: Optional[str] = None
         self.approval: Optional[Dict[str, Any]] = None
+        #: Questions of the model that wait for :meth:`answer`.
+        self.question: Optional[Dict[str, Any]] = None
+        #: The plan of the chat, see :mod:`.chat_tools`.
+        self.plan: Optional[Dict[str, Any]] = None
         #: What the user added and the model has not got yet.
         self._corrections: List[Dict[str, Any]] = []
         self._closed = False
@@ -57,6 +61,15 @@ class Run:
         self.error: Optional[str] = None
         self.cancelled = False
         self.done = False
+        #: Pictures the user sent, as ``data:`` URLs.
+        self.images: List[str] = []
+        #: The model can look at pictures.
+        self.sees = False
+        #: Drafts that were placed, by their ids.
+        self.placed: List[str] = []
+        #: The model works on a plan in this reply, and was reminded of open ends.
+        self.plan_used = False
+        self.reminded = False
         self._in_thinking = False
         self._activity_since = 0.0
         self._answer: Any = None
@@ -74,6 +87,7 @@ class Run:
                 "model": self.model,
                 "user_text": self.user_text,
                 "selection": self.selection,
+                "images": self.images,
                 "replaces": self.replaces,
                 "user_message_id": self.user_entry_id,
                 "assistant_message_id": self.assistant_entry_id,
@@ -84,6 +98,8 @@ class Run:
                 "activity": self.activity,
                 "activity_ms": int((time.monotonic() - self._activity_since) * 1000) if self.activity else 0,
                 "approval": self.approval,
+                "question": self.question,
+                "plan": self.plan,
                 "corrections": self._shown_corrections(),
                 "usage": dict(self.usage),
                 "context_window": self.context_window,
@@ -141,6 +157,12 @@ class Run:
         with self._events.lock:
             if self.text and not self.text.endswith("\n\n"):
                 self._add_answer("\n\n")
+
+    def add_note(self, text: str) -> None:
+        """Show a line that is from KiAssist itself, not from the model."""
+        with self._events.lock:
+            self.parts.append({"type": "note", "text": text})
+            self._publish("part", part=dict(self.parts[-1]))
 
     # --------------------------------------------------------------- tools
 
@@ -220,15 +242,27 @@ class Run:
                 self._publish("corrections", corrections=[])
             return taken
 
+    def set_plan(self, plan: Optional[Dict[str, Any]]) -> None:
+        with self._events.lock:
+            self.plan = plan
+            self._publish("plan", plan=plan)
+
     # ----------------------------------------------- questions to the user
 
     def ask(self, approval: Dict[str, Any]) -> None:
         """Show changes that wait for :meth:`answer`."""
+        self._wait_for("approval", approval)
+
+    def ask_question(self, question: Dict[str, Any]) -> None:
+        """Show questions that wait for :meth:`answer`."""
+        self._wait_for("question", question)
+
+    def _wait_for(self, kind: str, prompt: Dict[str, Any]) -> None:
         with self._events.lock:
             self._answer = None
             self._answered.clear()
-            self.approval = approval
-            self._publish("approval", approval=approval)
+            setattr(self, kind, prompt)
+            self._publish(kind, **{kind: prompt})
 
     def update_approval(self, approval: Dict[str, Any]) -> bool:
         """Show other changes in the same question.  False when it is gone."""
@@ -239,16 +273,18 @@ class Run:
             self._publish("approval", approval=approval)
             return True
 
-    def answer(self, approval_id: str, answer: Any) -> bool:
-        """Take the user's answer.  False when that question is not open."""
+    def answer(self, prompt_id: str, answer: Any) -> bool:
+        """Take the user's answer.  False when that is not asked any more."""
         with self._events.lock:
-            if self.approval is None or self.approval["id"] != approval_id:
-                return False
-            self._answer = answer
-            self.approval = None
-            self._publish("approval", approval=None)
-            self._answered.set()
-            return True
+            for kind in ("approval", "question"):
+                prompt = getattr(self, kind)
+                if prompt is not None and prompt["id"] == prompt_id:
+                    self._answer = answer
+                    setattr(self, kind, None)
+                    self._publish(kind, **{kind: None})
+                    self._answered.set()
+                    return True
+            return False
 
     def wait_for_answer(self, timeout: float) -> Any:
         """Return the answer, or ``None`` when there is none yet."""
@@ -271,6 +307,7 @@ class Run:
         with self._events.lock:
             self.activity = None
             self.approval = None
+            self.question = None
             self.assistant_entry_id = assistant_entry_id
             self.cancelled = self.cancel.is_set()
             self.done = True

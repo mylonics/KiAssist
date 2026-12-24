@@ -31,6 +31,8 @@ dependencies = [
     "cffi>=1.15,<2.0; sys_platform == 'win32'",
     "easyeda2kicad>=0.0.1",
     "cloudscraper>=1.2.0",
+    # Reads datasheets.  It brings PDFium along.
+    "pypdfium2>=5.0,<6",
     # The local server behind every window (kiassist_utils/server.py).
     "starlette>=0.40",
     "uvicorn>=0.30",

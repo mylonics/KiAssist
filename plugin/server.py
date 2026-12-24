@@ -8,6 +8,7 @@
 #     "easyeda2kicad>=0.0.1",
 #     "cloudscraper>=1.2.0",
 #     "keyring>=24.0.0",
+#     "pypdfium2>=5.0,<6",
 #     "protobuf>=5.29.6,<6",
 #     "pynng>=0.9.0,<0.10.0",
 #     "jsonschema>=4.23.0,<5",

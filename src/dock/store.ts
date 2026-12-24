@@ -4,18 +4,19 @@ import { backend, onEvent, place, watchKiCad } from '../shared/backend';
 import { clickedName, knownNames, NO_NAMES, type KnownNames } from '../shared/names';
 import { applyEvent } from '../shared/runs';
 import type {
-  ApprovalDecision, BackendEvent, KiCadDocument, KiCadSelection, ProviderInfo,
+  ApprovalDecision, BackendEvent, KiCadDocument, KiCadSelection, ProviderInfo, RunAnswer,
   RunState, SessionInfo, SessionMessage,
 } from '../types/backend';
 
 /** A message that is written but not sent. */
 export interface Draft {
   text: string;
+  images: string[];
   /** The earlier message that this one takes the place of. */
   replaces?: string;
 }
 
-export const EMPTY: Draft = { text: '' };
+export const EMPTY: Draft = { text: '', images: [] };
 
 function folderOf(path: string): string {
   const clean = path.replace(/\\/g, '/').replace(/\/+$/, '');
@@ -224,7 +225,7 @@ class DockStore {
     if (!left.length) return;
     const all = [...left, this.draft];
     this.draft = {
-      ...this.draft, text: all.map(draft => draft.text).filter(Boolean).join('\n\n'),
+      ...this.draft, text: all.map(draft => draft.text).filter(Boolean).join('\n\n'), images: all.flatMap(draft => draft.images),
     };
   }
 
@@ -235,7 +236,7 @@ class DockStore {
     this.setDraft(EMPTY);
     let sent = false;
     if (this.busy && !draft.replaces) {
-      const result = await backend.correct_stream(draft.text, selection).catch(() => null);
+      const result = await backend.correct_stream(draft.text, selection, draft.images).catch(() => null);
       if (result?.success) {
         this.corrections.set(result.correction_id ?? '', draft);
         return true;
@@ -250,7 +251,7 @@ class DockStore {
   }
 
   private begin(draft: Draft, selection: KiCadSelection | null) {
-    return this.attempt(backend.start_stream_message(draft.text, null, false, draft.replaces ?? null, selection));
+    return this.attempt(backend.start_stream_message(draft.text, null, false, draft.replaces ?? null, selection, draft.images));
   }
 
   /** Keep the message until the reply is finished. */
@@ -282,7 +283,7 @@ class DockStore {
 
   /** Write an earlier message again; what came after it is replaced. */
   edit(message: SessionMessage) {
-    this.setDraft({ text: message.content, replaces: message.id });
+    this.setDraft({ text: message.content, images: message.images ?? [], replaces: message.id });
   }
 
   stop() {
@@ -293,6 +294,12 @@ class DockStore {
     const { run } = this;
     if (!run?.approval) return Promise.resolve(false);
     return this.attempt(backend.respond_to_approval(run.stream_id, run.approval.id, decision, reason));
+  }
+
+  answerQuestion(answer: RunAnswer) {
+    const { run } = this;
+    if (!run?.question) return Promise.resolve(false);
+    return this.attempt(backend.answer_question(run.stream_id, run.question.id, answer));
   }
 
   show(view: DockStore['view']) {

@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from kiassist_utils.ai.base import (
+    AIImage,
     AIChunk,
     AIMessage,
     AIProvider,
@@ -302,6 +303,17 @@ class TestConversationStore:
     # ------------------------------------------------------------------
     # Corrupted lines
     # ------------------------------------------------------------------
+
+    def test_pictures_are_files_and_go_with_their_session(self, tmp_path: Path):
+        store = ConversationStore(tmp_path)
+        session = store.new_session()
+        store.append(session, AIMessage(role="user", content="look", images=[AIImage(b"picture")]))
+        [file] = (tmp_path / ".kiassist" / "images").iterdir()
+        assert file.read_bytes() == b"picture" and "picture" not in (tmp_path / ".kiassist" / "history.jsonl").read_text()
+        assert store.load_session(session)[0].images == [AIImage(b"picture")]
+        assert store.image_url(file.name) == AIImage(b"picture").data_url and not store.image_url("../../etc/passwd")
+        store.delete_session(session)
+        assert not file.exists()
 
     def test_corrupted_lines_skipped(self, tmp_path: Path):
         store = ConversationStore(tmp_path)

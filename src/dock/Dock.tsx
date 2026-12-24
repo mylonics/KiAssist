@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import { place } from '../shared/backend';
 import type { SessionMessage } from '../types/backend';
+import { Asking, PlanProgress } from './Asking';
 import { Approval } from './Changes';
 import { Chats } from './Chats';
 import { Composer, Waiting } from './Composer';
@@ -41,7 +42,7 @@ const VIEWS = [['chat', 'Chat'], ['chats', 'Earlier chats']] as const;
 function Tabs() {
   const dock = useDock();
   const hints = {
-    chat: dock.view !== 'chat' && dock.run?.approval ? 'waits for you' : '',
+    chat: dock.view !== 'chat' && (dock.run?.approval || dock.run?.question) ? 'waits for you' : '',
     chats: '',
   };
   return (
@@ -116,7 +117,9 @@ function Chat({ history }: { history: SessionMessage[] }) {
   const dock = useDock();
   const { run } = dock;
   const edit = useCallback((message: SessionMessage) => dock.edit(message), [dock]);
-  const asks = run && run.approval;
+  const asks = run && (run.approval || run.question);
+  // A plan that goes on is shown once, where it is now.
+  const plans = [...history.map(message => message.meta?.plan?.title), run?.plan?.title];
   const idle = run && !run.done && !asks && !run.tool_history.some(step => step.running);
   return (
     <div className="chat" onClick={dock.followName}>
@@ -124,16 +127,18 @@ function Chat({ history }: { history: SessionMessage[] }) {
       {history.map((message, index) => (
         <Entry
           key={message.id ?? index} message={message} onEdit={dock.busy ? undefined : edit}
+          planGoesOn={plans.lastIndexOf(message.meta?.plan?.title) > index}
         />
       ))}
       {run && (
         <>
-          <Question text={run.user_text} selection={run.selection} />
+          <Question text={run.user_text} selection={run.selection} images={run.images} />
           <div className="reply">
             <Thoughts text={run.thinking} />
             <Reply parts={run.parts} steps={run.tool_history} since={dock.activitySince} />
             {idle && <p className="quiet"><Working label={run.activity ?? (run.parts.length ? 'Working' : 'Thinking')} since={dock.activitySince || Date.now()} /></p>}
             {run.approval && <Approval run={run} />}
+            {run.question && <Asking key={run.question.id} question={run.question} />}
             {run.error && <p className="problem" role="alert">{run.error}</p>}
             {run.cancelled && <p className="quiet">Stopped</p>}
           </div>
@@ -162,6 +167,7 @@ export function Dock() {
       <Notice />
       {dock.view === 'chat' && (
         <div>
+          {run?.plan?.agreed && <PlanProgress plan={run.plan} />}
           <Waiting />
           <Composer onSend={jump} />
         </div>

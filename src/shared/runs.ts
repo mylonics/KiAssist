@@ -31,6 +31,12 @@ export function applyEvent(run: RunState, event: BackendEvent): void {
     case 'approval':
       run.approval = event.approval;
       break;
+    case 'question':
+      run.question = event.question;
+      break;
+    case 'plan':
+      run.plan = event.plan;
+      break;
     case 'corrections':
       run.corrections = event.corrections;
       break;

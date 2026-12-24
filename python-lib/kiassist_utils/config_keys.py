@@ -18,6 +18,9 @@ class ConfigKeys:
     # Claude effort level: low | medium | high | xhigh | max; unset = default
     CLAUDE_EFFORT = "claude_effort"
 
+    # Steps a reply may take before it asks whether to go on
+    STEP_LIMIT = "chat_step_limit"
+
     # Persisted library paths
     LAST_SYM_LIB = "last_sym_lib"
     LAST_FP_LIB = "last_fp_lib"

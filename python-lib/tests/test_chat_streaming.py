@@ -25,6 +25,7 @@ class _Provider:
     """Scriptable fake provider."""
 
     hides_deferred_tools = False
+    sees = False
 
     def __init__(self, text="alpha beta gamma", delay=0.0, thinking="", tool_calls=None, gate=None):
         self.text = text
@@ -39,6 +40,9 @@ class _Provider:
 
     def supports_tool_calling(self):
         return False
+
+    def supports_images(self):
+        return self.sees
 
     def chat(self, messages, tools=None, system_prompt=None):
         return AIResponse(content=self.text)

@@ -6,7 +6,7 @@ description: Bring a schematic onto the board, place parts and add tracks and vi
 # Board layout
 
 1. After a schematic change, start with a draft that only has `update_from_schematic`. New parts then lie at the corner of the page.
-2. Read positions with `pcb_open` and `pcb_get_footprint` before moving anything. Coordinates are millimetres and y points down.
+2. Read positions with `pcb_open` and `pcb_get_footprint` before moving anything, and look at the board with `kicad_picture`. Coordinates are millimetres and y points down.
 3. Place in this order: connectors and mounting holes, then the parts tied to them, then ICs, then everything around the ICs.
 4. Capacitors go next to their supply pin on the same side. The loop of a switching regulator (input capacitor, switch, diode or low side, ground) has to be as small as possible. Crystals sit next to their pins. Antennas keep the clearance of their datasheet.
 5. Tracks do not follow a part that moves. Say so, and remove or redraw them in the same draft.

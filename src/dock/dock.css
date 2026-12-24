@@ -293,6 +293,24 @@ pre {
   font-size: 12px;
 }
 
+.sent-images,
+.thumbs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sent-images {
+  justify-content: flex-end;
+}
+
+.sent-images img {
+  max-width: 160px;
+  max-height: 120px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
 .thoughts .text {
   margin-top: 4px;
   color: var(--muted);
@@ -547,6 +565,102 @@ figcaption {
 
 /* Questions and plans */
 
+fieldset {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+legend {
+  margin-bottom: 3px;
+  padding: 0;
+  font-weight: 600;
+}
+
+.option {
+  display: flex;
+  gap: 7px;
+  align-items: baseline;
+  cursor: pointer;
+}
+
+.option input {
+  flex: none;
+  accent-color: var(--accent);
+}
+
+.bullets,
+.plan-list {
+  display: grid;
+  gap: 4px;
+  padding-inline-start: 18px;
+  list-style: revert;
+}
+
+.plan {
+  margin: 0 10px 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.reply .plan {
+  margin: 0;
+}
+
+.plan summary {
+  display: flex;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.plan summary b {
+  flex: none;
+  max-width: 55%;
+}
+
+.plan summary .quiet {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-align: end;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plan-steps {
+  display: grid;
+  gap: 4px;
+  max-height: 220px;
+  margin-top: 6px;
+  overflow: auto;
+}
+
+.plan-steps li {
+  display: flex;
+  gap: 7px;
+}
+
+.plan-steps li > :first-child {
+  flex: none;
+  width: 1em;
+  color: var(--accent);
+}
+
+.plan-steps .done > :first-child {
+  color: var(--good);
+}
+
+.plan-steps .done,
+.plan-steps .skipped,
+.plan-steps em {
+  color: var(--muted);
+}
+
+/* The check of the design */
+
 .tabs {
   display: flex;
   gap: 4px;
@@ -638,12 +752,57 @@ figcaption {
   border-color: var(--accent);
 }
 
+.composer.dropping {
+  border-style: dashed;
+  border-color: var(--accent);
+}
+
 .composer .tools {
   flex-wrap: wrap;
 }
 
 .composer .send {
   margin-inline-start: auto;
+}
+
+.thumbs span {
+  position: relative;
+}
+
+.thumbs img {
+  display: block;
+  width: 52px;
+  height: 52px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  object-fit: cover;
+}
+
+.thumbs button {
+  position: absolute;
+  inset: -6px -6px auto auto;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 50%;
+  line-height: 1;
+}
+
+.icon {
+  flex: none;
+  padding: 3px 5px;
+  border: 0;
+}
+
+.icon svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 .composer textarea {

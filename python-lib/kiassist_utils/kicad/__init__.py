@@ -9,6 +9,7 @@ Everything that talks to KiCad itself lives in this package:
   :mod:`~kiassist_utils.kicad.board_edits` make the edits a model asks for.
 * :mod:`~kiassist_utils.kicad.circuit` reads the parts of a schematic and its nets,
   :mod:`~kiassist_utils.kicad.values` what their values mean.
+* :mod:`~kiassist_utils.kicad.calculator` has the usual formulas.
 * :mod:`~kiassist_utils.kicad.changeset` compares designs and applies changes.
 * :mod:`~kiassist_utils.kicad.checks` runs ERC and DRC.
 * :mod:`~kiassist_utils.kicad.pictures` draws a design with its changes marked.

@@ -55,7 +55,7 @@ export interface StreamToolEntry {
 export interface ApprovalChange {
   tool: string;
   summary: string;
-  access: 'write' | 'delete';
+  access: 'read' | 'write' | 'delete';
   paths: string[];
   arguments: Record<string, unknown>;
   /** What would change in the design, when this places a draft. */
@@ -126,14 +126,47 @@ export interface ApprovalRequest {
 
 export type ApprovalDecision = 'allow' | 'allow_edits' | 'deny';
 
+/** A question of the assistant, with answers to choose from. */
+export interface AskedQuestion {
+  question: string;
+  why: string;
+  options: { label: string; description: string }[];
+  /** What the assistant uses when the user skips the question. */
+  default: string;
+  several: boolean;
+}
+
+export interface PlanStep {
+  text: string;
+  state: 'open' | 'doing' | 'done' | 'skipped';
+  note: string;
+}
+
+export interface Plan {
+  id: string;
+  title: string;
+  agreed: boolean;
+  steps: PlanStep[];
+  assumptions: string[];
+}
+
+/** What a run asks the user, besides changes to allow. */
+export type RunQuestion =
+  | { id: string; kind: 'question'; questions: AskedQuestion[] }
+  | { id: string; kind: 'plan'; plan: Plan }
+  | { id: string; kind: 'budget'; steps: number };
+
+/** For questions `answers`, with "" for a skipped one or `null` for all; else `decision`. */
+export type RunAnswer = { answers: string[] | null } | { decision: ApprovalDecision; reason?: string };
+
 /** What the user added and the assistant has not got yet. */
 export interface Correction {
   id: string;
   text: string;
 }
 
-/** A reply in the order it came.  `user` is what the user added. */
-export type RunPart = { type: 'text' | 'user'; text: string } | { type: 'tool'; index: number };
+/** A reply in the order it came.  `user` is what the user added, `note` is from KiAssist itself. */
+export type RunPart = { type: 'text' | 'user' | 'note'; text: string } | { type: 'tool'; index: number };
 
 /** One reply of the model, as `Run.snapshot()` in runs.py. */
 export interface RunState {
@@ -144,6 +177,8 @@ export interface RunState {
   user_text: string;
   /** What was selected in KiCad, in a few words. */
   selection: string;
+  /** Pictures sent with the message, as `data:` URLs. */
+  images: string[];
   /** History entry from which on this run replaced everything. */
   replaces: string | null;
   user_message_id: string | null;
@@ -155,6 +190,8 @@ export interface RunState {
   activity: string | null;
   activity_ms: number;
   approval: ApprovalRequest | null;
+  question: RunQuestion | null;
+  plan: Plan | null;
   corrections: Correction[];
   usage: Record<string, number>;
   context_window: number;
@@ -203,6 +240,8 @@ export type BackendEvent =
   | { type: 'activity'; stream_id: string; label: string | null }
   | { type: 'tool'; stream_id: string; index: number; step: StreamToolEntry }
   | { type: 'approval'; stream_id: string; approval: ApprovalRequest | null }
+  | { type: 'question'; stream_id: string; question: RunQuestion | null }
+  | { type: 'plan'; stream_id: string; plan: Plan | null }
   | { type: 'corrections'; stream_id: string; corrections: Correction[] }
   | { type: 'part'; stream_id: string; part: RunPart }
   | { type: 'usage'; stream_id: string; usage: Record<string, number>; context_window: number }
@@ -499,6 +538,8 @@ export interface SessionMessageMeta {
   parts?: RunPart[];
   /** What was selected in KiCad. */
   selection?: string;
+  /** The plan as it was after this reply. */
+  plan?: Plan;
   display_text?: string;
   cancelled?: boolean;
   error?: string;
@@ -516,6 +557,8 @@ export interface SessionMessage {
   timestamp: string | null;
   meta: SessionMessageMeta;
   ui_only: boolean;
+  /** Pictures sent with the message, as `data:` URLs. */
+  images: string[];
 }
 
 export interface ResumeSessionResult extends ApiResult {
@@ -633,6 +676,8 @@ export interface BackendApi {
   // Provider management
   get_providers: () => Promise<ProvidersResult>;
   set_provider: (provider: string, model: string) => Promise<ApiResult>;
+  get_step_limit: () => Promise<ApiResult & { steps: number; default: number }>;
+  set_step_limit: (steps: number | null) => Promise<ApiResult>;
   set_claude_effort: (effort: string | null) => Promise<ApiResult & { effort?: string }>;
   // Dual-model (primary / secondary) configuration
   get_model_config: () => Promise<ModelConfigResult>;
@@ -660,10 +705,11 @@ export interface BackendApi {
   // Chat API
   send_message: (message: string, model?: string) => Promise<SendMessageResult>;
   // Streaming API
-  start_stream_message: (message: string, model?: string | null, raw_mode?: boolean, replaceFromId?: string | null, selection?: KiCadSelection | null) => Promise<StartStreamResult>;
+  start_stream_message: (message: string, model?: string | null, raw_mode?: boolean, replaceFromId?: string | null, selection?: KiCadSelection | null, images?: string[]) => Promise<StartStreamResult>;
   /** Add to the running reply; `code` is "finished" when there is none any more. */
-  correct_stream: (message: string, selection?: KiCadSelection | null) => Promise<ApiResult & { correction_id?: string; code?: string }>;
+  correct_stream: (message: string, selection?: KiCadSelection | null, images?: string[]) => Promise<ApiResult & { correction_id?: string; code?: string }>;
   withdraw_correction: (correctionId: string) => Promise<ApiResult>;
+  answer_question: (streamId: string, questionId: string, answer: RunAnswer) => Promise<ApiResult>;
   steer_stream: (message: string, model?: string | null, selection?: KiCadSelection | null) => Promise<StartStreamResult>;
   cancel_stream: (streamId?: string | null) => Promise<ApiResult>;
   get_kicad_setup: () => Promise<KiCadSetup>;

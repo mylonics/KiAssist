@@ -103,6 +103,43 @@ class TestApproval:
         poll = _wait_done(api, api.start_stream_message("open it")["stream_id"])
         assert ran == ["schematic_open"] and poll["text"].strip() == "done"
 
+    def test_a_file_outside_the_project_is_only_read_after_a_yes(self, api, monkeypatch, ran, tmp_path):  # noqa: F811
+        project, private = tmp_path / "project", tmp_path / "tax.pdf"
+        project.mkdir()
+        (project / "board.kicad_pro").write_text("{}")
+        for file in (project / "LM358.pdf", private):
+            file.write_bytes(b"%PDF-")
+        api.set_project_path(str(project))
+        read = lambda file: _call("datasheet_read", source=str(file), question="supply")  # noqa: E731
+        _use(api, monkeypatch, _Scripted([read(project / "LM358.pdf")], [read(private)], [read(private)]))
+        stream = api.start_stream_message("read them")["stream_id"]
+        approval = _approval(api, stream)
+        assert ran == ["datasheet_read"] and approval["can_allow_edits"] is False
+        assert approval["changes"][0]["summary"] == f"Read {private.resolve()}, which is not in the project"
+        api.respond_to_approval(stream, approval["id"], "allow")
+        _wait_done(api, stream)
+        assert ran == ["datasheet_read"] * 3  # asked once for a file
+
+    def test_a_datasheet_from_an_unknown_site_is_only_loaded_after_a_yes(self, api, monkeypatch, ran):  # noqa: F811
+        address = "https://files.example/LM358.pdf"
+        read = lambda source, **more: _call("datasheet_read", source=source, **more)  # noqa: E731
+        _use(api, monkeypatch, _Scripted(
+            [read("https://www.ti.com/lit/ds/symlink/lm358.pdf", unknown_site=True)], [read(address)],  # the tool refuses
+            [read(address, unknown_site=True)], [read(address, unknown_site=True)],
+            [read(address.replace("LM358", "other"), unknown_site=True)],
+        ))
+        stream = api.start_stream_message("read it")["stream_id"]
+        approval = _approval(api, stream)
+        assert ran == ["datasheet_read"] * 2 and approval["can_allow_edits"] is False
+        [change] = approval["changes"]
+        assert change["access"] == "read" and address in change["summary"] and "from files.example" in change["summary"]
+        api.respond_to_approval(stream, approval["id"], "allow")
+        other = _wait_for(lambda: (now := _shown(api, stream)["approval"]) and now["id"] != approval["id"] and now)
+        assert len(ran) == 4 and "other.pdf" in other["changes"][0]["summary"]
+        api.respond_to_approval(stream, other["id"], "deny")
+        _wait_done(api, stream)
+        assert len(ran) == 4
+
     def test_change_waits_for_the_answer(self, api, monkeypatch, ran):  # noqa: F811
         model = _Scripted([_add(api)])
         _use(api, monkeypatch, model)
