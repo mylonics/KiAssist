@@ -15,4 +15,4 @@ If its tools are missing, load the group `part_import` with `load_tools`.
 6. "Cheaper", "smaller" or "like the second, but faster" is a new search with other words. Keep the values that still hold.
 7. When the user picks one, go on as for a known part number: `library_search` for a symbol KiCad has already, otherwise `part_import`. Place it only when asked to.
 
-JLCPCB does not list everything. If nothing fits, say so, and look for part numbers with `web_search` from the group `web`. Look each one up with `part_lookup` before you name it.
+JLCPCB does not list everything. If nothing fits, say so, and look for part numbers with `web_search` from the group `web`; `web_read` opens a page it found. Look each one up with `part_lookup` before you name it.
