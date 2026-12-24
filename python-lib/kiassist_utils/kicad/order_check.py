@@ -27,6 +27,8 @@ from .bom import Bom, BomLine, bill_of_materials, listed
 from .circuit import Circuit, circuit_of_files
 from .cli import MIN_API_VERSION, find_kicad_cli, run_kicad_cli
 from .design import Design, Files, _top_sheets, editor_of, find_design, read_current, read_open, read_saved, write_copy
+from .kinds import kind_of
+from .part_check import PartChecks
 from .session import KiCadError
 from .versions import at_once
 
@@ -582,6 +584,27 @@ def _part_items(circuit: Circuit, offers: Optional[Bom]) -> Tuple[List[GateItem]
     return items, not_checked
 
 
+def _pin_items(circuit: Circuit, folder: Path) -> Tuple[List[GateItem], List[str]]:
+    """Say whose pins were compared with the datasheet, and whose were not."""
+    chips = [part for part in circuit.parts.values() if part.on_board and not part.dnp and kind_of(part) in ("ic", "transistor")]
+    if not chips:
+        return [], []
+    done, open_ = PartChecks(folder).split(chips, folder)
+    items = []
+    if wrong := [(part, found) for part, found in done if found["result"] == "differs"]:
+        items.append(_item(
+            "pins-datasheet", BLOCKER, f"Parts whose symbol or footprint is not like the datasheet: {len(wrong)}.",
+            [f"{part.reference}: {' '.join(found['wrong'])}" for part, found in wrong],
+        ))
+    if right := [(part, found) for part, found in done if found["result"] == "matches"]:
+        items.append(_item(
+            "pins-datasheet", OK, f"Parts whose pins are those of the datasheet: {len(right)}.",
+            [f"{part.reference}: {found['datasheet']}, page {', '.join(map(str, found['pages']))}" for part, found in right],
+        ))
+    names = [part.reference for part in open_]
+    return items, [f"Whether the pins of {listed(names)} are those of the datasheet. They were not compared, or without a clear result."] if names else []
+
+
 # --------------------------------------------------------------- the check
 
 
@@ -590,11 +613,11 @@ def check_content(content: Content, limits: Optional[Limits], bom: Optional[Bom]
     found = _ask_kicad(content, limits)
     items, not_checked = list(found.items), list(found.not_checked)
     if found.circuit is not None:
-        more, unknown = _part_items(found.circuit, bom)
-        items += more
-        not_checked += unknown
+        for more, unknown in (_part_items(found.circuit, bom), _pin_items(found.circuit, content.board.folder)):
+            items += more
+            not_checked += unknown
     not_checked += [
-        "Whether each footprint fits the part that is bought.",
+        "Whether each footprint has the size of the part that is bought.",
         "Whether each part is turned the way the assembler expects. Look at the assembler's preview before you pay.",
     ]
     items.sort(key=lambda item: (BLOCKER, WARNING, OK).index(item.status))

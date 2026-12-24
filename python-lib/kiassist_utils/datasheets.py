@@ -151,26 +151,27 @@ def _project_folder(project: str | os.PathLike | None) -> Optional[Path]:
     return find_design(path).folder
 
 
-def _as_file(source: str, folder: Optional[Path]) -> Optional[Path]:
+def _as_path(source: str, folder: Optional[Path]) -> Optional[Path]:
     text = source.replace("${KIPRJMOD}", str(folder or ""))
     try:
         path = Path(text).expanduser()
         path = path if path.is_absolute() else (folder or Path.cwd()) / path
-        return path if path.is_file() else None
+        return path if path.exists() else None
     except (OSError, ValueError, RuntimeError):
         return None
 
 
-def outside_file(source: Any, folder: Optional[Path]) -> Optional[Path]:
-    """Return the file that *source* names, when it is not in *folder*.
+def _as_file(source: str, folder: Optional[Path]) -> Optional[Path]:
+    path = _as_path(source, folder)
+    return path if path is not None and path.is_file() else None
 
-    A design or a web page can talk a model into reading a file of the user
-    that has nothing to do with the project.
-    """
+
+def outside_file(source: Any, folder: Optional[Path]) -> Optional[Path]:
+    """Return the file or folder that *source* names, when it is not in *folder*."""
     text = str(source).strip().strip('"<>')
     if urlsplit(text).scheme.lower() == "file":
         text = unquote(urlsplit(text).path)
-    path = _as_file(text, folder)
+    path = _as_path(text, folder)
     if path is None or folder is not None and path.resolve().is_relative_to(Path(folder).resolve()):
         return None
     return path.resolve()

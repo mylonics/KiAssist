@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from .datasheet_sites import address_of, is_known, site_of
+from .datasheets import outside_file
 from .kicad.drafts import Draft, drafts
 from .kicad.session import KiCadError
 
@@ -74,7 +75,7 @@ RULES: Dict[str, ToolRule] = {
         "library_search", "part_search", "part_lookup", "web_search", "block_list", "block_draft",
         "design_check", "design_power_tree", "design_pinout", "design_bom", "design_compare",
         "order_check", "simulate_circuit", "datasheet_read", "calculate",
-        "design_bench_plan",
+        "design_bench_plan", "part_check_pins",
     ),
     # Schematics and boards.  What a draft does is only known from the draft
     # itself, see _review_draft.
@@ -167,6 +168,20 @@ def review(name: str, arguments: Mapping[str, Any]) -> CallReview:
     return CallReview(name, access, summary or name, paths, rule.new_place, each_time=bool(accepted))
 
 
+#: The argument with which a tool reads something that need not belong to the project.
+_READS_FROM = {"datasheet_read": "source", "part_check_pins": "datasheet"}
+
+
+def outside_read(name: str, arguments: Mapping[str, Any], project: Optional[Path]) -> Optional[Path]:
+    """Return the file that the call would read, when it is not in *project*.
+
+    A design or a web page can talk a model into reading a file of the user that
+    has nothing to do with the project.  So the user is asked first.
+    """
+    source = arguments.get(_READS_FROM.get(name, ""))
+    return outside_file(source, project) if source else None
+
+
 def _review_draft(name: str, draft_id: str) -> CallReview:
     try:
         draft = drafts.get(draft_id)
@@ -225,6 +240,7 @@ def annotations(name: str) -> Dict[str, bool]:
         "readOnlyHint": rule.access is Access.READ,
         "destructiveHint": rule.access is Access.DELETE,
         "openWorldHint": name in (
-            "web_search", "part_search", "part_lookup", "part_import", "datasheet_read", "design_bom", "order_check",
+            "web_search", "part_search", "part_lookup", "part_import", "datasheet_read", "part_check_pins", "design_bom",
+            "order_check",
         ),
     }

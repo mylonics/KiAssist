@@ -48,6 +48,7 @@ from .kicad.fabrication import PackageOptions, make_package
 from .kicad.findings import Dismissals
 from .kicad.libraries import check_library
 from .kicad.order_check import check_for_order
+from .kicad.part_check import PartChecks, compare_with_datasheet, subject_of_library, subject_of_part
 from .kicad.part_search import search_parts
 from .kicad.pictures import design_picture
 from .kicad.png import data_url
@@ -2429,6 +2430,57 @@ def design_bench_plan(path: str) -> Dict[str, Any]:
 # ===========================================================================
 # Parts, orders and versions
 # ===========================================================================
+
+
+@_tool
+def part_check_pins(
+    project_path: str, pins: List[Dict[str, str]], pages: str, reference: str = "", symbol: str = "", footprint: str = "",
+    datasheet: str = "", package: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Compare a symbol and its footprint with the pin table of the datasheet.
+
+    Read the table with ``datasheet_read`` first, and copy every row for the package that the footprint is for.  Copy
+    what the datasheet says, not what the symbol says: rows that are not on the page do not count.  Look at a picture
+    of the page when the text has the columns mixed up.  The result is kept, and ``order_check`` uses it.
+
+    Args:
+        project_path: Absolute path of the project.
+        pins:         ``{"pin": "1", "name": "VIN"}`` for each row.  Several pins in one row are ``"4, 7-9"``, the
+                      exposed pad is ``"EP"``.  Add ``symbol_name`` where the symbol has another name for the same
+                      function.
+        pages:        Where the table is, for example ``5`` or ``5-6``.
+        reference:    The part in the schematic, for example ``U1``.
+        symbol:       Without a reference: the symbol as ``LIBRARY:NAME``.
+        footprint:    Without a reference: the footprint as ``LIBRARY:NAME``.
+        datasheet:    Address, file or id of the datasheet, if it is not the one of the part.
+        package:      Measures from the drawing in mm: pitch, rows_x and rows_y (middle to middle of opposite pads),
+                      exposed_pad ``[width, height]``, and page.
+    """
+    if not reference and not symbol:
+        return _err("Give the reference of a part, or a symbol and its footprint.")
+    if not (reference or datasheet):
+        return _err("Say which datasheet.")
+    try:
+        folder = find_design(project_path).folder
+        if reference:
+            circuit = read_circuit(project_path)
+            if reference not in circuit.parts:
+                return _err(f"There is no part {reference}.")
+            subject = subject_of_part(circuit.parts[reference], folder)
+        else:
+            subject = subject_of_library(symbol, footprint, folder)
+        sheet = datasheets.find_datasheet(datasheet or reference, project_path)
+
+        def page_text(page: int) -> str:
+            return "\n".join(shown["text"] for shown in datasheets.read_pages(sheet, page)["pages"])
+
+        numbers = [shown["page"] for shown in datasheets.read_pages(sheet, pages)["pages"]]
+        found = compare_with_datasheet(subject, pins, numbers, page_text, package)
+        about = {"id": sheet.id, "title": sheet.title, "source": sheet.source}
+        PartChecks(folder).keep(subject, found, about)
+    except (KiCadError, OSError) as exc:
+        return _err(str(exc))
+    return _ok({**found, "datasheet": about})
 
 
 @_tool

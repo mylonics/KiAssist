@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from typing import Any, Dict
 
 import pytest
 
-from kiassist_utils import mcp_server
+from kiassist_utils import datasheets, mcp_server
+from kiassist_utils.datasheets import Datasheet
 from kiassist_utils.kicad.bom import bill_of_materials
 from kiassist_utils.kicad.circuit import Circuit, Part, Pin
 from kiassist_utils.kicad.fabrication import NotReady
@@ -90,6 +92,41 @@ def test_calculate():
 def test_datasheet_errors_say_what_to_do(schematic):
     message = call("datasheet_read", source="", project_path=schematic)["message"]
     assert "a web address" in message
+
+
+class TestPartCheck:
+    ROWS = [{"pin": "4", "name": "V-"}, {"pin": "8", "name": "V+"}]
+
+    @pytest.fixture(autouse=True)
+    def datasheet(self, monkeypatch):
+        self.asked = []
+
+        def find(source, project):
+            self.asked.append(source)
+            return Datasheet("ab12", Path("lm358.pdf"), "https://maker.example/lm358.pdf", "LM358", 20, "2026-12-24", Path())
+
+        monkeypatch.setattr(datasheets, "find_datasheet", find)
+        monkeypatch.setattr(datasheets, "read_pages", lambda sheet, pages: {
+            "pages": [{"page": 3, "text": "Pin Functions\n4 V- Negative supply\n8 V+ Positive supply"}],
+        })
+
+    def test_a_part_that_matches_is_kept(self, schematic, tmp_path):
+        answer = call("part_check_pins", project_path=schematic, reference="U1", pins=self.ROWS, pages="3")
+        assert answer["data"]["result"] == "matches" and answer["data"]["datasheet"]["title"] == "LM358"
+        assert self.asked == ["U1"] and outcome("part_check_pins", json.dumps(answer), False) == "U1 matches"
+        kept = json.loads((tmp_path / ".kiassist" / "part_checks.json").read_text())["parts"]
+        assert [(one["part"], one["result"], one["pages"]) for one in kept.values()] == [("U1", "matches", [3])]
+
+    def test_swapped_supplies(self, schematic):
+        rows = [{"pin": "4", "name": "V+"}, {"pin": "8", "name": "V-"}]
+        answer = call("part_check_pins", project_path=schematic, reference="U1", pins=rows, pages="3", datasheet="ab12")
+        assert self.asked == ["ab12"] and answer["data"]["result"] != "matches"
+
+    def test_what_is_missing(self, schematic):
+        ask = lambda **more: call("part_check_pins", project_path=schematic, pins=self.ROWS, pages="3", **more)["message"]  # noqa: E731
+        assert "reference of a part" in ask()
+        assert "which datasheet" in ask(symbol="Device:R", footprint="Resistor_SMD:R_0402_1005Metric")
+        assert ask(reference="U7") == "There is no part U7."
 
 
 class TestOrder:
