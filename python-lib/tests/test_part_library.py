@@ -328,7 +328,7 @@ class TestDerivedSymbols:
             SymbolLibrary.load(file).standalone(name)
 
     def test_import_and_variant(self, file, project):
-        (project / "sym-lib-table").write_text(f'(sym_lib_table (lib (name "chips")(type "KiCad")(uri "{file}")))')
+        (project / "sym-lib-table").write_text(f'(sym_lib_table (lib (name "chips")(type "KiCad")(uri "{file.as_posix()}")))')
         found = import_from_symbol_lib("Child", "chips", project_dir=str(project))
         assert found.success, found.error
         saved = save_part(found.component, project_target(project))
