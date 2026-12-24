@@ -98,8 +98,10 @@ def _kicad_settings(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
-def _which_kicad(request, monkeypatch):
+def _which_kicad(request, monkeypatch, tmp_path_factory):
     """Hide a KiCad that is installed or open, so that results do not depend on it.
+
+    Its settings are hidden too: saving a part adds a library to KiCad's list.
 
     Tests marked ``kicad`` use the installed one, but never one that is open.
     """
@@ -110,6 +112,7 @@ def _which_kicad(request, monkeypatch):
             pytest.skip("KiCad 11 is not installed")
         monkeypatch.setenv("KICAD_CONFIG_HOME", str(request.getfixturevalue("_kicad_settings")))
         return
+    monkeypatch.setenv("KICAD_CONFIG_HOME", str(tmp_path_factory.mktemp("no-kicad")))
     monkeypatch.setattr(library, "stock_library_table", lambda _name: None)
     monkeypatch.setattr(cli, "shutil", types.SimpleNamespace(which=lambda _name: None))
     monkeypatch.setattr(cli, "_install_locations", lambda: [])

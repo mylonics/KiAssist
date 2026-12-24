@@ -311,7 +311,7 @@ class LocalServer:
             "auth": {"type": "none"},
             "capabilities": {"web_ui_v1": True, "inline_payloads_v1": True},
             "max_download_bytes": 10 * 1024 * 1024,
-            "supported_asset_types": ["symbol", "footprint"],
+            "supported_asset_types": ["symbol", "footprint", "3dmodel"],
         })
 
     async def _follow(self, window: WebSocket) -> None:

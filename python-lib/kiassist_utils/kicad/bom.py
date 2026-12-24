@@ -17,7 +17,7 @@ import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Sequence, Tuple
 
 from ..cancellation import Cancelled, is_cancelled
 from ..config_store import kiassist_home, project_store
@@ -451,6 +451,25 @@ def _search_of(line: BomLine, suggest: bool) -> str:
     if line.has_part_number:
         return line.lcsc or line.mpn
     return _generic_search(line) if suggest else ""
+
+
+def buying_details(part: Part) -> Dict[str, Any]:
+    """Return what the design says about a part for buying it, and the words to search for it with."""
+    line = _line_of(part)
+    # A value like "Conn_01x04" describes the symbol, and no shop knows it.
+    value = "" if re.match(r"(?i)conn_|~?$", line.value) else line.value
+    return {
+        "value": line.value, "size": _size_of(line), "package": line.package, "mpn": line.mpn, "manufacturer": line.manufacturer,
+        "lcsc": line.lcsc, "search": line.mpn or _search_of(line, True) or value,
+    }
+
+
+def field_for(part: Part, kind: Literal["mpn", "manufacturer", "lcsc"]) -> str:
+    """Return the name of the field that *part* keeps this in, or the one the importer uses."""
+    names, new = {
+        "mpn": (_MPN_FIELDS, "MPN"), "manufacturer": (_MANUFACTURER_FIELDS, "MF"), "lcsc": (_LCSC_FIELDS, "LCSC"),
+    }[kind]
+    return part.name_of_field(*names) or new
 
 
 def _choice(suggestions: List[Offer]) -> str:

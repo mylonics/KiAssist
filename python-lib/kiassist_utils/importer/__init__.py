@@ -35,7 +35,7 @@ from .kicad_lib_importer import (
     add_variant,
 )
 from .library_index import LibraryIndex
-from .library_writer import commit_import
+from .part_library import commit_import
 from .ai_symbol import (
     SymbolSuggestion,
     PinMapping,

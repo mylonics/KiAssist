@@ -23,6 +23,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from ..cancellation import Cancelled
+from ..datasheet_sites import site_of
 from .models import CadSource, FieldSet, ImportedComponent, ImportMethod, ImportResult
 
 logger = logging.getLogger(__name__)
@@ -135,8 +137,9 @@ def _octopart_search(query: str) -> List[Dict[str, Any]]:
         logger.warning("Octopart query failed: %s", exc)
         return []
 
-    results = data.get("data", {}).get("search", {}).get("results", [])
-    return [r["part"] for r in results if "part" in r]
+    # Without a match there is null instead of a list.
+    found = ((data.get("data") or {}).get("search") or {}).get("results") or []
+    return [result["part"] for result in found if result.get("part")]
 
 
 def _pick_best_offer(
@@ -211,8 +214,20 @@ def _extract_seller_data(part: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
     return result
 
 
+def _is_offered_as(part: Dict[str, Any], number: str) -> bool:
+    """Say if a shop sells the Octopart *part* under its own *number*."""
+    return any(
+        same_part_number(offer.get("sku") or "", number)
+        for seller in part.get("sellers") or [] for offer in seller.get("offers") or []
+    )
+
+
 def lookup_part(query: str) -> Dict[str, Any]:
     """Query Octopart and return enriched part data.
+
+    Octopart also answers with parts that only look like the number.  They
+    count as not found, except for the same part in another package or on
+    another reel.
 
     Parameters
     ----------
@@ -226,15 +241,21 @@ def lookup_part(query: str) -> Dict[str, Any]:
         "datasheet", "digikey_pn", "lcsc_pn", "mouser_pn", "sellers": {...}}``
     """
     parts = _octopart_search(query)
-    if not parts:
+    part = next(
+        (part for part in parts if same_part_number(part.get("mpn") or "", query) or _is_offered_as(part, query)),
+        next((part for part in parts if _may_be(part.get("mpn") or "", query)), None),
+    )
+    if part is None:
         return {"found": False}
 
-    part = parts[0]
     mpn = part.get("mpn", "")
     manufacturer = (part.get("manufacturer") or {}).get("name", "")
     description = part.get("short_description", "")
     datasheet_info = part.get("best_datasheet") or {}
-    datasheet_url = datasheet_info.get("url", "")
+    # Links to Octopart itself count the click and end at a page, not at a PDF.
+    datasheet_url = datasheet_info.get("url") or ""
+    if site_of(datasheet_url) == "octopart.com":
+        datasheet_url = ""
 
     sellers = _extract_seller_data(part)
 
@@ -578,6 +599,12 @@ def same_part_number(a: str, b: str) -> bool:
     return bool(left) and left == right
 
 
+def _may_be(found: str, wanted: str) -> bool:
+    """Say if the part *found* may be meant by *wanted*, as LM358DR by LM358."""
+    a, b = (re.sub(r"[^a-z0-9]", "", text.lower()) for text in (found, wanted))
+    return min(len(a), len(b)) >= 4 and (a.startswith(b) or b.startswith(a))
+
+
 def jlcpcb_parts(keyword: str, limit: int = 10, *, basic: bool = False, specs: bool = False) -> List[Dict[str, Any]]:
     """Search JLCPCB's catalogue for a part number or a description.
 
@@ -629,18 +656,18 @@ def jlcpcb_parts(keyword: str, limit: int = 10, *, basic: bool = False, specs: b
 
 
 def _jlcpcb_search(keyword: str) -> Dict[str, Any]:
-    """Return JLCPCB's best match for *keyword*, or ``{"found": False}``.
+    """Return the part with the number *keyword* from JLCPCB, or ``{"found": False}``.
 
-    The part with exactly this number wins over the first one listed.
+    JLCPCB always lists something.  When nothing has exactly this number, the
+    same part in another package or on another reel is taken.
     """
     parts = jlcpcb_parts(keyword)
-    if not parts:
-        return {"found": False}
-    exact = (
+    exact = next((
         part for part in parts
         if part["lcsc_pn"].upper() == keyword.strip().upper() or same_part_number(part["mpn"], keyword)
-    )
-    return {"found": True, **next(exact, parts[0])}
+    ), None)
+    part = exact or next((part for part in parts if _may_be(part["mpn"], keyword)), None)
+    return {"found": True, **part} if part else {"found": False}
 
 
 # ---------------------------------------------------------------------------
@@ -654,6 +681,7 @@ def import_by_part(
     lcsc: str = "",
     output_dir: str | Path | None = None,
     on_progress: Callable[[str], None] | None = None,
+    partners: bool = True,
 ) -> ImportResult:
     """Import a component by MPN, supplier PN, or LCSC number.
 
@@ -673,10 +701,14 @@ def import_by_part(
         LCSC / EasyEDA part number (e.g. ``"C14663"``).
     output_dir:
         Temporary directory for output files (managed by caller).
+    partners:
+        Also ask who else has a symbol and footprint, and Digi-Key for its
+        part number.  That takes some seconds more.
 
     Returns
     -------
     ImportResult
+        Without success when nobody knows the part.
     """
     mpn = (mpn or "").strip()
     spn = (spn or "").strip()
@@ -689,6 +721,8 @@ def import_by_part(
         if on_progress:
             try:
                 on_progress(msg)
+            except Cancelled:
+                raise
             except Exception:
                 pass
 
@@ -756,6 +790,10 @@ def import_by_part(
     elif jlcpcb_data.get("found") and jlcpcb_data.get("lcsc_pn") and not lcsc_pn:
         lcsc_pn = jlcpcb_data["lcsc_pn"]
 
+    # JLCPCB has the datasheet of nearly every part that it sells
+    if lcsc_pn and not jlcpcb_data.get("found") and not octopart_data.get("datasheet"):
+        jlcpcb_data = _jlcpcb_search(lcsc_pn)
+
     # --- Step 3: Import via EasyEDA if we have an LCSC number ---
     easyeda_result: Optional[ImportResult] = None
     if lcsc_pn:
@@ -817,7 +855,8 @@ def import_by_part(
     ) if not _octo_dkpn else ""
 
     # --- Run independent lookups concurrently ---
-    _progress("Fetching CAD sources…")
+    if partners:
+        _progress("Fetching CAD sources…")
     _fut_cad: concurrent.futures.Future | None = None
     _fut_ul: concurrent.futures.Future | None = None
     _fut_dk: concurrent.futures.Future | None = None
@@ -825,11 +864,11 @@ def import_by_part(
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=3, thread_name_prefix="part_lookup",
     ) as pool:
-        if _octo_mfr and _octo_mpn_resolved:
+        if partners and _octo_mfr and _octo_mpn_resolved:
             _fut_cad = pool.submit(_octopart_cad_models, _octo_mfr, _octo_mpn_resolved, _octo_slug)
-        if _ul_mpn:
+        if partners and _ul_mpn:
             _fut_ul = pool.submit(_ultralibrarian_search, _ul_mpn)
-        if _dk_mpn:
+        if partners and _dk_mpn:
             _fut_dk = pool.submit(_digikey_search, _dk_mpn)
 
     # Collect results
@@ -853,6 +892,18 @@ def import_by_part(
             dk_scrape_result = _fut_dk.result()
         except Exception as exc:
             warnings.append(f"DigiKey scrape failed: {exc}")
+
+    easyeda_has_it = easyeda_result is not None and easyeda_result.success
+    if not (octopart_data.get("found") or jlcpcb_data.get("found") or easyeda_has_it):
+        wanted = mpn or spn or lcsc
+        return ImportResult(
+            success=False, warnings=warnings, cad_sources=cad_sources, octopart_url=octopart_url,
+            error=f"No part with the number {wanted} was found at Octopart, JLCPCB or EasyEDA. Check the number, and that "
+            "this computer is online.",
+        )
+    listed = octopart_data.get("mpn") or jlcpcb_data.get("mpn") or ""
+    if mpn and listed and not same_part_number(listed, mpn):
+        warnings.append(f"There is no part with exactly the number {mpn}. This is {listed}.")
 
     if cad_sources and not easyeda_has_data:
         warnings.append(

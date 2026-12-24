@@ -22,6 +22,7 @@ Typical usage::
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import re
@@ -32,6 +33,9 @@ from typing import Dict, List, Optional
 
 from .sexpr import parse, SExpr
 from ._helpers import _find, _find_all
+
+#: ``${KIPRJMOD}``, or ``$(KIPRJMOD)`` in older files.
+_VARIABLE = re.compile(r"\$[{(](\w+)[})]")
 
 # ---------------------------------------------------------------------------
 # Module-local helper utilities
@@ -177,6 +181,11 @@ class LibraryEntry:
     options: str = ""
     description: str = ""
 
+    def expanded(self, env: Optional[Dict[str, str]] = None) -> str:
+        """Return *uri* with every KiCad variable that is known replaced by its folder."""
+        folders = {**_default_env(), **user_variables(), **(env or {})}
+        return _VARIABLE.sub(lambda variable: folders.get(variable[1], variable[0]), self.uri)
+
     def resolved_path(self, env: Optional[Dict[str, str]] = None) -> Optional[Path]:
         """Resolve *uri* to an absolute :class:`Path`.
 
@@ -189,15 +198,26 @@ class LibraryEntry:
         Returns:
             Resolved :class:`Path`, or ``None`` if resolution failed.
         """
-        uri = self.uri
-        if env:
-            for var, val in env.items():
-                uri = uri.replace(f"${{{var}}}", val)
-        # Expand remaining ${…} using _DEFAULT_ENV
-        for var, val in _default_env().items():
-            uri = uri.replace(f"${{{var}}}", val)
-        p = Path(uri)
+        p = Path(self.expanded(env))
         return p if p.exists() else None
+
+
+def user_variables() -> Dict[str, str]:
+    """Return the folders the user gave a name under Preferences > Configure Paths."""
+    settings = _kicad_config_dir() / "kicad_common.json"
+    try:
+        return dict(_read_variables(settings, settings.stat().st_mtime_ns))
+    except OSError:
+        return {}
+
+
+@lru_cache(maxsize=8)
+def _read_variables(settings: Path, _changed: int) -> Dict[str, str]:
+    try:
+        found = json.loads(settings.read_text(encoding="utf-8"))["environment"]["vars"]
+        return {name: folder for name, folder in found.items() if isinstance(folder, str) and folder}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
 
 
 @lru_cache(maxsize=1)
@@ -209,20 +229,8 @@ def _default_env() -> Dict[str, str]:
     defined in KiCad's ``kicad_common.json`` (stored under the
     ``environment.vars`` key).
     """
-    import json
-
-    env: Dict[str, str] = {}
-
     # --- Custom user variables from kicad_common.json ---
-    try:
-        common_json = _kicad_config_dir() / "kicad_common.json"
-        if common_json.is_file():
-            data = json.loads(common_json.read_text(encoding="utf-8"))
-            user_vars = data.get("environment", {}).get("vars", {})
-            if isinstance(user_vars, dict):
-                env.update(user_vars)
-    except Exception:
-        pass  # non-fatal – continue with built-in vars
+    env: Dict[str, str] = user_variables()
 
     # --- Built-in KiCad installation directories ---
     share = _kicad_install_share_dir()
@@ -239,6 +247,78 @@ def _default_env() -> Dict[str, str]:
             env[f"{prefix}_3DMODEL_DIR"] = model_dir
             env[f"{prefix}_TEMPLATE_DIR"] = template_dir
     return env
+
+
+# ---------------------------------------------------------------------------
+# 3D models
+# ---------------------------------------------------------------------------
+
+#: Files of older versions name the models of that version, and KiCad takes its own instead.
+_KICAD_MODELS = re.compile(r"KICAD\d*_3DMODEL_DIR|KISYS3DMOD")
+
+
+def find_model(
+    name: str, footprints: Optional[str | os.PathLike] = None, project_dir: Optional[str | os.PathLike] = None,
+) -> Optional[Path]:
+    """Return the file that KiCad takes for the 3D model *name* of a footprint, or ``None`` if there is none.
+
+    Args:
+        name:        As written in the footprint.
+        footprints:  The folder of the footprint's library.
+        project_dir: The project the footprint is used in.
+    """
+    folders = {**_default_env(), **user_variables()}
+    if project_dir:
+        folders["KIPRJMOD"] = str(project_dir)
+    own_models = folders.get("KICAD_3DMODEL_DIR", "")
+
+    def folder_of(variable: "re.Match[str]") -> str:
+        if _KICAD_MODELS.fullmatch(variable[1]) and variable[1] not in folders:
+            return own_models or variable[0]
+        return folders.get(variable[1]) or os.environ.get(variable[1]) or variable[0]
+
+    path = Path(_VARIABLE.sub(folder_of, name).replace("\\", "/"))
+    places = [Path()] if path.is_absolute() else [
+        Path(place) for place in (project_dir, footprints, own_models) if place
+    ]
+    return next((place / path for place in places if (place / path).is_file()), None)
+
+
+def model_is_lost(
+    name: str, footprints: Optional[str | os.PathLike] = None, project_dir: Optional[str | os.PathLike] = None,
+) -> bool:
+    """Say if KiCad finds no 3D model for *name*, see :func:`find_model`.
+
+    A model inside the footprint file, or one behind an alias of the 3D
+    viewer's search paths, is left alone.  So are KiCad's own models on a
+    computer that does not have them, which is nothing to repair in a library.
+    """
+    if name.startswith(("kicad-embed://", ":")):
+        return False
+    variable, own_models = _VARIABLE.match(name), _default_env().get("KICAD_3DMODEL_DIR")
+    if variable and _KICAD_MODELS.fullmatch(variable[1]) and not (own_models and Path(own_models).is_dir()):
+        return False
+    return find_model(name, footprints, project_dir) is None
+
+
+def model_in_library(name: str, footprints: str | os.PathLike) -> str:
+    """Return where in the library the 3D model *name* is, although KiCad does not find it, or ``""``.
+
+    KiAssist once wrote ``${FOOTPRINTLIB_DIR}/3dmodels/X.step``, a variable that
+    KiCad does not have.  Other programs name the folder they were run in.
+    """
+    library = Path(footprints)
+    path = Path(re.sub(r"^\$\{[^}]*\}/?", "", name.replace("\\", "/")))
+    folders = [] if path.is_absolute() or ".." in path.parts else [path.parent]
+    for folder in (*folders, Path("3dmodels"), Path()):
+        try:
+            files = {file.name.lower(): file.name for file in (library / folder).iterdir()}
+        except OSError:
+            continue
+        for wanted in (path.name, f"{path.stem}.step", f"{path.stem}.stp"):
+            if there := files.get(wanted.lower()):
+                return (folder / there).as_posix()
+    return ""
 
 
 # ---------------------------------------------------------------------------

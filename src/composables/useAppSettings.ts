@@ -27,6 +27,8 @@ export const FIELD_DESCRIPTIONS: Record<string, string> = {
 export interface AppSettings {
   /** Symbol field defaults (ordered list of field key + enabled) */
   fieldDefaults: FieldDefault[];
+  /** Where new parts go while a project is open: into it, or into the libraries below */
+  newPartsGo: 'project' | 'library';
   /** Default symbol library nickname (or absolute path) */
   defaultSymLib: string;
   /** Default footprint library nickname (or absolute path) */
@@ -58,6 +60,7 @@ const defaults: AppSettings = {
     { key: 'DKPN', enabled: true, description: 'Digi-Key Part Number' },
     { key: 'LCSC', enabled: true, description: 'LCSC Part Number' },
   ],
+  newPartsGo: 'project',
   defaultSymLib: '',
   defaultFpLib: '',
   defaultModelsDir: '',

@@ -370,6 +370,59 @@ export interface PartSearch {
   notes: string[];
 }
 
+/** What the design says about selected parts of one kind. */
+export interface SelectedPart {
+  references: string[];
+  value: string;
+  /** Such as "0603", if the footprint says so. */
+  size: string;
+  package: string;
+  mpn: string;
+  manufacturer: string;
+  lcsc: string;
+  /** What to search for, or nothing if the design does not say enough. */
+  search: string;
+}
+
+/** A part that was fetched to be placed.  It is not saved yet. */
+export interface LoadedPart {
+  id: string;
+  name: string;
+  /** How its references begin, such as "U". */
+  prefix: string;
+  mpn: string;
+  manufacturer: string;
+  package: string;
+  description: string;
+  datasheet: string;
+  lcsc: string;
+  has_symbol: boolean;
+  has_footprint: boolean;
+  has_model: boolean;
+  /** One for each unit. */
+  symbol_pictures: string[];
+  footprint_picture: string;
+  pins: number;
+  pads: number;
+  /** What is wrong when the pins do not fit the pads. */
+  mismatch: string;
+  warnings: string[];
+  /** Name of the project's library that it goes into, or nothing without a project. */
+  library: string;
+  already_there: boolean;
+}
+
+/** A file for KiCad's Remote Symbols panel. */
+export interface PanelAsset {
+  type: 'symbol' | 'footprint' | '3dmodel';
+  name: string;
+  compression: 'NONE';
+  /** In base64. */
+  content: string;
+}
+
+export type PlacedPart = ApiResult & { reference?: string; near?: string; draft_id?: string; where?: 'KiCad' | 'file'; warnings?: string[] };
+
 export interface BomLine {
   references: string[];
   quantity: number;
@@ -969,7 +1022,19 @@ export interface BackendApi {
   remove_requirement: (id: string) => Promise<ApiResult>;
   find_parts: (
     words: string, maxPrice: number | null, quantity: number, order: PartOrder,
-  ) => Promise<ApiResult & { parts?: PartSearch }>;
+  ) => Promise<ApiResult & { cancelled?: boolean; parts?: PartSearch }>;
+  describe_parts: (references: string[]) => Promise<ApiResult & { part?: SelectedPart | null }>;
+  load_part: (mpn: string, lcsc: string) => Promise<ApiResult & { cancelled?: boolean; part?: LoadedPart }>;
+  /** `known` are the symbols of this kind that are in the schematic already, if KiCad can be asked. */
+  get_panel_part: (partId: string, useExisting: boolean) => Promise<ApiResult & { assets?: PanelAsset[]; lib_id?: string; known?: string[] | null }>;
+  panel_saved_part: (partId: string) => Promise<ApiResult>;
+  look_for_placed: (libId: string, known: string[]) => Promise<ApiResult & { reference: string | null; busy: boolean }>;
+  save_loaded_part: (partId: string, replace: boolean, allowPinMismatch: boolean) => Promise<ApiResult & { lib_id?: string; warnings?: string[] }>;
+  place_loaded_part: (partId: string, near: string, existing: '' | 'use' | 'replace', allowPinMismatch: boolean) => Promise<PlacedPart>;
+  place_library_symbol: (libId: string, near: string) => Promise<PlacedPart>;
+  place_missing_units: (reference: string) => Promise<PlacedPart>;
+  use_part_for: (references: string[], mpn: string, manufacturer: string, lcsc: string, datasheet: string) => Promise<PlacedPart>;
+  look_at_placed: (reference: string) => Promise<ApiResult & { pins?: number; open_pins?: string[]; missing_units?: number[]; has_board?: boolean }>;
   get_bom: (boards: number, prices: boolean) => Promise<ApiResult & { bom?: Bom }>;
   save_bom: (boards: number, style: 'general' | 'jlcpcb') => Promise<ApiResult & { path?: string }>;
   check_order: () => Promise<ApiResult & { check?: OrderCheck }>;
@@ -1048,7 +1113,7 @@ export interface BackendApi {
   importer_lcsc_available: () => Promise<{ available: boolean }>;
   importer_get_sym_libraries: () => Promise<ApiResult & { libraries?: Array<{ nickname: string; uri: string }> }>;
   importer_get_fp_libraries: () => Promise<ApiResult & { libraries?: Array<{ nickname: string; uri: string }> }>;
-  importer_get_library_defaults: () => Promise<ApiResult & { sym_lib?: string; fp_lib?: string; models_dir?: string }>;
+  importer_get_library_defaults: () => Promise<ApiResult & { sym_lib?: string; fp_lib?: string; models_dir?: string; project?: string; project_library?: string }>;
   importer_browse_sym_library: () => Promise<ApiResult & { path?: string }>;
   importer_browse_fp_library: () => Promise<ApiResult & { path?: string }>;
   importer_browse_models_dir: () => Promise<ApiResult & { path?: string }>;

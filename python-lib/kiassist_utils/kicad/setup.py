@@ -91,6 +91,16 @@ def _provider_id(address: str) -> str:
     return "provider-" + hashlib.sha256(address.rstrip("/").lower().encode()).hexdigest()[:12]
 
 
+def library_prefix(remote: Dict[str, Any]) -> str:
+    """Return how the names of the libraries begin that KiCad's panel makes, by its settings *remote*.
+
+    KiCad's own choice is "remote".  As long as the panel is not set up for
+    anything, KiAssist gives them its name instead, see :func:`apply`.
+    """
+    chosen = str(remote.get("library_prefix") or "").strip() or "remote"
+    return "kiassist" if chosen == "remote" and not remote.get("providers") else chosen
+
+
 def status(panel_address: str) -> Dict[str, Any]:
     """Say what is missing before KiAssist can work in an open KiCad."""
     cli = find_kicad_cli()
@@ -136,6 +146,8 @@ def apply(panel_address: str) -> None:
         # An older address of KiAssist would only show an error.
         if entry.get("display_name_override") != "KiAssist" and entry.get("provider_id") != provider
     ]
+    if not others:
+        remote["library_prefix"] = library_prefix({**remote, "providers": []})
     remote["providers"] = [*others, {
         "provider_id": provider,
         "metadata_url": panel_address,

@@ -107,7 +107,7 @@ RULES: Dict[str, ToolRule] = {
     "project_write_memory": _write("Replace the project notes (KIASSIST.md)", "project_path"),
     "project_requirement": _write("Change the requirements: {action} {text}{requirement_id}", "project_path"),
     "part_import": _write(
-        "Import {mpn}{lcsc}{spn} into your libraries", "target_sym_lib", "target_fp_lib_dir"
+        "Import {mpn}{lcsc}{spn} into your libraries", "project_path", "target_sym_lib", "target_fp_lib_dir"
     ),
 }
 

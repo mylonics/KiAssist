@@ -53,6 +53,20 @@ def test_apply_changes_only_what_is_needed(settings):
     assert sorted(p.name for p in settings.iterdir()) == ["eeschema.json", "kicad_common.json"]
 
 
+@pytest.mark.parametrize("prefix, others, after", [
+    ("remote", False, "kiassist"), ("mine", False, "mine"), ("remote", True, "remote"),
+])
+def test_name_of_the_libraries(settings, prefix, others, after):
+    schematic = _read(settings, "eeschema.json")
+    schematic["remote_symbols"]["library_prefix"] = prefix
+    if not others:
+        schematic["remote_symbols"]["providers"].pop(0)
+    (settings / "eeschema.json").write_text(json.dumps(schematic))
+    setup.apply(ADDRESS)
+    setup.apply(ADDRESS)
+    assert _read(settings, "eeschema.json")["remote_symbols"]["library_prefix"] == after
+
+
 def test_nothing_changes_while_kicad_runs(settings, monkeypatch):
     monkeypatch.setattr(setup, "kicad_is_running", lambda: True)
     before = (settings / "eeschema.json").read_bytes()

@@ -72,6 +72,9 @@ class Part:
     sheet: str = "/"
     #: KiCad's id of each unit, to select it.
     ids: Tuple[str, ...] = ()
+    #: The numbers of its units that are in the schematic, and how many it has.
+    units: Tuple[int, ...] = ()
+    unit_count: int = 1
     in_bom: bool = True
     on_board: bool = True
     dnp: bool = False
@@ -86,6 +89,11 @@ class Part:
         wanted = [_plain(name) for name in names]
         fields = {_plain(name): text for name, text in self.fields.items()}
         return next((fields[name] for name in wanted if fields.get(name)), "")
+
+    def name_of_field(self, *names: str) -> str:
+        """Return how this part writes the first of *names* that it has a field for, or ``""``."""
+        written = {_plain(name): name for name in self.fields}
+        return next((written[_plain(name)] for name in names if _plain(name) in written), "")
 
     def pin(self, name_or_number: str) -> Optional[Pin]:
         """Return the pin with this number, or else with this name."""
@@ -187,9 +195,10 @@ def circuit_of(schematic: Any) -> Circuit:
                 description=symbol.description_field.text.value, keywords=definition.keywords,
                 fields={f.name: f.text.value for f in symbol.user_fields}, sheet=symbol.path.path_human_readable or "/",
                 in_bom=not attributes.exclude_from_bill_of_materials, on_board=not attributes.exclude_from_board,
-                dnp=attributes.do_not_populate,
+                dnp=attributes.do_not_populate, unit_count=max(definition.unit_count, 1),
             )
         part.ids += (symbol.id.value,)
+        part.units += (symbol.unit,)
         known = {pin.number for pin in part.pins}
         part.pins += [
             Pin(reference, pin.number, pin.name.strip("~"), _PIN_KINDS.get(pin.electrical_type, "unspecified"), net)
