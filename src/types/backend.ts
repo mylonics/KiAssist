@@ -300,6 +300,28 @@ export type BackendEvent =
   | { type: 'usage'; stream_id: string; usage: Record<string, number>; context_window: number }
   | { type: 'log'; stream_id: string; log_id: string | null };
 
+/** A supply: what makes it and what hangs on it.  What is not `certain` is a guess. */
+export interface PowerRail {
+  net: string;
+  volts: number | null;
+  volts_from: string;
+  volts_certain: boolean;
+  feeds: { part: string; value: string; kind: string; from: string[]; from_certain: boolean; certain: boolean; why: string }[];
+  loads: { part: string; pins: string[] }[];
+  connectors: string[];
+  capacitance_text: string;
+  capacitors: string[];
+}
+
+export interface PinoutRow {
+  pin: string;
+  name: string;
+  kind: string;
+  net: string;
+  /** What is at the other end, in a few words. */
+  to: string;
+}
+
 export interface Offer {
   lcsc: string;
   mpn: string;
@@ -869,6 +891,8 @@ export interface BackendApi {
   restore_finding: (findingId: string) => Promise<ApiResult>;
   show_in_kicad: (references?: string[], nets?: string[], ids?: string[], board?: boolean | null) => Promise<ApiResult>;
   cancel_design_job: () => Promise<ApiResult>;
+  get_power_tree: () => Promise<ApiResult & { tree?: { rails: PowerRail[]; without_source: string[] }; parts?: { reference: string; value: string }[] }>;
+  get_pinout: (reference: string) => Promise<ApiResult & { pins?: PinoutRow[] }>;
   get_requirements: () => Promise<ApiResult & { requirements: { id: string; text: string }[] }>;
   remove_requirement: (id: string) => Promise<ApiResult>;
   get_bom: (boards: number, prices: boolean) => Promise<ApiResult & { bom?: Bom }>;

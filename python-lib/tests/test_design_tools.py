@@ -73,6 +73,14 @@ def test_only_changed_requirements_ask():
     assert change.access is Access.WRITE and change.summary == "Change the requirements: add At least 100 uF on +5V"
 
 
+def test_supplies_and_pins(schematic):
+    rails = {rail["net"]: rail for rail in call("design_power_tree", path=schematic)["data"]["rails"]}
+    assert rails["+5V"]["volts"] == 5 and [load["part"] for load in rails["+5V"]["loads"]] == ["U1"]
+    pins = call("design_pinout", path=schematic, reference="U1")["data"]["pins"]
+    assert {pin["pin"]: pin["net"] for pin in pins} == {"4": "GND", "8": "+5V"}
+    assert call("design_pinout", path=schematic, reference="U7")["message"] == "There is no part U7."
+
+
 def test_calculate():
     data = call("calculate", kind="divider", inputs={"vref": "0.8V", "vout": "3.3V", "total": "100k"})["data"]
     assert abs(data["results"][0]["error_percent"]) < 1
@@ -114,5 +122,5 @@ class TestOrder:
         assert "not routed" in call("order_files", path=schematic)["message"]
 
     def test_only_kicad_files(self, tmp_path):
-        for tool in ("design_bom", "order_check", "order_files", "design_compare"):
+        for tool in ("design_bom", "order_check", "order_files", "design_compare", "simulate_circuit"):
             assert call(tool, path=str(tmp_path / "notes.txt"))["status"] == "error"

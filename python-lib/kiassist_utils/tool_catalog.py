@@ -67,9 +67,10 @@ GROUPS: Dict[str, ToolGroup] = {
         ("block_list", "block_draft", "block_save"),
     ),
     "schematic_details": ToolGroup(
-        "list all symbols of a sheet, find pins by name, supply pins, quick checks without KiCad",
-        ("schematic_list_symbols", "schematic_find_pins", "schematic_get_power_pins",
-         "schematic_query", "schematic_lint"),
+        "which part makes each supply and what hangs on it, the pinout of a part, list all symbols of a sheet, "
+        "find pins by name, supply pins, quick checks without KiCad",
+        ("design_power_tree", "design_pinout", "schematic_list_symbols", "schematic_find_pins",
+         "schematic_get_power_pins", "schematic_query", "schematic_lint"),
     ),
     "board_details": ToolGroup(
         "layers, nets, all parts, tracks and vias of a board",
@@ -80,6 +81,9 @@ GROUPS: Dict[str, ToolGroup] = {
         "the parts to buy with price and stock, check a board before it is ordered, make the files for the "
         "order, what changed since an earlier version",
         ("design_bom", "order_check", "order_files", "design_compare"),
+    ),
+    "simulation": ToolGroup(
+        "simulate a small analog circuit of the schematic with SPICE", ("simulate_circuit",),
     ),
     "symbol_library": ToolGroup(
         "read, create and change symbols in .kicad_sym libraries",

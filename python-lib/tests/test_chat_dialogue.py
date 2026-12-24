@@ -128,6 +128,7 @@ class TestReasons:
         (result,) = model.results()
         assert result.is_error and "use the LM393" in result.content
 
+
     def test_comments_on_the_picture_are_part_of_it(self, api, monkeypatch, ran):  # noqa: F811
         monkeypatch.setattr(drafts, "describe_comments", lambda draft_id, comments: f"{draft_id}: {comments[0]['text']}")
         monkeypatch.setattr("kiassist_utils.main.review", lambda name, arguments: _review(name, _FakeDraft))

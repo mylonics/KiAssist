@@ -37,8 +37,6 @@ BEFORE = {
     ({("U2", "2"): ""}, ["SDA"], []),
     ({("U2", "2"): "unconnected-(U2-2)"}, [], ["U2.2 from /SDA to not connected"]),
 ])
-
-
 def test_nets_that_change_without_being_named(after, nets, surprises):
     assert _not_announced(BEFORE, {**BEFORE, **after}, nets) == surprises
 

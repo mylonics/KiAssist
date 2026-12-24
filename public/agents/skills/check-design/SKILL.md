@@ -6,7 +6,7 @@ description: Review a schematic or board for mistakes, work through ERC, DRC and
 # Check a design
 
 1. Run `design_check` for the electrical rules and the user's requirements, `schematic_run_erc` for ERC and `pcb_run_drc` for a board.
-2. Look at what the rules cannot see. For each IC, compare its pins and the parts around it with the datasheet (`datasheet_read`): supply voltages, enable and boot pins, values of the typical circuit.
+2. Look at what the rules cannot see. For each IC, compare its pins and the parts around it with the datasheet (`datasheet_read`): supply voltages, enable and boot pins, values of the typical circuit. `design_power_tree` (group `schematic_details`) shows what makes each supply and what hangs on it.
 3. Group the findings by cause. Ten errors are often one mistake. Start with errors that would make the board fail.
 4. For each group say what is wrong, where (reference and pin), how you know it (the net, or the page of the datasheet), and what you would do. Show the place with `kicad_show` when the design is open.
 5. Ask before you fix findings the user did not ask about. Some are there on purpose. Findings the user dismissed are listed with the reason; leave them alone.

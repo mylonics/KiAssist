@@ -24,8 +24,6 @@ REFERENCE = Path(__file__).parent / "fixtures" / "kicad11"
     ("10uH", 10e-6), ("300ns", 300e-9), ("LM358", None), ("DNP", None), ("", None), ("1N4148", None), ("BC547", None),
     ("2N7002", None),
 ])
-
-
 def test_parse_value(text, value):
     assert parse_value(text) == (None if value is None else pytest.approx(value))
 
@@ -46,8 +44,6 @@ def test_ratings():
     ("+3V3", 3.3), ("+3.3V", 3.3), ("/power/+5V", 5), ("VCC_1V8", 1.8), ("VDD_3.3", 3.3), ("-12V", -12), ("GND", 0),
     ("AGND", 0), ("VSS", 0), ("VCC", None), ("VBUS", None), ("/SDA", None), ("+BATT", None), ("Net-(R1-Pad1)", None),
 ])
-
-
 def test_rail_voltage(net, volts):
     assert rail_voltage(net) == volts
     assert is_ground(net) == (volts == 0)

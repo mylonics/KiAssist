@@ -126,8 +126,6 @@ def test_pinout():
     ("VR1", {}, "ic"), ("FB1", {}, "ferrite"), ("U7", {"footprint": "Connector_JST:JST_PH_2"}, "connector"),
     ("ZZ1", {}, "other"),
 ])
-
-
 def test_kinds_of_parts(reference, more, kind):
     assert kind_of(part(reference, "/A", "/B", **more)) == kind
 
@@ -136,8 +134,6 @@ def test_kinds_of_parts(reference, more, kind):
     ("4k7", 4700), ("R_10k_0402", 10_000), ("C_22u_16V_0603", 22e-6), ("R0402_10K_1%_0.0625W", 10_000), ("10UF", 10e-6),
     ("1Meg", 1e6), ("R_Small", None), ("0402", 402),
 ])
-
-
 def test_values_of_parts(text, value):
     assert value_of(part("R1", value=text)) == (None if value is None else pytest.approx(value))
     if value is None:
@@ -157,8 +153,6 @@ def test_ratings_and_sizes():
     ("/I2C_SDA_1V8", None), ("/5V_EN", None), ("/PG_3V3", None), ("GND", None),
     ("Net-(U1-3V3)", None), ("/SPEED_12V_LIMIT", None),
 ])
-
-
 def test_voltage_in_a_name(net, volts):
     assert named_voltage(net) == volts
     assert is_rail(circuit(part("R1", net, "GND")), net) == (volts is not None)

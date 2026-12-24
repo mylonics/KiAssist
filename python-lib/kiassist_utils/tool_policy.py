@@ -72,8 +72,8 @@ RULES: Dict[str, ToolRule] = {
         "kicad_status", "kicad_get_project_info", "kicad_draft", "kicad_show", "kicad_picture",
         "project_get_context", "project_read_memory",
         "library_search", "part_lookup", "web_search", "block_list", "block_draft",
-        "design_check", "design_bom", "design_compare",
-        "order_check", "datasheet_read", "calculate",
+        "design_check", "design_power_tree", "design_pinout", "design_bom", "design_compare",
+        "order_check", "simulate_circuit", "datasheet_read", "calculate",
     ),
     # Schematics and boards.  What a draft does is only known from the draft
     # itself, see _review_draft.

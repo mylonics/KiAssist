@@ -142,7 +142,7 @@ function askAssistant(text: string) {
         <KiCadInstanceSelector
           @context-questions-ready="handleContextQuestionsReady"
         />
-        <button class="settings-btn" @click="openDesign()" title="Check the design, its parts list, order files and versions">
+        <button class="settings-btn" @click="openDesign()" title="Check the design, its supplies, parts list, order files and versions">
           <span class="material-icons settings-btn-icon">fact_check</span>
           <span class="settings-btn-text">Check and order</span>
         </button>

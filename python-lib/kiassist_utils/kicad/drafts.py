@@ -438,7 +438,7 @@ class DraftStore:
                     ) from None
                 notes += editor.notes
 
-            if has_fills:
+            if has_fills or any(change.get("action") == "add_zone" for change in changes):
                 document.refill_zones(max_poll_seconds=120, poll_interval_seconds=0.05)
             new = take_snapshot(document)
             changed = compare(old, new)

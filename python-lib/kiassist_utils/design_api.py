@@ -1,4 +1,4 @@
-"""What the windows ask about the open design: checks, parts, files to order, versions.
+"""What the windows ask about the open design: checks, supplies, parts, files to order, versions.
 
 A part of :class:`~kiassist_utils.main.KiAssistAPI`, in a file of its own.  The
 work is done in :mod:`.kicad`; here it is started, stopped and put into words.
@@ -22,6 +22,7 @@ from .kicad.circuit import Circuit, read_circuit
 from .kicad.design import find_design
 from .kicad.fabrication import NotReady, PackageOptions, make_package
 from .kicad.order_check import check_for_order, same_parts
+from .kicad.power_tree import pinout, power_tree
 from .kicad.requirements_check import Requirements
 from .kicad.session import KiCadError
 from .kicad.versions import compare, list_versions
@@ -206,7 +207,25 @@ class DesignCalls:
         self._job_cancel.set()
         return {"success": True}
 
-    # ------------------------------------------------------- requirements
+    # ------------------------------------------- supplies, pins, requirements
+
+    def get_power_tree(self) -> Dict[str, Any]:
+        """Return what makes each supply and what hangs on it, and the parts whose pins can be shown."""
+        def work(path: str) -> Dict[str, Any]:
+            circuit = read_circuit(path)
+            parts = [{"reference": part.reference, "value": part.value} for part in circuit.parts.values() if len(part.pins) > 2]
+            return {"tree": power_tree(circuit).to_dict(), "parts": parts}
+
+        return self._job(work)
+
+    def get_pinout(self, reference: str) -> Dict[str, Any]:
+        def work(path: str) -> Dict[str, Any]:
+            circuit = read_circuit(path)
+            if reference not in circuit.parts:
+                raise KiCadError(f"There is no part {reference} any more.")
+            return {"pins": pinout(circuit.parts[reference], circuit)}
+
+        return self._job(work)
 
     def get_requirements(self) -> Dict[str, Any]:
         """Return what every draft is checked against."""

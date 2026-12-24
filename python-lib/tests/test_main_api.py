@@ -1145,6 +1145,19 @@ class TestReviewAndShow:
         thread.join(5)
         assert not answers[0]["success"] and answers[0]["cancelled"]
 
+    def test_supplies_pins_and_requirements(self, opened):
+        from kiassist_utils.kicad.requirements_check import Requirements
+
+        tree = opened.get_power_tree()
+        assert [rail["net"] for rail in tree["tree"]["rails"]] == ["+3V3"]
+        assert [part["reference"] for part in tree["parts"]] == ["U1"]
+        assert opened.get_pinout("U1")["pins"][0]["net"] == "/SDA"
+        assert not opened.get_pinout("U9")["success"]
+        requirements = Requirements(opened._current_project_path)
+        assert opened.get_requirements()["requirements"] == []
+        assert not opened.remove_requirement("nope")["success"]
+        assert requirements.load() == []
+
     def test_the_reviewer_stays_in_the_project(self, opened, tmp_path):
         schematic = str(tmp_path / "board.kicad_sch")
         sheet = str(tmp_path / "power.kicad_sch")

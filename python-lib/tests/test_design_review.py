@@ -72,8 +72,6 @@ def test_a_finding_that_holds():
     ({"datasheet": {"source": "U2", "page": 1, "quote": "x"}}, "could not be read"),
     ({"datasheet": {"source": "U1", "page": "three", "quote": "x"}}, "could not be read"),
 ])
-
-
 def test_a_finding_that_does_not_hold(wrong, why):
     finding, problem = proven(entry(**wrong), "ics", circuit(), page)
     assert finding is None and why in problem

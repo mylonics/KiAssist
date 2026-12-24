@@ -43,9 +43,11 @@ touch its files.
 | `checks.py` | ERC and DRC, before and after |
 | `pictures.py` | pictures with the changes marked |
 | `drafts.py`, `saved_drafts.py` | make, place, undo; placed drafts can be taken back after a restart |
+| `board_making.py`, `repeat_layout.py` | outline, mounting holes, zones; the same layout for copies of a sheet |
 | `circuit.py`, `values.py`, `kinds.py` | parts, pins and nets of a design, and what they mean |
 | `rules.py`, `requirements_check.py`, `findings.py` | electrical rules, the user's requirements, what was found and dismissed |
 | `power_tree.py`, `calculator.py` | supplies and pinouts; formulas with standard values |
+| `simulation.py`, `ngspice_worker.py` | small analog circuits in KiCad's ngspice, in a process of its own |
 | `bom.py`, `order_check.py`, `fabrication.py` | parts to buy, what stands in the way of an order, the files for it |
 | `versions.py` | what changed since a commit or since the last save |
 | `libraries.py` | lets KiCad load a library before it is saved |
@@ -75,12 +77,13 @@ the others with `load_tools`, by group. Skills are read with `load_skill`; see
 |---|---|
 | Core | `schematic_open` `schematic_search` `schematic_get_symbol` `schematic_get_nets` `schematic_run_erc` `pcb_open` `pcb_get_footprint` `pcb_run_drc` `library_search` `design_check` `datasheet_read` `calculate` `kicad_status` `kicad_draft` `kicad_place` `kicad_undo` `kicad_show` `kicad_picture` |
 | `blocks` | `block_list` `block_draft` `block_save` |
-| `schematic_details` | `schematic_list_symbols` `schematic_find_pins` `schematic_get_power_pins` `schematic_query` `schematic_lint` |
+| `schematic_details` | `design_power_tree` `design_pinout` `schematic_list_symbols` `schematic_find_pins` `schematic_get_power_pins` `schematic_query` `schematic_lint` |
 | `board_details` | `pcb_get_layer_stackup` `pcb_list_nets` `pcb_list_footprints` `pcb_list_tracks` `pcb_list_vias` |
 | `symbol_library` | `symbol_lib_…`: list, open, get, create, modify, add pin, bulk update, delete |
 | `footprint_library` | `footprint_…`: list, open, get, create, modify, add, remove and renumber pads |
 | `part_import` | `part_lookup` `part_import` |
 | `order` | `design_bom` `order_check` `order_files` `design_compare` |
+| `simulation` | `simulate_circuit` |
 | `project` | `project_requirement` `project_get_context` `project_read_memory` `project_write_memory` `project_create` `kicad_get_project_info` |
 | `web` | `web_search` |
 

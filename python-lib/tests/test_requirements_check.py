@@ -84,8 +84,6 @@ def check(kind: str, **more) -> str:
     (dict(kind="package_sizes", packages=("0603", "0805"), part="capacitors"), "not checked", "C5 has no footprint"),
     (dict(kind="package_sizes", packages=("0402", "0603")), "broken", "C1 (10uF 16V) has the size 0805"),
 ], ids=lambda value: "-".join(map(str, value.values())) if isinstance(value, dict) else None)
-
-
 def test_requirements(wanted, start, text):
     found = check(**wanted)
     assert found.startswith(f"{start}: ") and text in found and "As agreed" in found
@@ -117,8 +115,6 @@ def test_a_net_that_does_not_exist():
     (dict(kind="package_sizes", packages=("0402", "0604")), "0604 is not a chip size"),
     (dict(kind="bom_field", text=" "), "has no text"),
 ])
-
-
 def test_what_makes_no_sense_is_refused(tmp_path, more, text):
     requirement = Requirement.from_dict({"text": "As agreed", **more})
     with pytest.raises(KiCadError) as error:

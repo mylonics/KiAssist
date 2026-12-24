@@ -49,9 +49,11 @@ from .kicad.libraries import check_library
 from .kicad.order_check import check_for_order
 from .kicad.pictures import design_picture
 from .kicad.png import data_url
+from .kicad.power_tree import pinout, power_tree
 from .kicad.requirements_check import Requirement, Requirements, check_requirements
 from .kicad.rules import check_circuit
 from .kicad.session import KiCadError, running_editors
+from .kicad.simulation import simulate
 from .kicad.versions import compare
 from .kicad_parser.footprint import NEW_FOOTPRINT_FORMAT, Footprint
 from .kicad_parser.library import LibraryDiscovery
@@ -1324,7 +1326,11 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
     * move_footprint: reference, [x, y, rotation, side (front, back)].  Tracks do not follow.
     * add_track: points (each [x, y] or a pad), [layer, net, width]
     * add_via: net, x, y, [diameter, drill]
-    * add_footprint: lib_id, x, y, [rotation, side, reference].  For things like mounting holes; parts come from the schematic.
+    * add_footprint: lib_id, x, y, [rotation, side, reference].  For things like test points; parts come from the schematic.
+    * add_outline: width, height, [x, y, corner_radius, replace].  A rectangle.
+    * add_mounting_holes: [screw (M2 to M5), positions, inset].  One in each corner without positions.
+    * add_zone: net, [layers, points, clearance, min_width, solid, priority].  The whole board without points.
+    * repeat_layout: source (a sheet, e.g. ``"/Ch1/"``), [targets, dx, dy].  Other copies of that sheet get its layout.
     * remove: references and/or ids
 
     Example: a bypass capacitor next to U3::
@@ -2224,7 +2230,7 @@ def project_write_memory(project_path: str, content: str) -> Dict[str, Any]:
 
 
 # ===========================================================================
-# What a design does: rules, requirements
+# What a design does: rules, requirements, supplies
 # ===========================================================================
 
 
@@ -2292,6 +2298,75 @@ def project_requirement(
     except KiCadError as exc:
         return _err(str(exc))
     return _ok({"changed": {"id": done.id, **done.to_dict()} if done else None, "requirements": found})
+
+
+@_tool
+def design_power_tree(path: str) -> Dict[str, Any]:
+    """Show which part makes each supply, from what, and what hangs on it.
+
+    Entries with ``certain: false`` are guesses. Say so, or ask the user.
+
+    Args:
+        path: Absolute path of the project, schematic or board.
+    """
+    try:
+        return _ok(power_tree(read_circuit(path)).to_dict())
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def design_pinout(path: str, reference: str) -> Dict[str, Any]:
+    """List the pins of a part with their nets and what is at the other end.
+
+    For firmware, a connector table or a check against the datasheet.
+
+    Args:
+        path:      Absolute path of the project, schematic or board.
+        reference: The part, for example ``U1``.
+    """
+    try:
+        circuit = read_circuit(path)
+        if reference not in circuit.parts:
+            return _err(f"There is no part {reference}.")
+        return _ok({"reference": reference, "pins": pinout(circuit.parts[reference], circuit)})
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def simulate_circuit(
+    path: str, analysis: str = "op", probes: Optional[List[str]] = None, sources: Optional[Dict[str, Any]] = None,
+    time: str = "", from_hz: float = 1, to_hz: float = 10e6, leave_out: Optional[List[str]] = None,
+    ideal_opamps: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Simulate a small analog circuit of the schematic: a filter, a divider, an amplifier.
+
+    Parts without a model are named in the error; use ideal_opamps or leave_out
+    for them.  Tell the user what is in ``assumed``, ``left_out`` and
+    ``uncertain``: the result holds only with it.
+
+    Args:
+        path:         Absolute path of the project or schematic.
+        analysis:     ``op`` (steady voltages), ``transient`` (needs time) or ``ac`` (needs a source with ``AC 1``).
+        probes:       Nets to look at, or ``I(NET)`` for the current a source gives into a net.  Without, all in ``op``.
+        sources:      What feeds a net, for example ``{"/IN": "SIN(0 1 1k)"}``, ``{"/IN": "AC 1"}`` or
+                      ``{"VBAT": 3.7}``.  Supplies such as +5V are added by name.
+        time:         Length of a transient simulation, for example ``5ms``.
+        from_hz:      First frequency of ``ac``.
+        to_hz:        Last frequency of ``ac``.
+        leave_out:    Parts to simulate without.
+        ideal_opamps: Op-amps to put an ideal one in for.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
+        return _err(err)
+    try:
+        return _ok(simulate(
+            path, analysis, probes or (), sources=sources, time=time, from_hz=from_hz, to_hz=to_hz,
+            leave_out=leave_out or (), ideal_opamps=ideal_opamps or (),
+        ))
+    except KiCadError as exc:
+        return _err(str(exc))
 
 
 # ===========================================================================

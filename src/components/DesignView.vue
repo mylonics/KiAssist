@@ -1,9 +1,10 @@
 <script setup lang="ts">
-/** The design of the open project: checks, parts, orders and versions. */
+/** The design of the open project: checks, supplies, parts, orders and versions. */
 import { useDesign, type DesignTab } from '../composables/useDesign';
 import DesignCheck from './design/DesignCheck.vue';
 import DesignOrder from './design/DesignOrder.vue';
 import DesignParts from './design/DesignParts.vue';
+import DesignSupplies from './design/DesignSupplies.vue';
 import DesignVersions from './design/DesignVersions.vue';
 
 const emit = defineEmits<{ ask: [text: string] }>();
@@ -11,6 +12,7 @@ const { tab, busy, stage, error, close, stop } = useDesign();
 
 const TABS: { id: DesignTab; title: string; view: object }[] = [
   { id: 'check', title: 'Check', view: DesignCheck },
+  { id: 'supplies', title: 'Supplies and pins', view: DesignSupplies },
   { id: 'parts', title: 'Parts list', view: DesignParts },
   { id: 'order', title: 'Order', view: DesignOrder },
   { id: 'versions', title: 'Versions', view: DesignVersions },

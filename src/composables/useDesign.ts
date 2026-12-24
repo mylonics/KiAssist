@@ -1,15 +1,16 @@
 /**
- * What the design view shows: checks, parts, orders and versions of
+ * What the design view shows: checks, supplies, parts, orders and versions of
  * the open project.  Shared by its tabs, so that changing tabs loses nothing.
  */
 import { reactive, ref, shallowRef } from 'vue';
 import type {
   ApiResult, BackendApi, BackendEvent, Bom, Comparison, DesignReview, DesignVersion, OrderCheck, OrderPackage,
+  PinoutRow, PowerRail,
 } from '../types/backend';
 import { onEvent } from '../shared/backend';
 import { getApi, normalizeError } from './useApi';
 
-export type DesignTab = 'check' | 'parts' | 'order' | 'versions';
+export type DesignTab = 'check' | 'supplies' | 'parts' | 'order' | 'versions';
 
 const isOpen = ref(false);
 const tab = ref<DesignTab>('check');
@@ -19,10 +20,15 @@ const busy = ref(false);
 const stage = ref('');
 const error = ref('');
 /** The design changed after this was made. */
-const outdated = reactive({ check: false, parts: false, order: false });
+const outdated = reactive({ check: false, supplies: false, parts: false, order: false });
 
 const review = shallowRef<DesignReview | null>(null);
 const requirements = shallowRef<{ id: string; text: string }[]>([]);
+
+const rails = shallowRef<PowerRail[] | null>(null);
+const parts = shallowRef<{ reference: string; value: string }[]>([]);
+const pinoutOf = ref('');
+const pins = shallowRef<PinoutRow[]>([]);
 
 const boards = ref(5);
 const bom = shallowRef<Bom | null>(null);
@@ -71,6 +77,10 @@ async function loadCheck() {
 }
 
 function forget() {
+  rails.value = null;
+  parts.value = [];
+  pinoutOf.value = '';
+  pins.value = [];
   bom.value = null;
   savedAs.value = '';
   orderCheck.value = null;
@@ -79,7 +89,7 @@ function forget() {
   versions.value = null;
   comparison.value = null;
   error.value = '';
-  Object.assign(outdated, { check: false, parts: false, order: false });
+  Object.assign(outdated, { check: false, supplies: false, parts: false, order: false });
 }
 
 async function open(at?: DesignTab) {
@@ -106,12 +116,27 @@ function handleEvent(event: BackendEvent) {
       stage.value = event.stage;
       break;
     case 'draft': // was placed or taken back
-      Object.assign(outdated, { parts: true, order: true });
+      Object.assign(outdated, { supplies: true, parts: true, order: true });
       if (isOpen.value) void loadCheck();
       break;
   }
 }
 onEvent(handleEvent);
+
+async function loadSupplies() {
+  const found = await job(api => api.get_power_tree());
+  if (!found?.tree) return;
+  rails.value = found.tree.rails;
+  parts.value = found.parts ?? [];
+  outdated.supplies = false;
+}
+
+async function loadPins(reference: string) {
+  const found = await job(api => api.get_pinout(reference));
+  if (!found?.pins) return;
+  pinoutOf.value = reference;
+  pins.value = found.pins;
+}
 
 async function loadBom(prices: boolean) {
   const found = await job(api => api.get_bom(boards.value, prices));
@@ -157,9 +182,9 @@ async function compareWith(version: string) {
 
 export function useDesign() {
   return {
-    isOpen, tab, busy, stage, error, outdated, review, requirements, boards, bom,
+    isOpen, tab, busy, stage, error, outdated, review, requirements, rails, parts, pinoutOf, pins, boards, bom,
     savedAs, orderCheck, accepted, orderFiles, versions, comparison,
-    open, loadCheck, loadBom, saveBom, checkOrder, makeOrder, loadVersions, compareWith,
+    open, loadCheck, loadSupplies, loadPins, loadBom, saveBom, checkOrder, makeOrder, loadVersions, compareWith,
     close: () => { isOpen.value = false; },
     stop: () => attempt(api => api.cancel_design_job()),
     startCheck: (withModel: boolean) => attempt(api => api.start_review(withModel)),

@@ -77,8 +77,6 @@ def test_a_board_that_does_not_match_its_schematic():
     ("18.0000 mm", "15.0000 mm", "ok"), ("1000.0000 mm", "300.0000 mm", "ok"),
     ("2.5000 mm", "40.0000 mm", "blocker"), ("700.0000 mm", "900.0000 mm", "blocker"),
 ])
-
-
 def test_size_of_the_board(width, height, status):
     statistics = {"board": {"has_outline": True, "width": width, "height": height}}
     assert order_check._outline_item(statistics, CheckReport([], {}), LIMITS).status == status
@@ -167,8 +165,6 @@ def test_the_folder_stays_in_the_project(tmp_path):
     ('(title_block (rev "2.1"))', "2.1"), ("(title_block (rev 3))", "3"), ('(rev "${REV}")', "B"),
     ('(rev "${NO}")', ""), ("", ""),
 ])
-
-
 def test_revision(written, revision, tmp_path):
     files = {"a.kicad_pcb": written.encode()}
     settings = {"a.kicad_pro": b'{"text_variables": {"REV": "B"}}'}

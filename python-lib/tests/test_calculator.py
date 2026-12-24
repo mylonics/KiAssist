@@ -37,8 +37,6 @@ def test_series_are_those_of_the_standard():
     (4700, "E24", 4700), (4700, "E96", 4750), (9.9, "E12", 10), (0.099, "E6", 0.1), (995e3, "E96", 1e6),
     (1e-7, "E12", 1e-7),
 ])
-
-
 def test_nearest_looks_into_the_next_decade(value, series, best):
     assert nearest(value, series)[0] == pytest.approx(best)
 
@@ -111,8 +109,6 @@ def test_ratio_and_current():
     ({"vin": 5, "vout": 3.3, "total": "10k", "resistor": "1k"}, "no input resistor"),
     ({"vin": "five", "vout": 3.3, "total": "10k"}, "vin = 'five' cannot be read"),
 ])
-
-
 def test_divider_says_what_is_missing(inputs, says):
     with pytest.raises(KiCadError, match=says):
         calculate("divider", **inputs)

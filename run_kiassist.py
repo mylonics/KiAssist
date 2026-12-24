@@ -28,6 +28,12 @@ if __name__ == "__main__":
         from kiassist_utils.pdf_text import main
 
         sys.exit(main(sys.argv[2:]))
+    # So is a simulation, because ngspice cannot be stopped from outside.
+    if sys.argv[1:2] == ["--ngspice-worker"]:
+        from kiassist_utils.kicad.ngspice_worker import main as simulate
+
+        sys.exit(simulate(sys.argv[2:]))
+
     from kiassist_utils.main import main
 
     main()

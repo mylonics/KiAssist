@@ -219,6 +219,20 @@ class TestBoard:
         drafts.place(draft.id)
         assert {pad.net for pad in PCBBoard.load(board).get_footprint("C1").pads} == {"+5V", "GND"}
 
+    def test_making_a_board(self, project):
+        board, before = project / "kicad11.kicad_pcb", _content(project)
+        draft = drafts.make(str(board), [
+            {"action": "add_outline", "width": 80, "height": 60, "corner_radius": 2, "replace": True},
+            {"action": "add_mounting_holes", "screw": "M3"},
+            {"action": "add_zone", "net": "GND", "layers": ["B.Cu"]},
+        ])
+        drafts.place(draft.id)
+        text = board.read_text()
+        assert text.count("MountingHole") >= 4
+        assert "filled_polygon" in text  # a new zone is filled in the same draft
+        drafts.undo(draft.id)
+        assert _content(project) == before
+
     def test_check_compares_with_the_schematic(self, project):
         board = project / "kicad11.kicad_pcb"
         codes = {issue["code"] for issue in _call("pcb_run_drc", path=str(board))["data"]["issues"]}

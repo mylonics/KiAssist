@@ -121,6 +121,7 @@ class TestArrange:
         assert sorted(names, key=lambda name: drawing.places[name].x) == names
         assert len(drawing.symbols) == 2  # one supply and one ground for all of them
 
+
     @pytest.mark.parametrize("most_hung", [3, 99])
     def test_wire_does_not_run_over_the_pin_of_another_part(self, monkeypatch, most_hung):
         """Parts on the wires of one side must not reach down to the next wire."""
