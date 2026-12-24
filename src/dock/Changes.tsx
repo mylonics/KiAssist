@@ -46,7 +46,7 @@ export function DraftDetails({ draft }: { draft: DraftSummary }) {
   return (
     <>
       {draft.warnings.map(warning => <p key={warning} className="warning">{warning}</p>)}
-      <DraftLines title="How it was worked out" lines={draft.about} open />
+      <DraftLines title="Good to know" lines={draft.about} open />
       <DraftLines title="Hard to read" lines={draft.hard_to_read} />
       {draft.new_issues.length > 0 ? (
         <details className="more" open>

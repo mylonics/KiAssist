@@ -17,18 +17,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
-from . import saved_drafts
+from . import saved_drafts, session
 from .board_edits import SYNC, BoardEditor, sync_settings
+from .board_rules import RULE_EDITS, RuleSet, apply_rules, merged_project, read_rules
 from .changeset import (
     ChangeSet, Item, Snapshot, apply_changes, compare, is_schematic, read_items, sheet_key, still_the_same, take_snapshot,
 )
-from .checks import Issue, item_names, new_and_fixed, run_checks
+from .checks import Issue, item_names, new_and_fixed, new_and_fixed_on_board, run_checks
 from .circuit import circuit_of_files, reference_key, short_net_name
 from .design import (
-    Design, Files, editor_of, find_design, format_version, read_current, read_open, replace_files, write_copy,
+    Design, Files, editor_of, find_design, format_version, read_current, read_open, read_saved, replace_files, write_copy,
 )
 from .geometry import MM, Box, item_box
 from .pictures import Picture, board_picture, sheet_pictures
+from .placement import compare_placements, score_of
 from .legibility import check_legibility
 from .requirements_check import Requirements, check_requirements
 from .schematic_edits import EditError, PinNets, SchematicEditor, joined_nets, pin_nets
@@ -62,6 +64,8 @@ class Draft:
     issue_count: int
     #: Set when KiCad makes the change itself, from the schematic.
     sync: Any = None
+    #: The rules of the board before the change and with it, when it changes them.
+    rules: Optional[Tuple[RuleSet, RuleSet]] = None
     #: The sheets of a schematic, by their key.
     sheets: Dict[str, Sheet] = field(default_factory=dict)
     pictures: List[Picture] = field(default_factory=list)
@@ -267,6 +271,19 @@ def _plain_errors(method: Any) -> Any:
     return wrapped
 
 
+#: Board edits that put parts somewhere.
+_PLACING = {"move_footprint", "add_footprint", "repeat_layout"}
+
+
+def _what_it_does_to_the_placement(draft: Draft) -> List[str]:
+    """Compare how long the connections are and how often they cross."""
+    if not draft.design.is_board or not any(edit.get("action") in _PLACING for edit in draft.edits):
+        return []
+    name = draft.design.root.name
+    before, after = (score_of(files[name].decode("utf-8")) for files in (draft.before, draft.after))
+    return [said] if (said := compare_placements(before, after)) else []
+
+
 def _broken_requirements(draft: Draft) -> List[str]:
     """Return what the user asked for and would no longer have."""
     if draft.design.is_board:
@@ -337,11 +354,18 @@ class DraftStore:
                 source = read_current(design.partner())
                 write_copy(design.partner(), source, work)
             draft = self._work_out(design, root, changes, sync, nets)
-            draft.before, draft.source = before, source
+            draft.before, draft.source = dict(before), source
             draft.path, draft.edits = str(path), [dict(change) for change in changes]
-            draft.after = {name: (work / name).read_bytes() for name in before}
+            if design.is_board:
+                draft.after = {root.name: root.read_bytes()}
+                if draft.rules:
+                    _add_rule_files(draft, work)
+            else:
+                draft.after = read_saved(Design(root))
+                if taken := [name for name in draft.after if name not in before and (design.folder / name).exists()]:
+                    raise EditError(f"There is already a file {taken[0]} in the project. Give the sheet another file name.")
             draft.pictures = self._draw(draft, root)
-        draft.about = list(about)
+        draft.about = [*about, *_what_it_does_to_the_placement(draft)]
         self._note_format(draft)
         draft.notes += _broken_requirements(draft)
         with self._lock:
@@ -399,7 +423,8 @@ class DraftStore:
         draft = self.get(draft_id)
         with tempfile.TemporaryDirectory(prefix="kiassist-before-", ignore_cleanup_errors=True) as folder:
             root = write_copy(draft.design, draft.before, Path(folder).resolve())
-            return self._draw(draft, root)
+            # A new sheet has no picture without the change.
+            return self._draw(draft, root, {key: s for key, s in draft.sheets.items() if s.file in draft.before})
 
     def _work_out(
         self, design: Design, root: Path, changes: Sequence[Dict[str, Any]], sync: Any, only_nets: Optional[Sequence[str]],
@@ -418,6 +443,8 @@ class DraftStore:
             old_nets = _pad_nets(old) if design.is_board else pin_nets(document)
             old_issues = run_checks(document, old)
             old_marks = [] if design.is_board else check_legibility(document)
+            has_rules = design.is_board and any(change.get("action") in RULE_EDITS for change in changes)
+            old_rules = read_rules(document) if has_rules else None
 
             notes: List[str] = []
             if sync:
@@ -438,13 +465,14 @@ class DraftStore:
                     ) from None
                 notes += editor.notes
 
-            if has_fills or any(change.get("action") == "add_zone" for change in changes):
+            if has_fills or any(change.get("action") in ("add_zone", "route") for change in changes):
                 document.refill_zones(max_poll_seconds=120, poll_interval_seconds=0.05)
             new = take_snapshot(document)
             changed = compare(old, new)
             new_nets = _pad_nets(new) if design.is_board else pin_nets(document)
             nets = _different(old_nets, new_nets)
-            if not changed:
+            rules = (old_rules, new_rules) if old_rules and (new_rules := read_rules(document)) != old_rules else None
+            if not changed and not rules:
                 raise EditError("These changes leave the design as it is.")
             if only_nets is not None and (surprises := _not_announced(old_nets, new_nets, only_nets)):
                 raise EditError(
@@ -459,7 +487,9 @@ class DraftStore:
             touched = {item.id for item in (*changed.created, *(after for _, after in changed.updated))}
             marks = [] if design.is_board else new_and_fixed(old_marks, check_legibility(document, touched))[0]
             places = _places(document, new)
-            added, fixed = new_and_fixed(old_issues, issues)
+            added, fixed = (
+                new_and_fixed_on_board(old_issues, old, issues, new) if design.is_board else new_and_fixed(old_issues, issues)
+            )
             document.save()
             sheets = {
                 sheet_key(sheet): Sheet(
@@ -469,16 +499,16 @@ class DraftStore:
                 for sheet in document.iter_sheets()
             } if not design.is_board else {}
         return Draft(
-            "", design, sentences, notes, changed, nets, added, fixed, len(issues), sync, sheets,
+            "", design, sentences, notes, changed, nets, added, fixed, len(issues), sync, rules, sheets,
             places=places, hard_to_read=marks, only_nets=None if only_nets is None else [str(net) for net in only_nets],
         )
 
     @staticmethod
-    def _draw(draft: Draft, root: Path) -> List[Picture]:
+    def _draw(draft: Draft, root: Path, sheets: Optional[Dict[str, Sheet]] = None) -> List[Picture]:
         try:
             if draft.design.is_board:
-                return [board_picture(root, draft.changes)]
-            return sheet_pictures(root, draft.sheets, draft.changes)
+                return [board_picture(root, draft.changes)] if draft.changes else []
+            return sheet_pictures(root, draft.sheets if sheets is None else sheets, draft.changes)
         except (OSError, ValueError) as exc:
             logger.warning("No picture of the draft: %s", exc)
             return []
@@ -487,7 +517,7 @@ class DraftStore:
     def _note_format(draft: Draft) -> None:
         older = [
             name for name, content in _touched_files(draft).items()
-            if format_version(draft.before[name]) < format_version(content)
+            if name in draft.before and format_version(draft.before[name]) < format_version(content)
         ]
         if older:
             draft.notes.append(
@@ -505,6 +535,7 @@ class DraftStore:
                 raise KiCadError(f"Draft {draft.id} was already {'undone' if draft.state == 'undone' else 'placed'}. Make a new one.")
             editor = editor_of(draft.design)
             if editor is None:
+                _rules_can_be_written(draft)
                 replace_files(draft.design.folder, _touched_files(draft), draft.before)
                 draft.state = "files"
                 saved_drafts.save(draft)
@@ -513,7 +544,7 @@ class DraftStore:
                 )
 
             now = read_open(draft.design, editor)
-            if any(now.get(name) != draft.before[name] for name in _touched_files(draft)) or (
+            if any(now.get(name) != content for name, content in draft.before.items() if name in _touched_files(draft, rules=False)) or (
                 draft.sync and read_current(draft.design.partner()) != draft.source
             ):
                 raise KiCadError(
@@ -523,18 +554,29 @@ class DraftStore:
                 raise KiCadError(
                     "KiCad can only update the open board when the schematic is open too. Open both from KiCad's project window."
                 )
+            steps = 1
             with open_document(editor.socket, draft.design.root) as document:
                 if draft.sync:
                     with connect(editor.socket, timeout_ms=60_000) as kicad:
                         kicad.update_board_from_schematic(draft.sync)
                 else:
-                    apply_changes(document, draft.changes, f"KiAssist: {draft.summary}"[:200])
+                    if draft.rules:
+                        apply_rules(document, *draft.rules)
+                    try:
+                        steps = apply_changes(document, draft.changes, f"KiAssist: {draft.summary}"[:200])
+                    except KiCadError:
+                        if draft.rules:
+                            apply_rules(document, *reversed(draft.rules))
+                        raise
                     draft.placed = read_items(document, draft.changes)
             draft.state = "open"
             saved_drafts.save(draft)
             result = self._placed(
                 draft, "KiCad",
-                "It is in the open design as one step, not saved yet. Ctrl+Z in KiCad or kicad_undo takes it back.",
+                "It is in the open design, not saved yet. Only kicad_undo takes back the rules of a board; Ctrl+Z in "
+                "KiCad does not." if draft.rules else
+                f"It is in the open design as {'one step' if steps < 2 else f'{steps} steps'}, not saved yet. "
+                f"{'Ctrl+Z' if steps < 2 else f'{steps} times Ctrl+Z'} in KiCad or kicad_undo takes it back.",
             )
             lost = 0 if draft.sync else len(draft.changes.created) + len(draft.changes.updated) - len(draft.placed)
             if lost:
@@ -580,8 +622,9 @@ class DraftStore:
             if editor is None:
                 if draft.state != "files":
                     raise KiCadError("The design was open in KiCad when this was placed and is closed now. Open it again first.")
+                _rules_can_be_written(draft)
                 touched = _touched_files(draft)
-                replace_files(draft.design.folder, {name: draft.before[name] for name in touched}, dict(touched))
+                replace_files(draft.design.folder, {name: draft.before.get(name) for name in touched}, touched)
             else:
                 if draft.sync:
                     raise KiCadError(f"An update from the schematic can only be undone in KiCad. {by_hand}")
@@ -591,10 +634,21 @@ class DraftStore:
                         raise KiCadError(f"This removed a part from a sheet that is used more than once. {by_hand}")
                     if not still_the_same(document, draft.placed):
                         raise KiCadError(f"Some of these items were changed since. {by_hand}")
+                    if draft.rules:
+                        apply_rules(document, *reversed(draft.rules))
                     apply_changes(document, changes, f"KiAssist: undo {draft.summary}"[:200])
             draft.state = "undone"
             saved_drafts.save(draft)
             return {"undone": True, "changes": draft.sentences}
+
+
+def _rules_can_be_written(draft: Draft) -> None:
+    """Refuse to write the rules into the files while KiCad has them in memory."""
+    if draft.rules and session.has_project_open(draft.design.project):
+        raise KiCadError(
+            "The project is open in KiCad, which keeps its rules in memory and would write the other ones back. "
+            f"Open {draft.design.root.name} there as well, or close KiCad, then try again."
+        )
 
 
 def _sheet_of_file(document: Any, name: str) -> str:
@@ -604,12 +658,32 @@ def _sheet_of_file(document: Any, name: str) -> str:
     return "/"
 
 
-def _touched_files(draft: Draft) -> Files:
-    """Return the files that hold what the draft changes."""
+def _touched_files(draft: Draft, *, rules: bool = True) -> Files:
+    """Return the files that hold what the draft changes, with or without those that hold rules."""
     if draft.design.is_board:
-        return draft.after
-    names = {draft.sheets[key].file for key in draft.changes.sheets}
+        board = draft.design.root.name
+        return {
+            name: content for name, content in draft.after.items()
+            if (bool(draft.changes) if name == board else rules and content != draft.before.get(name))
+        }
+    names = {draft.sheets[key].file for key in draft.changes.sheets} | (draft.after.keys() - draft.before.keys())
     return {name: draft.after[name] for name in sorted(names)}
+
+
+def _add_rule_files(draft: Draft, work: Path) -> None:
+    """Add the files with the rules, as they are and as they will be, to those of the draft."""
+    project = draft.design.project
+    if project is None:
+        raise EditError("This board has no project, and KiCad keeps the rules of a board there. Open it in KiCad and save it first.")
+    old, new = draft.rules
+    if old.custom != new.custom:
+        rules = project.with_suffix(".kicad_dru")
+        if rules.is_file():
+            draft.before[rules.name] = rules.read_bytes()
+        draft.after[rules.name] = new.custom
+    if (old.classes, old.nets, old.patterns, old.minimums) != (new.classes, new.nets, new.patterns, new.minimums):
+        draft.before[project.name] = project.read_bytes()
+        draft.after[project.name] = merged_project(draft.before[project.name], (work / project.name).read_bytes())
 
 
 def _loses_references(document: Any, changes: ChangeSet) -> bool:

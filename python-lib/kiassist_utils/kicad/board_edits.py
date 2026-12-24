@@ -10,10 +10,12 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..cancellation import Cancelled, is_cancelled
-from .board_making import add_mounting_holes, add_outline, add_zone
+from .board_making import add_keepout, add_mounting_holes, add_outline, add_zone, fit_enclosure
+from .board_rules import RULE_EDITS, RuleEditor
 from .circuit import reference_key
 from .geometry import MM, mm
 from .repeat_layout import repeat_layout
+from .router import route
 from .schematic_edits import EditError, check_edit
 
 #: ``action: (required, optional)`` keys.
@@ -22,11 +24,15 @@ EDITS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
     "add_footprint": (("lib_id", "x", "y"), ("rotation", "side", "reference")),
     "add_track": (("points",), ("layer", "net", "width")),
     "add_via": (("net", "x", "y"), ("diameter", "drill")),
-    "add_outline": (("width", "height"), ("x", "y", "corner_radius", "replace")),
+    "add_outline": ((), ("width", "height", "x", "y", "corner_radius", "replace", "points")),
+    "fit_enclosure": (("width", "height"), ("corner_radius", "x", "y", "cutouts", "screws", "keepouts", "replace")),
     "add_mounting_holes": ((), ("screw", "positions", "inset")),
     "add_zone": (("net",), ("layers", "points", "clearance", "min_width", "solid", "priority")),
+    "add_keepout": ((), ("points", "x", "y", "width", "height", "layers", "no", "name")),
     "repeat_layout": (("source",), ("targets", "dx", "dy")),
+    "route": ((), ("nets",)),
     "remove": ((), ("references", "ids")),
+    **RULE_EDITS,
 }
 
 #: Brings a board in line with its schematic.  It has to be the only change,
@@ -44,7 +50,10 @@ class BoardEditor:
         self._board = board
         #: Things the user should know that are not errors.
         self.notes: List[str] = []
-        self._handlers: Dict[str, Callable[..., str]] = {name: getattr(self, f"_{name}") for name in EDITS}
+        rules = RuleEditor(board, self._net, self.notes)
+        self._handlers: Dict[str, Callable[..., str]] = {
+            name: getattr(rules, name) if name in RULE_EDITS else getattr(self, f"_{name}") for name in EDITS
+        }
 
     def run(self, edits: Sequence[Dict[str, Any]]) -> List[str]:
         """Make *edits* in order and return a sentence for each."""
@@ -256,6 +265,12 @@ class BoardEditor:
     def _add_outline(self, **more: Any) -> str:
         return add_outline(self._board, notes=self.notes, **more)
 
+    def _fit_enclosure(self, **more: Any) -> str:
+        return fit_enclosure(self._board, notes=self.notes, **more)
+
+    def _add_keepout(self, **more: Any) -> str:
+        return add_keepout(self._board, **more)
+
     def _add_mounting_holes(self, **more: Any) -> str:
         return add_mounting_holes(self._board, **more)
 
@@ -266,6 +281,11 @@ class BoardEditor:
 
     def _repeat_layout(self, **more: Any) -> str:
         return repeat_layout(self._board, notes=self.notes, **more)
+
+    def _route(self, nets: Sequence[str] = ()) -> str:
+        if isinstance(nets, str):
+            nets = [nets]
+        return route(self._board, self._layer, list(dict.fromkeys(self._net(net).name for net in nets)), self.notes)
 
     def _remove(self, references: Sequence[str] = (), ids: Sequence[str] = ()) -> str:
         if isinstance(references, str) or isinstance(ids, str):

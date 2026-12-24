@@ -126,6 +126,21 @@ class ChangeSet:
         items = [*self.created, *self.removed, *(after for _, after in self.updated)]
         return sorted({item.sheet for item in items})
 
+    def in_steps(self) -> List["ChangeSet"]:
+        """Return the parts of the change that KiCad can take as one commit each.
+
+        KiCad does not know a new sheet before the commit with it is finished,
+        so what is on it comes afterwards.  Nearly always there is one step.
+        """
+        new = [f"{item.sheet}/{item.id}/" for item in self.created if item.kind == "SheetSymbol"]
+        if not new:
+            return [self]
+        steps: Dict[int, List[Item]] = {}
+        for item in self.created:
+            steps.setdefault(sum(f"{item.sheet}/".startswith(sheet) for sheet in new), []).append(item)
+        first = ChangeSet(tuple(steps.pop(0, ())), self.removed, self.updated)
+        return [first, *(ChangeSet(tuple(steps[level])) for level in sorted(steps))]
+
     def inverse(self) -> "ChangeSet":
         """Return the change that takes this one back."""
         return ChangeSet(self.removed, self.created, tuple((after, before) for before, after in self.updated))
@@ -164,15 +179,38 @@ def _sendable(item: Item, *, new: bool) -> Any:
     return wrapper
 
 
-def apply_changes(document: Any, changes: ChangeSet, message: str) -> None:
-    """Make *changes* in *document* as one commit, or not at all."""
+def apply_changes(document: Any, changes: ChangeSet, message: str) -> int:
+    """Make *changes* in *document*, or nothing at all.
+
+    Returns in how many commits: as many times the user has to undo in KiCad.
+    """
+    if not changes:
+        return 0
+    done: List[ChangeSet] = []
+    steps = changes.in_steps()
+    for step in steps:
+        try:
+            _commit(document, step, message)
+        except KiCadError:
+            for earlier in reversed(done):
+                _commit(document, earlier.inverse(), f"{message} (taken back)")
+            raise
+        done.append(step)
+    return len(steps)
+
+
+def _commit(document: Any, changes: ChangeSet, message: str) -> None:
     from kipy.errors import KiCadError as KipyError
 
-    if not changes:
-        return
+    # What is on a sheet goes along with it.
+    gone = tuple(
+        f"{item.sheet}/{item.id}" for item in changes.removed if item.kind == "SheetSymbol"
+    )
     commit = document.begin_commit()
     try:
         for key in changes.sheets:
+            if any(f"{key}/".startswith(f"{sheet}/") for sheet in gone):
+                continue
             view = _sheet_view(document, key)
             removed = [item.wrapper for item in changes.removed if item.sheet == key]
             updated = [_sendable(after, new=False) for _, after in changes.updated if after.sheet == key]

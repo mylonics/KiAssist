@@ -9,8 +9,12 @@ from __future__ import annotations
 
 import re
 from statistics import median
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .enclosure import (
+    HEAD_CLEARANCE_MM, SCREW_HEADS, Outline, circle_points, cuts_of, described, draw_edge, entries, number,
+    outline_with_cuts, rounded, shown_place,
+)
 from .geometry import MM, Box, item_box, mm
 from .schematic_edits import EditError
 
@@ -58,20 +62,28 @@ def _reference(footprint: Any) -> str:
 
 
 def add_outline(
-    board: Any, width: float, height: float, x: Optional[float] = None, y: Optional[float] = None,
-    corner_radius: float = 0, replace: bool = False, notes: Optional[List[str]] = None,
+    board: Any, width: Optional[float] = None, height: Optional[float] = None, x: Optional[float] = None,
+    y: Optional[float] = None, corner_radius: float = 0, replace: bool = False, points: Sequence[Any] = (),
+    notes: Optional[List[str]] = None,
 ) -> str:
-    """Draw a rectangular board edge.
+    """Draw a board edge: a rectangle, or a polygon with *points*.
 
     Args:
-        x, y:    Its top left corner.  Without them it goes around the middle of the parts.
+        x, y:    Top left corner of a rectangle.  Without them it goes around the middle of the parts.
         replace: Remove the outline that is there, with its cutouts.
+        points:  Corners, each ``[x, y]``.
         notes:   Gets what the user should know besides the sentence returned.
     """
     from kipy.board_types import BoardRectangle
     from kipy.geometry import Vector2
     from kipy.proto.board.board_types_pb2 import BoardLayer
 
+    if points:
+        if not (width is height is x is y is None):
+            raise EditError("Give either points, or width and height.")
+        return _add_polygon(board, points, corner_radius, replace, notes)
+    if width is None or height is None:
+        raise EditError("Give width and height, or points.")
     wide, high, radius = _nm(width, "width"), _nm(height, "height"), _nm(corner_radius, "corner_radius")
     if min(wide, high) <= 0:
         raise EditError("width and height must be more than 0.")
@@ -79,23 +91,12 @@ def add_outline(
         raise EditError(f"corner_radius must be from 0 to {mm(min(wide, high) // 2):g}, half the shorter side.")
     if (x is None) != (y is None):
         raise EditError("Give both x and y of the top left corner, or neither.")
-    old = _outline_shapes(board)
-    if old and not replace:
-        box = _outline_box(old)
-        raise EditError(
-            f"The board already has an outline, {_size(box)} at {mm(box.left):g}, {mm(box.top):g}. "
-            "Use replace to draw another one instead."
-        )
-
-    parts = [(_reference(f), box) for f in board.get_footprints() if (box := item_box(f)) is not None]
+    old = _old_outline(board, replace)
     if x is not None:
         left, top = _nm(x, "x"), _nm(y, "y")
-    elif parts:
-        # Whole millimetres are easier to go on with.
-        left = round((_middle([(box.left, box.right) for _, box in parts], wide) - wide / 2) / MM) * MM
-        top = round((_middle([(box.top, box.bottom) for _, box in parts], high) - high / 2) / MM) * MM
     else:
-        left = top = 50 * MM
+        middle = _middle_of_parts(board, wide, high)
+        left, top = middle[0] - wide // 2, middle[1] - high // 2
     edge = Box(left, top, left + wide, top + high)
 
     if old:
@@ -107,14 +108,220 @@ def add_outline(
     shape.proto.shape.rectangle.corner_radius.value_nm = radius
     shape.attributes.stroke.width = round(_LINE_MM * MM)
     board.create_items(shape)
+    _note_outside(board, edge, notes)
+    rounded_ = f" with {mm(radius):g} mm round corners" if radius else ""
+    verb = "Replace the board outline by one of" if old else "Draw a board outline of"
+    return f"{verb} {_size(edge)}{rounded_} at {mm(left):g}, {mm(top):g}"
 
-    outside = sorted(name or "a part without a reference" for name, box in parts if not edge.contains(box))
+
+def _add_polygon(board: Any, points: Sequence[Any], radius: float, replace: bool, notes: Optional[List[str]]) -> str:
+    corners = _corners_from(points)
+    if _crosses_itself(corners):
+        raise EditError("The outline crosses itself. Give the points in order, along the edge.")
+    path = rounded([(mm(px), mm(py), number({"corner_radius": radius}, "corner_radius", least=0)) for px, py in corners])
+    old = _old_outline(board, replace)
+    if old:
+        board.remove_items(old)
+    draw_edge(board, Outline(path, (), ()), (0, 0), round(_LINE_MM * MM))
+    box = Box.around(corners)
+    _note_outside(board, box, notes)
+    verb = "Replace the board outline by one" if old else "Draw a board outline"
+    return f"{verb} with {len(corners)} corners in {_size(box)} at {mm(box.left):g}, {mm(box.top):g}"
+
+
+def _corners_from(points: Sequence[Any]) -> List[Tuple[int, int]]:
+    try:
+        corners = [(_nm(px, "x"), _nm(py, "y")) for px, py in points]
+    except (TypeError, ValueError):
+        raise EditError("points must be a list of [x, y] in millimetres.") from None
+    if len(set(corners)) < 3:
+        raise EditError("At least three different points are needed.")
+    return corners
+
+
+def _crosses_itself(corners: Sequence[Tuple[int, int]]) -> bool:
+    def side(a: Tuple[int, int], b: Tuple[int, int], c: Tuple[int, int]) -> int:
+        value = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        return (value > 0) - (value < 0)
+
+    lines = list(zip(corners, [*corners[1:], corners[0]]))
+    return any(
+        side(a, b, c) * side(a, b, d) < 0 and side(c, d, a) * side(c, d, b) < 0
+        for first, (a, b) in enumerate(lines) for c, d in lines[first + 1:]
+    )
+
+
+def _old_outline(board: Any, replace: bool) -> List[Any]:
+    """Return the outline to replace, or refuse when there is one that was not mentioned."""
+    old = _outline_shapes(board)
+    if old and not replace:
+        box = _outline_box(old)
+        raise EditError(
+            f"The board already has an outline, {_size(box)} at {mm(box.left):g}, {mm(box.top):g}. "
+            "Use replace to draw another one instead."
+        )
+    return old
+
+
+def _part_boxes(board: Any) -> List[Tuple[str, Box]]:
+    return [(_reference(f), box) for f in board.get_footprints() if (box := item_box(f)) is not None]
+
+
+def _middle_of_parts(board: Any, wide: int, high: int) -> Tuple[int, int]:
+    """Return where the middle of a board of this size belongs, so that its corner is at whole millimetres."""
+    parts = _part_boxes(board)
+    if not parts:
+        return 50 * MM + wide // 2, 50 * MM + high // 2
+    left = round((_middle([(box.left, box.right) for _, box in parts], wide) - wide / 2) / MM) * MM
+    top = round((_middle([(box.top, box.bottom) for _, box in parts], high) - high / 2) / MM) * MM
+    return left + wide // 2, top + high // 2
+
+
+def _note_outside(board: Any, edge: Box, notes: Optional[List[str]]) -> None:
+    outside = sorted(name or "a part without a reference" for name, box in _part_boxes(board) if not edge.contains(box))
     if outside and notes is not None:
         more = f" and {len(outside) - 20} more" if len(outside) > 20 else ""
         notes.append(f"Not completely inside the outline: {', '.join(outside[:20])}{more}.")
-    rounded = f" with {mm(radius):g} mm round corners" if radius else ""
-    verb = "Replace the board outline by one of" if old else "Draw a board outline of"
-    return f"{verb} {_size(edge)}{rounded} at {mm(left):g}, {mm(top):g}"
+
+
+def fit_enclosure(
+    board: Any, width: float, height: float, corner_radius: float = 0, x: Optional[float] = None,
+    y: Optional[float] = None, cutouts: Any = (), screws: Any = (), keepouts: Any = (), replace: bool = False,
+    notes: Optional[List[str]] = None,
+) -> str:
+    """Draw the edge of a board for an enclosure, with holes for its screws and areas to keep free.
+
+    Everything but *x* and *y* is measured from the middle of the board, x to
+    the right and y down.
+
+    Args:
+        x, y:     Where the middle of the board is on the page.  Without them it is the middle of the parts.
+        cutouts:  What the board has to leave free: bosses with x, y, diameter and [clearance], or x, y, width
+                  and height with [radius].  One at a corner or an edge becomes a notch.
+        screws:   Holes with x, y and screw, and [head], the diameter of its head.  No copper goes under a head.
+        keepouts: Areas without parts and copper: x, y, and diameter or width and height, [side, what].
+    """
+    if (x is None) != (y is None):
+        raise EditError("Give both x and y of the middle of the board, or neither.")
+    size = {"width": width, "height": height, "corner_radius": corner_radius}
+    wide, high = number(size, "width", least=1), number(size, "height", least=1)
+    radius = number(size, "corner_radius", least=0)
+    if radius > min(wide, high) / 2:
+        raise EditError(f"corner_radius must be from 0 to {min(wide, high) / 2:g}, half the shorter side.")
+    cuts = cuts_of(cutouts)
+    outline = outline_with_cuts(wide, high, radius, cuts)
+    holes = entries(screws, "screws", ("x", "y", "screw", "head"))
+    areas = entries(keepouts, "keepouts", ("x", "y", "diameter", "width", "height", "side", "what"))
+    old = _old_outline(board, replace)
+    at = (_nm(x, "x"), _nm(y, "y")) if x is not None else _middle_of_parts(board, _nm(wide, "width"), _nm(high, "height"))
+    if old:
+        board.remove_items(old)
+    draw_edge(board, outline, at, round(_LINE_MM * MM))
+    edge = Box(at[0] - _nm(wide / 2, "width"), at[1] - _nm(high / 2, "height"), at[0] + _nm(wide / 2, "width"), at[1] + _nm(high / 2, "height"))
+    _note_outside(board, edge, notes)
+
+    def absolute(px: float, py: float) -> List[float]:
+        return [mm(at[0]) + px, mm(at[1]) + py]
+
+    said = [f"{'Replace the board outline by one' if old else 'Draw a board outline'} of {wide:g} x {high:g} mm around "
+            f"{shown_place(at)}{described(outline, cuts)}"]
+    by_screw: Dict[str, List[List[float]]] = {}
+    for hole in holes:
+        by_screw.setdefault(str(hole.get("screw") or "M3"), []).append(absolute(number(hole, "x"), number(hole, "y")))
+    for screw, places in by_screw.items():
+        said.append(add_mounting_holes(board, screw, places).removeprefix("Add "))
+    for hole in holes:
+        head = number(hole, "head", SCREW_HEADS[str(hole.get("screw") or "M3")], least=0) / 2 + HEAD_CLEARANCE_MM
+        add_keepout(
+            board, points=circle_points(*absolute(number(hole, "x"), number(hole, "y")), head), layers=["F.Cu"],
+            no=("copper", "tracks", "vias"), name="screw head",
+        )
+    for area in areas:
+        side = area.get("side", "both")
+        if side not in ("front", "back", "both"):
+            raise EditError("The side of a keepout must be front, back or both.")
+        px, py = absolute(number(area, "x"), number(area, "y"))
+        layers = {"front": ["F.Cu"], "back": ["B.Cu"]}.get(side, ["F.Cu", "B.Cu"])
+        name = str(area.get("what") or "enclosure")
+        if "diameter" in area:
+            add_keepout(board, points=circle_points(px, py, number(area, "diameter", least=0.1) / 2), layers=layers, name=name)
+        else:
+            w, h = number(area, "width", least=0.1), number(area, "height", least=0.1)
+            add_keepout(board, x=px - w / 2, y=py - h / 2, width=w, height=h, layers=layers, name=name)
+    if areas:
+        said.append(f"{len(areas)} area{'s' if len(areas) > 1 else ''} to keep free")
+    if notes is not None:
+        notes.append(
+            "The height of the parts is not checked against the enclosure. Print the board in its real size and lay it "
+            "into the box before you order."
+        )
+    return ", ".join(said)
+
+
+# --------------------------------------------------------------- keepouts
+
+_KEEP_OUT = ("tracks", "vias", "copper", "pads", "footprints")
+
+
+def add_keepout(
+    board: Any, points: Sequence[Any] = (), x: Optional[float] = None, y: Optional[float] = None,
+    width: Optional[float] = None, height: Optional[float] = None, layers: Sequence[str] = (),
+    no: Sequence[str] = _KEEP_OUT, name: str = "",
+) -> str:
+    """Add an area that the design rules check keeps free.
+
+    Args:
+        points: Its corners, each ``[x, y]``.  Or a box with x, y (its top left corner), width and height.
+        layers: Copper layers, all by default.
+        no:     What must not be there: some of tracks, vias, copper (areas), pads and footprints.
+    """
+    from kipy.board_types import RuleAreaSettings, Zone
+    from kipy.proto.board.board_types_pb2 import ZoneType
+    from kipy.util.board_layer import canonical_name, is_copper_layer
+
+    if points:
+        corners = _corners_from(points)
+    elif None not in (x, y, width, height):
+        left, top, wide, high = _nm(x, "x"), _nm(y, "y"), _nm(width, "width"), _nm(height, "height")
+        if min(wide, high) <= 0:
+            raise EditError("width and height must be more than 0.")
+        corners = [(left, top), (left + wide, top), (left + wide, top + high), (left, top + high)]
+    else:
+        raise EditError("Give the points of the area, or x, y, width and height.")
+    kinds = [no] if isinstance(no, str) else list(no)
+    if not kinds or (unknown := [kind for kind in kinds if kind not in _KEEP_OUT]):
+        raise EditError(f"no must be some of {', '.join(_KEEP_OUT)}." + (f" There is no {unknown[0]!r}." if kinds else ""))
+    there = {canonical_name(layer): layer for layer in board.get_enabled_layers() if is_copper_layer(layer)}
+    names = [layers] if isinstance(layers, str) else list(layers) or list(there)
+    if missing := [one for one in names if one not in there]:
+        raise EditError(f"There is no copper layer {missing[0]!r}. Use some of {', '.join(there)}.")
+
+    settings = RuleAreaSettings()
+    for kind in _KEEP_OUT:
+        setattr(settings, f"keepout_{kind}", kind in kinds)
+    zone = Zone()
+    zone.type = ZoneType.ZT_RULE_AREA
+    zone.layers = [there[one] for one in names]
+    zone.outline = _polygon(corners)
+    zone.name = name
+    zone.rule_area_settings = settings
+    board.create_items(zone)
+    box = Box.around(corners)
+    called = f" {name}" if name else ""
+    where = "all copper layers" if len(names) == len(there) else ", ".join(names)
+    return f"Keep the area{called}, {_size(box)} at {mm(box.left):g}, {mm(box.top):g}, free of {', '.join(kinds)} on {where}"
+
+
+def _polygon(corners: Sequence[Tuple[int, int]]) -> Any:
+    from kipy.geometry import PolygonWithHoles, PolyLine, PolyLineNode
+
+    line = PolyLine()
+    for px, py in corners:
+        line.append(PolyLineNode.from_xy(px, py))
+    line.closed = True
+    polygon = PolygonWithHoles()
+    polygon.outline = line
+    return polygon
 
 
 def _middle(spans: Sequence[Tuple[int, int]], room: int) -> float:
@@ -220,18 +427,12 @@ def add_zone(
         priority:  Of two zones in one place, the higher one gets the copper.
     """
     from kipy.board_types import Zone
-    from kipy.geometry import PolygonWithHoles, PolyLine, PolyLineNode
     from kipy.proto.board.board_types_pb2 import IslandRemovalMode, ZoneConnectionStyle, ZoneType
 
     if not layers:
         raise EditError("Give at least one copper layer.")
     if points:
-        try:
-            corners = [(_nm(px, "x"), _nm(py, "y")) for px, py in points]
-        except (TypeError, ValueError):
-            raise EditError("points must be a list of [x, y] in millimetres.") from None
-        if len(set(corners)) < 3:
-            raise EditError("A zone needs at least three different points.")
+        corners = _corners_from(points)
         box = Box.around(corners)
     else:
         box = _outline_box(_outline_shapes(board))
@@ -248,16 +449,10 @@ def add_zone(
     elif not isinstance(priority, int) or priority < 0:
         raise EditError("priority must be a whole number from 0.")
 
-    line = PolyLine()
-    for px, py in corners:
-        line.append(PolyLineNode.from_xy(px, py))
-    line.closed = True
-    outline = PolygonWithHoles()
-    outline.outline = line
     zone = Zone()
     zone.type = ZoneType.ZT_COPPER
     zone.layers = list(dict.fromkeys(layers))
-    zone.outline = outline
+    zone.outline = _polygon(corners)
     zone.net = net
     zone.name = net.name.rsplit("/", 1)[-1]
     zone.priority = priority

@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import Any, Callable, Dict, List, Optional
 import webview
 
 from .api_key import ApiKeyStore
@@ -30,7 +30,7 @@ from .chat_tools import (
 from .local_llm import LocalModelManager
 from .design_api import DesignCalls
 from .kicad.design import current_file, fingerprint
-from .kicad import selection as kicad_selection, setup as kicad_setup
+from .kicad import router_install, selection as kicad_selection, setup as kicad_setup
 from .kicad.drafts import drafts
 from .kicad.session import KiCadError, running_editors
 from .recent_projects import RecentProjectsStore, validate_kicad_project_path, find_file_in_dir
@@ -57,7 +57,7 @@ from .config_keys import ConfigKeys
 from .config_store import kiassist_home, load_config, project_store, update_config
 from .events import EventHub
 from .llama_engine import EngineManager
-from . import datasheets, tool_texts
+from . import tool_texts
 from .runs import Run
 from .server import DEFAULT_PORT, LocalServer, server_key
 from .tool_catalog import (
@@ -68,7 +68,7 @@ from .tool_catalog import (
     build_tool_list,
     visible_tools,
 )
-from .tool_policy import Access, CallReview, path_problem, review
+from .tool_policy import Access, CallReview, outside_read, path_problem, review
 from .tool_runner import ToolRunner
 
 logger = logging.getLogger(__name__)
@@ -2793,8 +2793,7 @@ class KiAssistAPI(DesignCalls):
             if tc.name in CHAT_TOOLS:
                 continue
             call = review(tc.name, tc.arguments)
-            file = datasheets.outside_file(tc.arguments.get("source"), project) if tc.name == "datasheet_read" else None
-            if file:
+            if file := outside_read(tc.name, tc.arguments, project):
                 call = CallReview(tc.name, Access.READ, f"Read {file}, which is not in the project", (), each_time=True)
             if call.access is Access.READ and call.each_time:
                 if call.summary not in self._reads_allowed:
@@ -6618,6 +6617,24 @@ class KiAssistAPI(DesignCalls):
         except (KiCadError, OSError) as exc:
             return {"success": False, "error": str(exc)}
         return self.get_kicad_setup()
+
+    def get_router(self) -> Dict[str, Any]:
+        """Say if the program that routes boards is installed, and what installing it means."""
+        return {"success": True, **router_install.router_status()}
+
+    def install_router(self) -> Dict[str, Any]:
+        """Download it; the user has read what it is.  Takes a minute or two."""
+        return self._change_router(router_install.install_router)
+
+    def remove_router(self) -> Dict[str, Any]:
+        return self._change_router(router_install.remove_router)
+
+    def _change_router(self, change: Callable[[], Any]) -> Dict[str, Any]:
+        try:
+            change()
+        except (KiCadError, OSError) as exc:
+            return {**self.get_router(), "success": False, "error": str(exc)}
+        return self.get_router()
 
     def open_dock(self) -> Dict[str, Any]:
         """Show the dock in a small window that stays above KiCad."""

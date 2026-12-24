@@ -106,7 +106,7 @@ CASES = [
     ("unfed-supply", "warning",
      [chip("U1", supply="+1V8"), part("C6", "+1V8", "GND", value="100nF 16V")],
      [chip("U1", supply="+1V8"), part("C6", "+1V8", "GND", value="100nF 16V"), C5,
-      part("U2", "VIN:power_in=+5V", "GND:power_in=GND", "VOUT:power_out=+1V8")],
+      part("U2", "VIN:power_in=+5V", "GND:power_in=GND", "VOUT:power_out=+1V8"), part("TP1", "+1V8")],
      # Comes out of the chip itself, for its capacitor.
      [chip("U1", "VDDCORE:power_in=+1V8"), part("C6", "+1V8", "GND", value="100nF 16V")]),
     ("joined-supplies", "error",

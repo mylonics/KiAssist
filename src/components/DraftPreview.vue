@@ -64,7 +64,7 @@ const checkResult = computed(() => {
     <p v-if="draft.left_out.length" class="quiet">Left out: {{ draft.left_out.join('; ') }}</p>
     <p v-for="warning in draft.warnings" :key="warning" class="warning">{{ warning }}</p>
     <details v-if="draft.about?.length" open>
-      <summary>How it was worked out</summary>
+      <summary>Good to know</summary>
       <ul class="quiet"><li v-for="line in draft.about" :key="line">{{ line }}</li></ul>
     </details>
     <details v-if="draft.nets.length">

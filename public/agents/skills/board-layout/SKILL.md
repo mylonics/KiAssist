@@ -1,18 +1,28 @@
 ---
 name: board-layout
-description: Bring a schematic onto the board, place parts and add tracks and vias. Use for any change to a .kicad_pcb file.
+description: Bring a schematic onto the board, set its outline and rules, place parts and route. Use for any change to a .kicad_pcb file.
 ---
 
 # Board layout
 
 1. After a schematic change, start with a draft that only has `update_from_schematic`. New parts then lie at the corner of the page.
 2. Read positions with `pcb_open` and `pcb_get_footprint` before moving anything, and look at the board with `kicad_picture`. Coordinates are millimetres and y points down.
-3. A new board needs an outline (`add_outline`) and, if it is screwed down, holes (`add_mounting_holes`). Ask for the size if nobody said it.
-4. Place in this order: connectors and mounting holes, then the parts tied to them, then ICs, then everything around the ICs.
-5. Capacitors go next to their supply pin on the same side. The loop of a switching regulator (input capacitor, switch, diode or low side, ground) has to be as small as possible. Crystals sit next to their pins. Antennas keep the clearance of their datasheet.
-6. When a sheet is used several times, lay out one copy and give the others the same layout with `repeat_layout`. Zones and drawings are not copied.
-7. Tracks do not follow a part that moves. Say so, and remove or redraw them in the same draft.
-8. Tracks, widths and vias come from the net classes of the project. Only give a width when the current needs a wider one.
-9. A ground plane is an `add_zone` on GND. Without points it covers the whole board. Zones are filled again in every draft.
-10. Each draft runs DRC. Place it only without new errors.
-11. KiAssist does not route boards. For more than a few short tracks, leave routing to the user and say which nets need care.
+3. A new board needs an outline (`add_outline`) and, if it is screwed down, holes (`add_mounting_holes`). Ask for the size if nobody said it. For an enclosure, take the inner size, screws, bosses and areas to keep free from its drawing and use `fit_enclosure`. `board_fit_print` then makes a PDF to try it on paper.
+4. Set the rules before you place and route: `set_minimums` for the board maker, and net classes for supplies, high voltage and pairs with `set_net_class`. Work the widths out with `calculate`. `pcb_get_rules` shows what is there. A distance that no net class can say, such as creepage between two areas, is a `set_rule`.
+5. Place in this order: connectors and mounting holes, then the parts tied to them, then ICs, then everything around the ICs.
+6. Capacitors go next to their supply pin on the same side. The loop of a switching regulator (input capacitor, switch, diode or low side, ground) has to be as small as possible. Crystals sit next to their pins. Antennas keep the clearance of their datasheet, with `add_keepout`.
+7. `pcb_score_placement` says how long the connections are and where they cross. Use it to choose between two placements, not as a goal: what point 6 says comes first.
+8. When a sheet is used several times, lay out one copy and give the others the same layout with `repeat_layout`. Zones and drawings are not copied.
+9. Tracks do not follow a part that moves. Say so, and remove or redraw them in the same draft.
+10. Tracks, widths and vias come from the net classes of the project. Only give a width when the current needs a wider one.
+11. A ground plane is an `add_zone` on GND. Without points it covers the whole board. Zones are filled again in every draft.
+12. Each draft runs DRC. Place it only without new errors.
+
+## Routing
+
+If a tool is missing, load the group `board_details` with `load_tools`.
+
+1. `route` draws the connections that are missing, for the nets you name or the whole board. Make it a draft of its own, and only when the parts, the outline and the net classes are settled.
+2. The router knows distances and widths, not what a net is for. Draw first what decides if the board works, with `add_track`, or leave it to the user: the loop of a switching regulator, a crystal, an antenna feed, sense lines, USB and other fast pairs. Name these nets. Tracks that are there stay.
+3. If the draft says that the router is not installed, tell the user what it is and call `router_install`. They are asked before anything is loaded.
+4. Say which connections are still open, look at the picture, and tell the user that routed tracks need a look like any others. More room between the parts helps more than a second try.

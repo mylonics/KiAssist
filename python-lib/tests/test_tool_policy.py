@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from kiassist_utils.mcp_server import mcp
-from kiassist_utils.tool_policy import RULES, Access, path_problem, review
+from kiassist_utils.tool_policy import RULES, Access, outside_read, path_problem, review
 
 
 def test_every_tool_is_classified_and_says_so_to_clients():
@@ -18,10 +18,10 @@ def test_every_tool_is_classified_and_says_so_to_clients():
         access = RULES[tool.name].access
         assert tool.annotations.readOnlyHint is (access is Access.READ)
         assert tool.annotations.destructiveHint is (access is Access.DELETE)
-        # A changing tool must name what it changes, or it could write anywhere.
+        # A changing tool must name what it changes, or it could write anywhere.  Else the user is asked each time.
         rule = RULES[tool.name]
         if access is not Access.READ:
-            assert rule.summary and rule.paths
+            assert rule.summary and (rule.paths or rule.new_place)
             assert set(rule.paths) <= set(tool.inputSchema["properties"])
 
 
@@ -47,12 +47,35 @@ def test_names_that_sound_like_changes_are_not_reads():
          Access.WRITE, False, "Import C8734 into your libraries"),
         ("project_create", {"directory": "/d", "name": "psu"},
          Access.WRITE, True, "Create the project psu in /d"),
+        ("board_fit_print", {"path": "/p/a.kicad_pcb"}, Access.WRITE, False, "Make a PDF of the board in its real size"),
         ("made_up_tool", {"path": "/p/x"}, Access.DELETE, True, "Run made_up_tool"),
     ],
 )
 def test_review(name, arguments, access, always_ask, summary):
     call = review(name, arguments)
     assert (call.access, call.always_ask, call.summary) == (access, always_ask, summary)
+
+
+def test_programs_are_only_installed_after_a_yes():
+    call = review("router_install", {})
+    assert call.access is Access.WRITE and call.always_ask and path_problem(call, []) is None
+    for word in ("KiCadRoutingTools", "MIT", "80 MB", "GitHub"):  # what the user needs to decide
+        assert word in call.summary
+
+
+def test_what_is_read_outside_the_project(tmp_path):
+    project, firmware = tmp_path / "hardware", tmp_path / "firmware"
+    (project / "src").mkdir(parents=True)
+    firmware.mkdir()
+    (firmware / "main.c").write_text("")
+    read = lambda value: outside_read("design_firmware_pins", {"firmware": str(value)}, project)  # noqa: E731
+    assert read(project / "src") is None and read(tmp_path / "missing") is None
+    assert read(firmware) == firmware.resolve() and read(firmware / "main.c") == (firmware / "main.c").resolve()
+    (project / "link").symlink_to(firmware)
+    assert read(project / "link") == firmware.resolve()
+    assert outside_read("part_check_pins", {"datasheet": str(firmware / "main.c")}, project)
+    assert outside_read("part_check_pins", {"reference": "U1"}, project) is None
+    assert outside_read("schematic_open", {"path": str(firmware / "main.c")}, project) is None
 
 
 class TestPaths:

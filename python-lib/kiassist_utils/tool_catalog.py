@@ -73,14 +73,20 @@ GROUPS: Dict[str, ToolGroup] = {
          "schematic_get_power_pins", "schematic_query", "schematic_lint"),
     ),
     "board_details": ToolGroup(
-        "layers, nets, all parts, tracks and vias of a board",
+        "layers, nets, all parts, tracks and vias of a board, its net classes and rules, how good its parts are "
+        "placed, print it in its real size, install the router that the action route needs",
         ("pcb_get_layer_stackup", "pcb_list_nets", "pcb_list_footprints", "pcb_list_tracks",
-         "pcb_list_vias"),
+         "pcb_list_vias", "pcb_get_rules", "pcb_score_placement", "board_fit_print", "router_install"),
     ),
     "order": ToolGroup(
         "the parts to buy with price and stock, check a board before it is ordered, make the files for the "
         "order, what changed since an earlier version",
         ("design_bom", "order_check", "order_files", "design_compare"),
+    ),
+    "cross_checks": ToolGroup(
+        "compare a symbol and its footprint with the pin table of the datasheet, compare the schematic with the "
+        "pins a firmware uses, plan the first tests of a new board at the bench",
+        ("part_check_pins", "design_firmware_pins", "design_bench_plan"),
     ),
     "simulation": ToolGroup(
         "simulate a small analog circuit of the schematic with SPICE", ("simulate_circuit",),

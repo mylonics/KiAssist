@@ -124,11 +124,11 @@ def sheet_pictures(root: Path, sheets: Dict[str, Any], changes: ChangeSet) -> Li
 
     Args:
         root:   Saved schematic that has the changes in it.
-        sheets: Every sheet by its key, with its ``name`` and ``page``.
+        sheets: Every sheet by its key, with its ``name`` and ``page``.  Others are left out.
     """
     counts = Counter(item.sheet for item in (*changes.created, *changes.removed, *(a for _, a in changes.updated)))
     pictures = []
-    for key, _ in counts.most_common(_MAX_PICTURES):
+    for key, _ in Counter({key: count for key, count in counts.items() if key in sheets}).most_common(_MAX_PICTURES):
         sheet = sheets[key]
         png = _export(["sch", "export", "png", "--dpi", str(_SHEET_DPI), "--pages", sheet.page], root)
         pictures.append(_picture(sheet.name, png, _SHEET_DPI, _marks(key, changes), 15 * MM, (110 * MM, 70 * MM)))

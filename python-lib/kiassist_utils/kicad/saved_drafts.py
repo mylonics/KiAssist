@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..config_store import kiassist_home
+from .board_rules import RuleSet
 from .changeset import ChangeSet, Item
 from .checks import Issue
 from .pictures import Picture
@@ -84,6 +85,7 @@ def save(draft: Any) -> None:
         "created": [_item(item) for item in changes.created], "removed": [_item(item) for item in changes.removed],
         "updated": [[_item(before), _item(after)] for before, after in changes.updated],
         "placed": [_item(item) for item in draft.placed],
+        "rules": [rules.to_dict() for rules in draft.rules] if draft.rules else None,
         "pictures": [
             {"title": p.title, "width": p.width, "height": p.height, "view": p.view, "marks": p.marks}
             for p in draft.pictures
@@ -151,6 +153,7 @@ def load(draft_id: str) -> Optional[Any]:
             sheets={key: Sheet(*sheet) for key, sheet in saved["sheets"].items()}, pictures=pictures,
             before=files["before"], after=files["after"], placed=items(saved["placed"]),
             only_nets=saved["only_nets"], left_out=saved["left_out"], state=saved["state"],
+            rules=tuple(RuleSet.from_dict(one) for one in saved["rules"]) if saved.get("rules") else None,
         )
     except (OSError, ValueError, KeyError, TypeError, AssertionError, zipfile.BadZipFile) as exc:
         logger.warning("Draft %s could not be read: %s", draft_id, exc)

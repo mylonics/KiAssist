@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import time
+from collections import Counter
 from dataclasses import dataclass
-from typing import Any, Dict, FrozenSet, List, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Tuple
 
 from ..cancellation import Cancelled, is_cancelled
 from .changeset import Snapshot, is_schematic, sheet_key
@@ -12,6 +13,8 @@ from .geometry import mm, symbol_pins
 from .session import KiCadError
 
 _TIMEOUT_S = 180.0
+#: The finding of a DRC that two items of a net are not joined, from kiapi's DrcErrorType.
+UNCONNECTED = 1
 
 
 @dataclass(frozen=True)
@@ -142,7 +145,54 @@ def run_checks(document: Any, snapshot: Snapshot) -> List[Issue]:
     return issues
 
 
+def _nets_of(snapshot: Snapshot) -> Dict[str, str]:
+    """Return the net of every pad, track, via and zone, by id."""
+    nets: Dict[str, str] = {}
+    for item in snapshot.values():
+        if item.kind == "FootprintInstance":
+            nets.update((pad.id.value, pad.net.name) for pad in item.wrapper.definition.pads)
+        elif net := getattr(item.wrapper, "net", None):
+            nets[item.id] = net.name
+    return nets
+
+
+def _net_of(issue: Issue, nets: Dict[str, str]) -> str:
+    return next((nets[i] for i in issue.ids if nets.get(i)), "?")
+
+
+def open_connections(issues: Iterable[Issue], snapshot: Snapshot) -> "Counter[str]":
+    """Count the connections that are still to be routed, for each net."""
+    nets = _nets_of(snapshot)
+    return Counter(_net_of(issue, nets) for issue in issues if issue.key[0] == UNCONNECTED)
+
+
 def new_and_fixed(before: List[Issue], after: List[Issue]) -> Tuple[List[Issue], List[Issue]]:
     """Return the issues that an edit added, and those it solved."""
     old, new = {i.key for i in before}, {i.key for i in after}
     return [i for i in after if i.key not in old], [i for i in before if i.key not in new]
+
+
+def new_and_fixed_on_board(
+    before: List[Issue], old: Snapshot, after: List[Issue], new: Snapshot,
+) -> Tuple[List[Issue], List[Issue]]:
+    """Like :func:`new_and_fixed`, for a DRC.
+
+    KiCad names the two items that are closest to each other for a missing
+    connection.  With every track these are others, although it is the same
+    connection that is missing.  So for them only their number counts.
+    """
+    added, fixed = new_and_fixed(before, after)
+    was, now = open_connections(before, old), open_connections(after, new)
+
+    def really(issues: List[Issue], snapshot: Snapshot, more: "Counter[str]") -> List[Issue]:
+        nets, kept = _nets_of(snapshot), []
+        for issue in issues:
+            if issue.key[0] == UNCONNECTED:
+                net = _net_of(issue, nets)
+                if more[net] <= 0:
+                    continue
+                more[net] -= 1
+            kept.append(issue)
+        return kept
+
+    return really(added, new, now - was), really(fixed, old, was - now)

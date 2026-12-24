@@ -48,6 +48,7 @@ _GITIGNORE = """\
 !.gitignore
 !review.json
 !requirements_checks.json
+!part_checks.json
 !blocks/
 !blocks/*.json
 !skills/
@@ -55,11 +56,15 @@ _GITIGNORE = """\
 """
 
 
+#: What earlier versions wrote.
+_OLD_GITIGNORES = ("# KiAssist chat history and caches\n*\n", _GITIGNORE.replace("!part_checks.json\n", ""))
+
+
 def keep_private(folder: Path) -> None:
     """Keep chats and caches in *folder* out of the user's version control."""
     file = folder / ".gitignore"
     try:
-        if not file.is_file() or file.read_text(encoding="utf-8") == "# KiAssist chat history and caches\n*\n":
+        if not file.is_file() or file.read_text(encoding="utf-8") in _OLD_GITIGNORES:
             file.write_text(_GITIGNORE, encoding="utf-8")
     except OSError as exc:
         logger.warning("Could not write %s: %s", file, exc)

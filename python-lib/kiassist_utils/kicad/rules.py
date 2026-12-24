@@ -12,6 +12,7 @@ import logging
 import re
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
+from .bench import measuring_points, programming_access
 from .circuit import Circuit, Part, Pin
 from .findings import Finding, Report
 from .kinds import (
@@ -1010,6 +1011,8 @@ RULES: Tuple[Tuple[str, Rule], ...] = (
     ("USB-C sockets", usb_c_resistors),
     ("MOSFET gates", mosfet_gates),
     ("part numbers", part_numbers),
+    ("access for a programmer", programming_access),
+    ("test points", measuring_points),
 )
 
 

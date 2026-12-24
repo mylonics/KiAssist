@@ -9,7 +9,6 @@ from __future__ import annotations
 import contextlib
 import csv
 import hashlib
-import io
 import json
 import os
 import re
@@ -23,10 +22,14 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from . import session
+from ..kicad_parser.pcb import PCBBoard
+from .bench import bench_plan, sides_of
 from .bom import Bom, bill_of_materials, listed, to_csv
-from .circuit import reference_key
+from .circuit import Circuit, reference_key
 from .cli import MIN_API_VERSION, find_kicad_cli, run_kicad_cli
 from .design import Design, current_board
+from .jlcpcb import checklist, place_parts, positions_csv
+from .kinds import kind_of, poles
 from .order_check import (
     Content, Gate, GateItem, Limits, board_of, check_content, check_for_order, copper_layers, layers_of, millimetres,
     number_of, read_content, same_parts,
@@ -103,6 +106,7 @@ class _Work:
     text: str
     folder: Path
     statistics: Dict[str, Any]
+    circuit: Optional[Circuit] = None
     purposes: Dict[str, str] = field(default_factory=dict)  #: by the name of a file
     settings: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
@@ -296,7 +300,7 @@ def _make_positions(work: _Work, jlcpcb: bool, bom: Optional[Bom]) -> None:
     with path.open(encoding="utf-8", newline="") as file:
         rows = list(csv.DictReader(file))
     if jlcpcb:
-        path.write_bytes(_positions_for_jlcpcb(rows).encode("utf-8"))
+        _place_for_jlcpcb(work, path, rows, bom)
     work.purposes[name] = "Where each part goes"
     placed = {row["Ref"] for row in rows}
     needed = [reference for line in bom.lines if line.on_board for reference in line.references] if bom else []
@@ -304,14 +308,27 @@ def _make_positions(work: _Work, jlcpcb: bool, bom: Optional[Bom]) -> None:
         work.notes.append(f"In the parts list, but not in the position file, so nobody places them: {listed(lost)}.")
 
 
-def _positions_for_jlcpcb(rows: Sequence[Mapping[str, str]]) -> str:
-    out = io.StringIO()
-    writer = csv.writer(out, lineterminator="\r\n")
-    writer.writerow(["Designator", "Mid X", "Mid Y", "Layer", "Rotation"])
-    for row in rows:
-        side = "Top" if row["Side"] == "top" else "Bottom"
-        writer.writerow([row["Ref"], row["PosX"], row["PosY"], side, row["Rot"]])
-    return out.getvalue()
+def _place_for_jlcpcb(work: _Work, path: Path, rows: Sequence[Mapping[str, str]], bom: Optional[Bom]) -> None:
+    """Write the positions as JLCPCB counts them, and what to look at in its preview."""
+    numbers = {reference: line.lcsc_number for line in bom.lines for reference in line.references} if bom else {}
+    parts = work.circuit.parts.values() if work.circuit else ()
+    polarised = {part.reference for part in parts if kind_of(part) in ("diode", "led") or poles(part)}
+    placed = place_parts(rows, PCBBoard.load(work.source), numbers, polarised)
+    path.write_bytes(positions_csv(placed).encode("utf-8"))
+    work.settings.append(
+        "Positions as JLCPCB counts them: from the middle of the part, and turned by the angle between KiCad's "
+        "footprint and JLCPCB's drawing of the part, where a rule for it is known."
+    )
+    if not (parts_with_direction := [one for one in placed if one.has_direction]):
+        return
+    name = f"{work.name}_check-placement.md"
+    (work.folder / name).write_text(checklist(placed, work.name), encoding="utf-8")
+    work.purposes[name] = "What to look at in JLCPCB's placement preview"
+    unsure = [one.reference for one in parts_with_direction if one.rule is None or not one.rule.is_sure]
+    said = f"Look at {number_of(len(parts_with_direction), 'part')} in JLCPCB's placement preview before you pay, see {name}."
+    if unsure:
+        said += f" Nobody confirmed the angle there yet for these: {listed(unsure)}."
+    work.notes.append(said)
 
 
 def _make_drawings(work: _Work) -> None:
@@ -352,6 +369,16 @@ def _make_parts_list(work: _Work, bom: Optional[Bom], jlcpcb: bool) -> None:
 # --------------------------------------------------------------- the package
 
 
+def _make_bench_plan(work: _Work) -> None:
+    """Say how to test the boards when they arrive."""
+    if work.circuit is None:
+        return
+    name = f"{work.name}_first-tests.md"
+    text = bench_plan(work.circuit, sides_of(work.source)).markdown(work.name)
+    (work.folder / name).write_text(text, encoding="utf-8")
+    work.purposes[name] = "What to measure first when the boards arrive"
+
+
 def _zip_gerbers(work: _Work) -> None:
     """Pack what a board maker gets into one file."""
     name = f"{work.name}_gerbers.zip"
@@ -378,6 +405,7 @@ def _make_files(work: _Work, bom: Optional[Bom], options: PackageOptions) -> Lis
         jobs.append(lambda: _make_step(work))
     at_once(*jobs)
     _make_parts_list(work, bom, options.jlcpcb)
+    _make_bench_plan(work)
     _zip_gerbers(work)
     if options.jlcpcb:
         work.settings.append("Parts list and position file with the columns JLCPCB reads.")
@@ -495,7 +523,7 @@ def make_package(
     folder = target / f".kiassist-{uuid.uuid4().hex[:8]}"
     try:
         folder.mkdir(parents=True)
-        work = _Work(cli.path, source, content.text, folder, found.statistics)
+        work = _Work(cli.path, source, content.text, folder, found.statistics, found.circuit)
         with _same_view_settings(source):
             files = _make_files(work, bom, options)
         if source != board.root and "${VCS" in content.text:

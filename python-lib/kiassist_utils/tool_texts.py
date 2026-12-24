@@ -41,6 +41,10 @@ _RUNNING: Dict[str, str] = {
     "pcb_list_footprints": "Listing footprints",
     "pcb_list_tracks": "Listing tracks",
     "pcb_list_vias": "Listing vias",
+    "pcb_get_rules": "Reading the rules of the board",
+    "pcb_score_placement": "Rating the placement",
+    "board_fit_print": "Making the print",
+    "router_install": "Installing the router",
     "library_search": "Searching libraries",
     "kicad_status": "Looking for KiCad",
     "kicad_get_project_info": "Reading the project",
@@ -55,6 +59,9 @@ _RUNNING: Dict[str, str] = {
     "design_check": "Checking the design",
     "design_power_tree": "Following the supplies",
     "design_pinout": "Reading the pins",
+    "design_firmware_pins": "Comparing with the firmware",
+    "design_bench_plan": "Planning the first tests",
+    "part_check_pins": "Comparing the part with its datasheet",
     "design_bom": "Listing the parts to buy",
     "design_compare": "Comparing versions",
     "order_check": "Checking the board for an order",
@@ -121,6 +128,15 @@ def _datasheet(data: Mapping[str, Any]) -> str:
     return f"{data['datasheet']['title']}{named}"
 
 
+def _firmware(data: Mapping[str, Any]) -> str:
+    wrong = data["wrong"]
+    if wrong:
+        return f"{count(len(wrong), 'pin')} {'differ' if len(wrong) != 1 else 'differs'}"
+    unclear = len(data["unclear"]) + len(data["names_have_nothing_in_common"])
+    same = f"{count(len(data['same']), 'pin')} {'match' if len(data['same']) != 1 else 'matches'}"
+    return f"{same}, {unclear} unclear" if unclear else same
+
+
 def _listed(thing: str) -> Callable[[Any], str]:
     return lambda data: count(len(data), thing)
 
@@ -154,6 +170,13 @@ _DONE: Dict[str, Callable[[Any], str]] = {
     "design_check": lambda d: count(len(d["findings"]), "finding") if d["findings"] else "Nothing found",
     "design_power_tree": lambda d: count(len(d["rails"]), "supply"),
     "design_pinout": lambda d: f"{d['reference']}, {count(len(d['pins']), 'pin')}",
+    "design_firmware_pins": _firmware,
+    "design_bench_plan": lambda d: count(len(d["steps"]), "step"),
+    "part_check_pins": lambda d: f"{d['part']} {d['result']}" if d["result"] != "unclear" else f"{d['part']}: not clear yet",
+    "pcb_get_rules": lambda d: f"{len(d['net_classes'])} net class{'es' if len(d['net_classes']) != 1 else ''}, {count(len(d['rules']), 'rule')}",
+    "pcb_score_placement": lambda d: f"Score {d['score']:g}, {count(d['crossings'], 'crossing')}",
+    "board_fit_print": lambda d: ", ".join(str(file).replace("\\", "/").rsplit("/", 1)[-1] for file in d["files"]),
+    "router_install": lambda d: f"{d['name']} {d['version']} is ready",
     "design_bom": lambda d: count(d["part_count"], "part"),
     "design_compare": lambda d: "Nothing changed" if d["same"] else count(len(d["schematic"]) + len(d["board"]), "change"),
     "order_check": lambda d: d["summary"],

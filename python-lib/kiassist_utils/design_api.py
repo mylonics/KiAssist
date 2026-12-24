@@ -27,7 +27,7 @@ from .kicad.power_tree import pinout, power_tree
 from .kicad.requirements_check import Requirements
 from .kicad.session import KiCadError
 from .kicad.versions import compare, list_versions
-from .tool_policy import Access, review
+from .tool_policy import Access, outside_read, review
 
 if TYPE_CHECKING:
     from .events import EventHub
@@ -88,7 +88,7 @@ class DesignCalls:
             def look(circuit: Circuit, cancel: threading.Event, notes: str) -> ModelReview:
                 async def run_tool(name: str, arguments: Dict[str, Any]) -> Tuple[str, bool]:
                     # Nobody is there to ask, as the chat does.
-                    if name == "datasheet_read" and datasheets.outside_file(arguments.get("source"), Path(path).parent):
+                    if outside_read(name, arguments, Path(path).parent):
                         return "A review only reads files of the project.", True
                     if review(name, arguments).each_time:
                         return "A review only loads datasheets from makers and distributors.", True

@@ -266,8 +266,9 @@ def test_order_a_board(ready):
     assert names == {file.name for file in made.files} >= {
         "gerbers/ready-F_Cu.gtl", "gerbers/ready-B_Cu.gbl", "gerbers/ready-Edge_Cuts.gm1", "gerbers/ready-PTH.drl",
         "ready_gerbers.zip", "ready_positions.csv", "ready_bom.csv", "ready_assembly-front.pdf", "ready.step",
-        "manifest.json",
+        "manifest.json", "ready_first-tests.md",
     }
+    assert "Look at the board" in (made.folder / "ready_first-tests.md").read_text(encoding="utf-8")
     with zipfile.ZipFile(made.folder / "ready_gerbers.zip") as archive:
         zipped = {f"gerbers/{name}" for name in archive.namelist()}
     assert zipped == {name for name in names if name.startswith("gerbers/")}
@@ -286,6 +287,8 @@ def test_order_a_board(ready):
         rows = list(csv.reader(file))
     assert rows[0] == ["Designator", "Mid X", "Mid Y", "Layer", "Rotation"]
     assert [(row[0], row[3]) for row in rows[1:]] == [("R1", "Top"), ("R2", "Top")]
+    # Two resistors have no direction, so there is nothing to look at.
+    assert not list(again.folder.glob("*check-placement*")) and any("middle of the part" in s for s in again.settings)
     assert '"R1,R2",R_0603_1608Metric,C98220' in (again.folder / "ready_bom_jlcpcb.csv").read_text()
 
 

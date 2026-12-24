@@ -98,7 +98,9 @@ class TestCircuit:
 def git(folder: Path, *arguments: str) -> None:
     environment = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
     subprocess.run(
-        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *arguments],
+        # Without its maintenance, which goes on in the background and touches the repository later.
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "maintenance.auto=false",
+         "-c", "gc.auto=0", *arguments],
         cwd=folder, env=environment,
         check=True, capture_output=True,
     )

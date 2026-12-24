@@ -38,6 +38,8 @@ logger = logging.getLogger(__name__)
 from . import blocks, datasheets
 from .exceptions import PathValidationError
 from .kicad import editor as kicad_editor
+from .kicad.bench import plan_of
+from .kicad.board_rules import rules_of
 from .kicad.bom import read_bom
 from .kicad.calculator import calculate as run_calculation
 from .kicad.circuit import read_circuit
@@ -45,13 +47,18 @@ from .kicad.design import current_board, current_file, find_design
 from .kicad.drafts import drafts
 from .kicad.fabrication import PackageOptions, make_package
 from .kicad.findings import Dismissals
+from .kicad.firmware_pins import firmware_check
+from .kicad.fit_print import fit_print
 from .kicad.libraries import check_library
 from .kicad.order_check import check_for_order
+from .kicad.part_check import PartChecks, compare_with_datasheet, subject_of_library, subject_of_part
 from .kicad.part_search import search_parts
 from .kicad.pictures import design_picture
+from .kicad.placement import placement_of
 from .kicad.png import data_url
 from .kicad.power_tree import pinout, power_tree
 from .kicad.requirements_check import Requirement, Requirements, check_requirements
+from .kicad.router_install import install_router
 from .kicad.rules import check_circuit
 from .kicad.session import KiCadError, running_editors
 from .kicad.simulation import simulate
@@ -1295,7 +1302,8 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
     ``kicad_place`` is called with the ``draft_id`` that is returned.  Put
     everything that belongs together into one draft: it becomes one undo step.
     The result says which pins changed their net, which ERC or DRC issues are
-    new, and in ``hard_to_read`` which texts and parts lie on top of each other.
+    new, in ``hard_to_read`` which texts and parts lie on top of each other, and in
+    ``warnings`` what the user should know.
     If something is not as intended, make a corrected draft.
 
     Pins are written ``"U1.5"`` or ``"U1.SDA"``.  Lengths are in millimetres and
@@ -1319,6 +1327,11 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
     * add_no_connect: pins
     * add_wire: points (each [x, y] or a pin), [sheet]
     * add_label: text, pin or x and y, [kind (local, global, hierarchical), shape, direction, sheet]
+    * add_sheet: name, [file, near or x and y, width, height, sheet].  An empty sheet, with a file of its own.  Later
+      changes put parts on it with ``"sheet": "/NAME/"``.  Supplies reach it by themselves, other nets need a
+      hierarchical label on it and a pin.
+    * add_sheet_pins: sheet, [names, side (left, right)].  Pins for its hierarchical labels, all of them without names.
+      Connect one as ``"NAME.LABEL"``, with a net.
     * remove: references and/or ids (of wires, labels and so on)
 
     Board actions:
@@ -1328,10 +1341,24 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
     * add_track: points (each [x, y] or a pad), [layer, net, width]
     * add_via: net, x, y, [diameter, drill]
     * add_footprint: lib_id, x, y, [rotation, side, reference].  For things like test points; parts come from the schematic.
-    * add_outline: width, height, [x, y, corner_radius, replace].  A rectangle.
+    * add_outline: width, height, [x, y] or points; [corner_radius, replace]
+    * fit_enclosure: width, height, [corner_radius, x, y, cutouts, screws, keepouts, replace].  An outline for an
+      enclosure.  x and y are the middle of the board, the rest is measured from it.  ``cutouts``: objects with x, y,
+      and diameter or width and height.  ``screws``: x, y, screw, [head].  ``keepouts``: x, y, diameter or width and
+      height, [side (front, back, both), what].
     * add_mounting_holes: [screw (M2 to M5), positions, inset].  One in each corner without positions.
     * add_zone: net, [layers, points, clearance, min_width, solid, priority].  The whole board without points.
+    * add_keepout: points, or x, y, width and height; [layers, no (tracks, vias, copper, pads, footprints), name]
     * repeat_layout: source (a sheet, e.g. ``"/Ch1/"``), [targets, dx, dy].  Other copies of that sheet get its layout.
+    * route: [nets].  Draws the tracks that are missing with a separate router, everything without nets.  Tracks that
+      are there stay.  Place the parts, the outline and set the net classes first.  Takes from seconds to 15 minutes.
+    * set_net_class: name, [nets (or patterns like ``"/USB_*"``), clearance, track_width, via_diameter, via_drill,
+      diff_pair_width, diff_pair_gap]
+    * set_minimums: [board_maker (jlcpcb), clearance, track_width, via_diameter, hole, ring, edge_clearance,
+      hole_clearance, hole_to_hole].  The smallest sizes that DRC allows.
+    * set_rule: name, limits, [condition, layer, severity].  A custom rule for DRC, for example with limits
+      ``{"clearance": 6}`` and condition ``"A.NetClass == 'Mains' && B.NetClass != 'Mains'"``.
+    * remove_net_class, remove_rule: name
     * remove: references and/or ids
 
     Example: a bypass capacitor next to U3::
@@ -2406,9 +2433,166 @@ def simulate_circuit(
         return _err(str(exc))
 
 
+@_tool
+def design_firmware_pins(path: str, firmware: str, reference: str = "") -> Dict[str, Any]:
+    """Compare the pins a firmware uses with what the schematic connects to them.
+
+    Reads .ioc files of STM32CubeMX, devicetrees, sdkconfig, and pin constants in C, C++, Arduino and MicroPython
+    code.  ``wrong`` needs a change in one of the two: ask the user which one is right.  Look at ``unclear`` yourself.
+    ``not_understood`` and ``connected_but_not_in_the_firmware`` were not compared, so say that too.
+
+    Args:
+        path:      Absolute path of the project, schematic or board.
+        firmware:  Absolute path of the folder with the firmware, or of one of its files.
+        reference: The controller, if there are several, for example ``U1``.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN) or _validate_path(firmware):
+        return _err(err)
+    if not Path(firmware).expanduser().is_absolute():
+        return _err("Give the absolute path of the firmware.")
+    try:
+        return _ok(firmware_check(read_circuit(path), firmware, reference))
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def design_bench_plan(path: str) -> Dict[str, Any]:
+    """Plan the first tests of a board that was just made: what to measure where, in which order, and what is right.
+
+    The order goes from a check without power to each supply and the programming connector.  ``missing`` says where
+    there is nothing to measure on: test points can still be added before the order.  Look up what is in
+    ``open_questions``, or ask the user.  ``order_files`` writes the same plan as a file.
+
+    Args:
+        path: Absolute path of the project, schematic or board.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
+        return _err(err)
+    try:
+        return _ok(plan_of(path))
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def pcb_get_rules(path: str) -> Dict[str, Any]:
+    """Read the net classes with their nets, the smallest sizes DRC allows, and the custom rules of a board.
+
+    ``kicad_draft`` changes them with set_net_class, set_minimums and set_rule.
+
+    Args:
+        path: Absolute path of the project, schematic or board.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
+        return _err(err)
+    try:
+        design = find_design(path)
+        return _ok(rules_of(design if design.is_board else design.partner()))
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def pcb_score_placement(path: str) -> Dict[str, Any]:
+    """Say how good the parts of a board are placed for routing: length and crossings of the missing connections.
+
+    Use it to compare two placements of the same board, the lower score is better.  It knows nothing about heat,
+    noise or how the board is used.
+
+    Args:
+        path: Absolute path of the project, schematic or board.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
+        return _err(err)
+    try:
+        return _ok(placement_of(path).to_dict())
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def board_fit_print(path: str) -> Dict[str, Any]:
+    """Make a PDF of the board in its real size, to print and lay the parts and the enclosure on before it is ordered.
+
+    Args:
+        path: Absolute path of the project, schematic or board.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
+        return _err(err)
+    try:
+        return _ok(fit_print(path))
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def router_install() -> Dict[str, Any]:
+    """Download the router that the action ``route`` of ``kicad_draft`` needs: KiCadRoutingTools, free, MIT licence.
+
+    About 80 MB with a Python of its own, 270 MB on the disk, all in KiAssist's folder.  Takes a minute or two.
+    Only once ``route`` said that it is missing, and only when the user agreed.
+    """
+    try:
+        return _ok(install_router())
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
 # ===========================================================================
 # Parts, orders and versions
 # ===========================================================================
+
+
+@_tool
+def part_check_pins(
+    project_path: str, pins: List[Dict[str, str]], pages: str, reference: str = "", symbol: str = "", footprint: str = "",
+    datasheet: str = "", package: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Compare a symbol and its footprint with the pin table of the datasheet.
+
+    Read the table with ``datasheet_read`` first, and copy every row for the package that the footprint is for.  Copy
+    what the datasheet says, not what the symbol says: rows that are not on the page do not count.  Look at a picture
+    of the page when the text has the columns mixed up.  The result is kept, and ``order_check`` uses it.
+
+    Args:
+        project_path: Absolute path of the project.
+        pins:         ``{"pin": "1", "name": "VIN"}`` for each row.  Several pins in one row are ``"4, 7-9"``, the
+                      exposed pad is ``"EP"``.  Add ``symbol_name`` where the symbol has another name for the same
+                      function.
+        pages:        Where the table is, for example ``5`` or ``5-6``.
+        reference:    The part in the schematic, for example ``U1``.
+        symbol:       Without a reference: the symbol as ``LIBRARY:NAME``.
+        footprint:    Without a reference: the footprint as ``LIBRARY:NAME``.
+        datasheet:    Address, file or id of the datasheet, if it is not the one of the part.
+        package:      Measures from the drawing in mm: pitch, rows_x and rows_y (middle to middle of opposite pads),
+                      exposed_pad ``[width, height]``, and page.
+    """
+    if not reference and not symbol:
+        return _err("Give the reference of a part, or a symbol and its footprint.")
+    if not (reference or datasheet):
+        return _err("Say which datasheet.")
+    try:
+        folder = find_design(project_path).folder
+        if reference:
+            circuit = read_circuit(project_path)
+            if reference not in circuit.parts:
+                return _err(f"There is no part {reference}.")
+            subject = subject_of_part(circuit.parts[reference], folder)
+        else:
+            subject = subject_of_library(symbol, footprint, folder)
+        sheet = datasheets.find_datasheet(datasheet or reference, project_path)
+
+        def page_text(page: int) -> str:
+            return "\n".join(shown["text"] for shown in datasheets.read_pages(sheet, page)["pages"])
+
+        numbers = [shown["page"] for shown in datasheets.read_pages(sheet, pages)["pages"]]
+        found = compare_with_datasheet(subject, pins, numbers, page_text, package)
+        about = {"id": sheet.id, "title": sheet.title, "source": sheet.source}
+        PartChecks(folder).keep(subject, found, about)
+    except (KiCadError, OSError) as exc:
+        return _err(str(exc))
+    return _ok({**found, "datasheet": about})
 
 
 @_tool

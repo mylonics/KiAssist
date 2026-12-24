@@ -16,7 +16,7 @@ import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Mapping, Optional
 
 from . import session
 from .session import ENABLE_API_HINT, Editor, KiCadError, open_document
@@ -324,11 +324,11 @@ def format_version(content: bytes) -> int:
     return int(match[1]) if match else 0
 
 
-def replace_files(folder: Path, files: Files, expected: Dict[str, Optional[bytes]]) -> None:
-    """Write *files* into *folder*, all of them or none.
+def replace_files(folder: Path, files: Mapping[str, Optional[bytes]], expected: Mapping[str, Optional[bytes]]) -> None:
+    """Write *files* into *folder*, all of them or none.  One without content is deleted.
 
     Raises:
-        KiCadError: A file is not what *expected* says it is.
+        KiCadError: A file is not what *expected* says it is, or is there although it says nothing about it.
     """
     def current(name: str) -> Optional[bytes]:
         try:
@@ -337,13 +337,19 @@ def replace_files(folder: Path, files: Files, expected: Dict[str, Optional[bytes
             return None
 
     for name in files:
-        if current(name) != expected[name]:
-            raise KiCadError(f"{name} was changed in the meantime.")
+        if (there := current(name)) != expected.get(name):
+            raise KiCadError(
+                f"{name} was changed in the meantime." if expected.get(name) is not None or there is None
+                else f"There is a file {name} by now, which KiAssist does not overwrite."
+            )
     new: List[Any] = []
     done: List[str] = []
     try:
         for name, content in files.items():
+            if content is None:
+                continue
             path = folder / name
+            path.parent.mkdir(parents=True, exist_ok=True)
             fresh = path.with_name(f".{path.name}.kiassist")
             fresh.write_bytes(content)
             if path.exists():
@@ -352,10 +358,15 @@ def replace_files(folder: Path, files: Files, expected: Dict[str, Optional[bytes
         for name, fresh in new:
             os.replace(fresh, folder / name)
             done.append(name)
+        for name in (name for name, content in files.items() if content is None):
+            (folder / name).unlink(missing_ok=True)
+            done.append(name)
     except OSError as exc:
         for name in done:
-            if (old := expected[name]) is not None:
+            if (old := expected.get(name)) is not None:
                 (folder / name).write_bytes(old)
+            else:
+                (folder / name).unlink(missing_ok=True)
         raise KiCadError(f"The files could not be written, so nothing was changed: {exc}") from exc
     finally:
         for _, fresh in new:
