@@ -286,6 +286,8 @@ def test_order_a_board(ready):
         rows = list(csv.reader(file))
     assert rows[0] == ["Designator", "Mid X", "Mid Y", "Layer", "Rotation"]
     assert [(row[0], row[3]) for row in rows[1:]] == [("R1", "Top"), ("R2", "Top")]
+    # Two resistors have no direction, so there is nothing to look at.
+    assert not list(again.folder.glob("*check-placement*")) and any("middle of the part" in s for s in again.settings)
     assert '"R1,R2",R_0603_1608Metric,C98220' in (again.folder / "ready_bom_jlcpcb.csv").read_text()
 
 

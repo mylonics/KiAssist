@@ -46,6 +46,16 @@ class PCBPad:
     width: float = 0.0
     height: float = 0.0
     net: str = ""
+    #: Further points of a pad with a shape of its own, on the board.
+    outline: List[Position] = field(default_factory=list)
+
+    def corners(self) -> List[Position]:
+        """Return points around the pad, on the board."""
+        angle = math.radians(self.position.angle)
+        return [
+            _turned(self.position, x * self.width / 2, y * self.height / 2, angle)
+            for x, y in ((-1, -1), (1, -1), (1, 1), (-1, 1))
+        ] + self.outline
 
 
 @dataclass
@@ -59,6 +69,15 @@ class PCBFootprint:
     position: Position = field(default_factory=lambda: Position(0, 0))
     uuid: str = ""
     pads: List[PCBPad] = field(default_factory=list)
+    properties: Dict[str, str] = field(default_factory=dict)  #: its fields, by name
+
+    def middle(self) -> Position:
+        """Return the middle of its pads, which can be far from :attr:`position` on a connector."""
+        points = [point for pad in self.pads for point in pad.corners()]
+        if not points:
+            return self.position
+        xs, ys = [point.x for point in points], [point.y for point in points]
+        return Position(round((min(xs) + max(xs)) / 2, 6), round((min(ys) + max(ys)) / 2, 6), self.position.angle)
 
 
 @dataclass
@@ -142,7 +161,7 @@ class PCBBoard:
                 name=str(node[1]) if len(node) > 1 else "",
                 reference=properties.get("Reference", ""), value=properties.get("Value", ""),
                 layer=_text(node, "layer", default="F.Cu"), position=position, uuid=_text(node, "uuid"),
-                pads=[_pad(pad, position, net_of(pad)) for pad in _find_all(node, "pad")],
+                pads=[_pad(pad, position, net_of(pad)) for pad in _find_all(node, "pad")], properties=properties,
             ))
         for node in [*_find_all(tree, "segment"), *_find_all(tree, "arc")]:
             board.tracks.append(PCBTrack(
@@ -171,14 +190,26 @@ def _placement(node: List[SExpr]) -> Position:
     )
 
 
+def _turned(origin: Position, x: float, y: float, angle: float) -> Position:
+    """Return a point given from *origin*, turned by *angle* in radians."""
+    return Position(
+        round(origin.x + x * math.cos(angle) + y * math.sin(angle), 6),
+        round(origin.y - x * math.sin(angle) + y * math.cos(angle), 6),
+    )
+
+
 def _pad(node: List[SExpr], origin: Position, net: str) -> PCBPad:
     # The file has pads relative to their footprint, before it is turned.
     at = _point(node, "at")
-    angle = math.radians(origin.angle)
-    x = origin.x + at.x * math.cos(angle) + at.y * math.sin(angle)
-    y = origin.y - at.x * math.sin(angle) + at.y * math.cos(angle)
+    place = _turned(origin, at.x, at.y, math.radians(origin.angle))
+    shapes = _find(node, "primitives") or []
+    points = [
+        point for shape in shapes[1:] if isinstance(shape, list) and shape[:1] == ["gr_poly"]
+        for point in _find_all(_find(shape, "pts") or [], "xy") if len(point) > 2
+    ]
     parts = [str(part) for part in node[1:4] if not isinstance(part, list)] + ["", "", ""]
     return PCBPad(
-        number=parts[0], type=parts[1], shape=parts[2], position=Position(round(x, 6), round(y, 6), at.angle),
+        number=parts[0], type=parts[1], shape=parts[2], position=Position(place.x, place.y, at.angle),
         width=_number(node, "size", 1), height=_number(node, "size", 2), net=net,
+        outline=[_turned(place, float(p[1]), float(p[2]), math.radians(at.angle)) for p in points],
     )

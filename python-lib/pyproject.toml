@@ -79,3 +79,4 @@ include = ["kiassist_utils*"]
 
 [tool.setuptools.package-data]
 "kiassist_utils.blocks" = ["data/*.json"]
+"kiassist_utils.kicad" = ["data/*.csv"]
