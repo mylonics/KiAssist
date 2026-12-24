@@ -42,6 +42,7 @@ import pytest  # noqa: E402
 
 from kiassist_utils.kicad import cli, session  # noqa: E402
 from kiassist_utils.kicad.cli import MIN_API_VERSION, find_kicad_cli  # noqa: E402
+from kiassist_utils.kicad_parser import library  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -106,5 +107,6 @@ def _which_kicad(request, monkeypatch):
             pytest.skip("KiCad 11 is not installed")
         monkeypatch.setenv("KICAD_CONFIG_HOME", str(request.getfixturevalue("_kicad_settings")))
         return
+    monkeypatch.setattr(library, "stock_library_table", lambda _name: None)
     monkeypatch.setattr(cli, "shutil", types.SimpleNamespace(which=lambda _name: None))
     monkeypatch.setattr(cli, "_install_locations", lambda: [])

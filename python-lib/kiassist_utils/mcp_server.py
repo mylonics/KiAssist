@@ -17,6 +17,7 @@ In-process usage (no network overhead)::
 
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 import os
@@ -34,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 from .exceptions import PathValidationError
 from .kicad import editor as kicad_editor
-from .kicad.design import current_file
+from .kicad.design import current_board, current_file
 from .kicad.drafts import drafts
 from .kicad.libraries import check_library
 from .kicad.session import KiCadError, running_editors
@@ -1452,18 +1453,19 @@ def schematic_run_erc(path: str) -> Dict[str, Any]:
 
 @_tool
 def pcb_run_drc(path: str) -> Dict[str, Any]:
-    """Run KiCad's DRC via ``kicad-cli pcb drc``.
+    """Run KiCad's DRC on a board and compare it with its schematic.
 
-    Requires KiCad 7+ to be installed and ``kicad-cli`` on PATH.  Returns
-    a structured report with violations grouped by severity.  When the
-    tool is not available the returned report has ``available=False``.
+    Reports rule violations, connections still to be routed, and where the
+    board differs from the schematic next to it: missing or extra parts, wrong
+    footprints, nets that do not agree.  ``available`` is false when KiCad is
+    not installed.
     """
     if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pcb"})):
         return _err(err)
     from .validation import run_pcb_drc
 
     try:
-        return _ok(run_pcb_drc(current_file(path)).to_dict())
+        return _ok(run_pcb_drc(current_board(path)).to_dict())
     except Exception as exc:  # noqa: BLE001
         return _err(f"pcb_run_drc failed: {exc}")
 
@@ -1694,14 +1696,19 @@ def part_lookup(query: str) -> Dict[str, Any]:
     Returns:
         Dict with at least ``found`` (bool) and, when found,
         ``mpn``, ``manufacturer``, ``description``, ``datasheet``,
-        ``digikey_pn``, ``mouser_pn``, ``lcsc_pn``.
+        ``digikey_pn``, ``mouser_pn``, ``lcsc_pn``.  When JLCPCB
+        lists the part: ``stock`` (how many it has now, 0 means none),
+        ``price_breaks`` in US dollars and ``basic`` (no loading fee).
     """
     if not isinstance(query, str) or not query.strip():
         return _err("query must be a non-empty string.")
     try:
-        from .importer.part_lookup import lookup_part, _jlcpcb_search
+        from .importer.part_lookup import _jlcpcb_search, lookup_part, same_part_number
     except ImportError as exc:
         return _err(f"importer module unavailable: {exc}")
+
+    def availability(jlc: Dict[str, Any]) -> Dict[str, Any]:
+        return {key: jlc[key] for key in ("stock", "basic", "price_breaks") if key in jlc}
 
     q = query.strip()
     # If the query looks like an LCSC number (Cnnnn), resolve via JLCPCB
@@ -1715,7 +1722,7 @@ def part_lookup(query: str) -> Dict[str, Any]:
                 octo = lookup_part(jlc["mpn"])
                 if octo.get("found"):
                     octo["lcsc_pn"] = octo.get("lcsc_pn") or q.upper()
-                    return _ok(octo)
+                    return _ok({**octo, **availability(jlc)})
                 # Fall back to JLCPCB-only fields.
                 return _ok({
                     "found": True,
@@ -1727,9 +1734,19 @@ def part_lookup(query: str) -> Dict[str, Any]:
                     "mouser_pn": "",
                     "lcsc_pn": q.upper(),
                     "package": jlc.get("package", ""),
+                    **availability(jlc),
                 })
             return _ok({"found": False})
-        return _ok(lookup_part(q))
+        part = lookup_part(q)
+        jlc = _jlcpcb_search(part.get("mpn") or q)
+        if jlc.get("found") and same_part_number(jlc["mpn"], part.get("mpn") or q):
+            if not part.get("found"):
+                part = {
+                    "found": True, "mpn": jlc["mpn"], "manufacturer": jlc["brand"], "description": jlc["description"],
+                    "datasheet": jlc["datasheet"], "digikey_pn": "", "mouser_pn": "", "package": jlc["package"],
+                }
+            part = {**part, "lcsc_pn": jlc["lcsc_pn"], **availability(jlc)}
+        return _ok(part)
     except Exception as exc:  # noqa: BLE001
         return _err(f"part_lookup failed: {exc}")
 
@@ -1859,73 +1876,76 @@ def part_import(
 
 @_tool
 def library_search(
-    query: str,
+    query: str = "",
     kind: str = "symbol",
+    library: str = "",
     project_path: Optional[str] = None,
     limit: int = 25,
 ) -> Dict[str, Any]:
-    """Search KiCad symbol or footprint libraries by nickname / description.
+    """Find a symbol or footprint in the installed KiCad libraries.
 
-    Use this tool **before** ``kicad_draft`` to discover the
-    correct ``lib_id`` (e.g. ``"Device:R"`` or ``"Connector:USB_C"``).
-    The search is a substring match, case-insensitive, against both the
-    library nickname and its description.
+    Use this **before** ``kicad_draft``: it returns the exact ``lib_id`` to
+    place.  Best matches come first.
 
     Args:
-        query:        Substring to search for (e.g. ``"resistor"``,
-                      ``"USB"``, ``"STM32"``).  Empty string lists every
-                      library, capped at *limit*.
-        kind:         Either ``"symbol"`` (default) or ``"footprint"``.
-        project_path: Optional path to a ``.kicad_pro`` file or project
-                      directory.  When provided, project-local library
-                      tables are searched first (matches KiCad's own
-                      lookup order).
-        limit:        Maximum number of results.  Defaults to 25.
+        query:        Words from the name or the description, such as
+                      ``"LM358"``, ``"usb c receptacle"`` or ``"SOIC-8"``.
+                      Every word has to match.  Empty to list *library*, or
+                      all libraries.
+        kind:         ``"symbol"`` (default) or ``"footprint"``.
+        library:      Search only this library, such as ``"Device"``.
+        project_path: The ``.kicad_pro`` file or project folder, to also search
+                      the project's own libraries.
+        limit:        Most results to return.
 
     Returns:
-        Dict with a ``data`` list of ``{nickname, uri, description, plugin_type}``.
+        ``found`` lists the parts (``lib_id``, and for symbols the description
+        and default footprint).  ``libraries`` lists libraries whose own name
+        or description matches.
     """
-    if not isinstance(query, str):
-        return _err("query must be a string.")
+    if not isinstance(query, str) or not isinstance(library, str):
+        return _err("query and library must be strings.")
     if kind not in ("symbol", "footprint"):
         return _err(f"kind must be 'symbol' or 'footprint', got {kind!r}")
     if not isinstance(limit, int) or limit < 1:
         return _err("limit must be a positive integer.")
 
-    project_dir: Optional[str] = None
+    project_dir: Optional[Path] = None
     if project_path:
-        p = Path(project_path)
-        if p.is_file():
-            project_dir = str(p.parent)
-        elif p.is_dir():
-            project_dir = str(p)
+        path = Path(project_path)
+        project_dir = path.parent if path.is_file() else path if path.is_dir() else None
+
+    from .importer.library_index import current_index
 
     try:
-        disc = LibraryDiscovery(project_dir)
-        if kind == "symbol":
-            entries = disc.list_symbol_libraries()
-        else:
-            entries = disc.list_footprint_libraries()
+        index = current_index(project_dir)
+        discovery = index.get_discovery()
+        entries = discovery.list_symbol_libraries() if kind == "symbol" else discovery.list_footprint_libraries()
     except Exception as exc:  # noqa: BLE001
-        return _err(f"Library discovery failed: {exc}")
+        return _err(f"The libraries could not be read: {exc}")
+    if not entries:
+        return _err("No KiCad libraries were found. Is KiCad installed on this computer?")
+    if library and library not in {entry.nickname for entry in entries}:
+        close = difflib.get_close_matches(library, [entry.nickname for entry in entries], n=5)
+        return _err(f"There is no {kind} library {library!r}." + (f" Close: {', '.join(close)}." if close else ""))
 
     needle = query.strip().lower()
-    matches = []
-    for entry in entries:
-        haystack = (entry.nickname + " " + (entry.description or "")).lower()
-        if not needle or needle in haystack:
-            matches.append(
-                {
-                    "nickname": entry.nickname,
-                    "uri": entry.uri,
-                    "description": entry.description,
-                    "plugin_type": entry.plugin_type,
-                }
-            )
-        if len(matches) >= limit:
-            break
-
-    return _ok(matches)
+    if needle:
+        search = index.search_symbols if kind == "symbol" else index.search_footprints
+        found = search(needle, library_name=library or None, max_results=limit)
+    else:
+        found = index.list_library(library, kind, limit) if library else []
+    parts = []
+    for part in found:
+        row = {"lib_id": f"{part['library']}:{part['name']}"}
+        row.update({key: part[key] for key in ("description", "footprint") if part.get(key)})
+        parts.append(row)
+    libraries = [] if library else [
+        {"library": entry.nickname, "description": entry.description}
+        for entry in entries if needle in f"{entry.nickname} {entry.description or ''}".lower()
+    ]
+    # Next to the parts themselves, a few libraries are enough.
+    return _ok({"found": parts, "libraries": libraries[:5] if parts else libraries})
 
 
 @_tool

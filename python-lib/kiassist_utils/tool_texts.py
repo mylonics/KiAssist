@@ -107,7 +107,7 @@ _DONE: Dict[str, Callable[[Any], str]] = {
     "pcb_list_footprints": _listed("footprint"),
     "pcb_list_tracks": _listed("track"),
     "pcb_list_vias": _listed("via"),
-    "library_search": lambda d: f"{len(d)} found",
+    "library_search": lambda d: f"{len(d['found'] or d['libraries'])} found",
     "kicad_status": _status,
     "kicad_draft": _draft,
     "kicad_place": lambda d: "In the design",

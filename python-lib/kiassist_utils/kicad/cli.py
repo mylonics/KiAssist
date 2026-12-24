@@ -131,15 +131,52 @@ def settings_environment(version: Version) -> Dict[str, str]:
     itself for set up, and on its first start no longer offers to take over the
     settings of an older version.  So until the user has opened KiCad, it gets
     a settings folder of KiAssist's own.
+
+    The user's library tables are written later still, when the symbol or
+    footprint editor is first opened.  KiCad knows no part until then, so the
+    folder of KiAssist's own also lists the libraries KiCad comes with.
     """
     from ..kicad_parser.library import _kicad_config_dir
 
-    folder = _kicad_config_dir().parent / ".".join(map(str, version[:2]))
-    if version and (folder / "kicad_common.json").is_file():
-        return {}
     own = kiassist_home() / "kicad-settings"
+    if version:
+        name = ".".join(map(str, version[:2]))
+        user = _kicad_config_dir().parent / name
+        added = _add_library_tables(user, own / name)
+        if not added and (user / "kicad_common.json").is_file():
+            return {}
     own.mkdir(parents=True, exist_ok=True)
     return {"KICAD_CONFIG_HOME": str(own)}
+
+
+def _add_library_tables(user: Path, own: Path) -> bool:
+    """List in *own* the libraries of the user and, for a missing table, KiCad's.
+
+    Returns False when there is nothing to add to what the user has.
+    """
+    from ..kicad_parser.library import stock_library_table
+
+    names = {"sym-lib-table": "sym_lib_table", "fp-lib-table": "fp_lib_table"}
+    missing = [name for name in names if not (user / name).is_file() and stock_library_table(name)]
+    if not missing:
+        return False
+    own.mkdir(parents=True, exist_ok=True)
+    texts = {}
+    for name, tag in names.items():
+        table = stock_library_table(name) if name in missing else user / name
+        texts[name] = (
+            f'({tag}\n  (version 7)\n  (lib (name "KiCad") (type "Table") (uri "{table.as_posix()}") '
+            '(options "") (descr ""))\n)\n'
+        )
+    common = user / "kicad_common.json"  # has the user's path variables
+    copy = own / common.name
+    if common.is_file() and not (copy.is_file() and copy.stat().st_mtime >= common.stat().st_mtime):
+        copy.write_bytes(common.read_bytes())
+    for name, text in texts.items():
+        file = own / name
+        if not file.is_file() or file.read_text(encoding="utf-8") != text:
+            file.write_text(text, encoding="utf-8")
+    return True
 
 
 def find_kicad_clis() -> List[KiCadCli]:

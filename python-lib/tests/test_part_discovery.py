@@ -53,10 +53,17 @@ class TestPartLookup:
         with mock.patch(
             "kiassist_utils.importer.part_lookup.lookup_part",
             return_value=fake_octo,
-        ) as m:
+        ) as m, mock.patch(
+            "kiassist_utils.importer.part_lookup.jlcpcb_parts",
+            return_value=[
+                {"lcsc_pn": "C1", "mpn": "STM32F103C8T6TR", "stock": 5},
+                {"lcsc_pn": "C8734", "mpn": "STM32F103C8T6", "stock": 1234, "basic": True, "price_breaks": []},
+            ],
+        ):
             result = _call("part_lookup", query="STM32F103C8T6")
         assert result["status"] == "ok"
         assert result["data"]["mpn"] == "STM32F103C8T6"
+        assert result["data"]["stock"] == 1234  # of this part, not of the first one listed
         assert result["data"]["digikey_pn"] == "497-6063-1-ND"
         m.assert_called_once_with("STM32F103C8T6")
 
@@ -68,6 +75,7 @@ class TestPartLookup:
             "description": "MCU",
             "datasheet": "https://example.com/ds.pdf",
             "package": "LQFP-48",
+            "stock": 0,
         }
         fake_octo = {
             "found": True,
@@ -97,6 +105,7 @@ class TestPartLookup:
         oc_m.assert_called_once_with("STM32F103C8T6")
         # LCSC PN should be carried through even though Octopart didn't return one.
         assert result["data"]["lcsc_pn"] == "C8734"
+        assert result["data"]["stock"] == 0  # none left is worth saying
 
     def test_lcsc_query_falls_back_to_jlcpcb_only(self):
         fake_jlc = {
@@ -120,6 +129,15 @@ class TestPartLookup:
         assert d["found"] is True
         assert d["mpn"] == "OBSCUREPART"
         assert d["lcsc_pn"] == "C99999"
+
+    def test_stock_of_another_part_is_not_reported(self):
+        with mock.patch(
+            "kiassist_utils.importer.part_lookup.lookup_part", return_value={"found": True, "mpn": "ABC123"},
+        ), mock.patch(
+            "kiassist_utils.importer.part_lookup.jlcpcb_parts",
+            return_value=[{"lcsc_pn": "C5", "mpn": "ABC124", "stock": 9}],
+        ):
+            assert _call("part_lookup", query="ABC123")["data"] == {"found": True, "mpn": "ABC123"}
 
     def test_lcsc_query_not_found(self):
         with mock.patch(

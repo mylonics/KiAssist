@@ -138,6 +138,14 @@ class TestBoard:
         drafts.place(draft.id)
         assert {pad.net for pad in PCBBoard.load(board).get_footprint("C1").pads} == {"+5V", "GND"}
 
+    def test_check_compares_with_the_schematic(self, project):
+        board = project / "kicad11.kicad_pcb"
+        codes = {issue["code"] for issue in _call("pcb_run_drc", path=str(board))["data"]["issues"]}
+        assert "missing_footprint" not in codes
+        drafts.place(drafts.make(str(project / "kicad11.kicad_sch"), CAPACITOR).id)
+        codes = {issue["code"] for issue in _call("pcb_run_drc", path=str(board))["data"]["issues"]}
+        assert "missing_footprint" in codes
+
 
 class TestLibraries:
     def test_new_library_is_one_that_kicad_loads(self, tmp_path):
@@ -191,3 +199,14 @@ def test_a_kicad_that_was_never_opened_stays_that_way(tmp_path, monkeypatch):
     kicad_cli = find_kicad_cli(MIN_API_VERSION)
     assert run_kicad_cli(kicad_cli.path, ["version"])[0] == 0
     assert list(home.iterdir()) == []
+
+
+def test_parts_are_there_before_the_user_opened_the_symbol_editor(project, tmp_path, monkeypatch):
+    """KiCad writes its library tables only then, and knows no part until it did."""
+    settings = tmp_path / "settings" / ".".join(map(str, find_kicad_cli(MIN_API_VERSION).version[:2]))
+    settings.mkdir(parents=True)
+    (settings / "kicad_common.json").write_text("{}")
+    monkeypatch.setenv("KICAD_CONFIG_HOME", str(settings.parent))
+    draft = drafts.make(str(project / "kicad11.kicad_sch"), CAPACITOR)
+    assert not [issue for issue in draft.new_issues if "librar" in issue.message.lower()]
+    assert [path.name for path in settings.iterdir()] == ["kicad_common.json"]

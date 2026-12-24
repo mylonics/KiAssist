@@ -165,6 +165,29 @@ class TestKicadCliWrappers:
         assert "unconnected" in codes
 
 
+    def test_drc_compares_with_the_schematic_when_there_is_one(self, tmp_path: Path, monkeypatch):
+        monkeypatch.setattr(validation, "_find_kicad_cli", lambda: "/fake/kicad-cli")
+        commands = []
+
+        def fake_run(args, *, timeout=120.0):
+            commands.append(args)
+            Path(args[args.index("--output") + 1]).write_text(
+                '{"violations": [], "schematic_parity": [{"type": "missing_footprint", "severity": "error", '
+                '"description": "Missing footprint R2", "items": []}]}' if "--schematic-parity" in args
+                else '{"violations": []}', encoding="utf-8")
+            return 0, "", ""
+
+        monkeypatch.setattr(validation, "_run_kicad_cli", fake_run)
+        board = tmp_path / "x.kicad_pcb"
+        board.write_text("(kicad_pcb)")
+        report = validation.run_pcb_drc(board)
+        assert report.success and "not compared with a schematic" in report.summary
+
+        (tmp_path / "x.kicad_sch").write_text("(kicad_sch)")
+        report = validation.run_pcb_drc(board)
+        assert [issue.code for issue in report.issues] == ["missing_footprint"]
+
+
 # ---------------------------------------------------------------------------
 # MCP tool wiring
 # ---------------------------------------------------------------------------

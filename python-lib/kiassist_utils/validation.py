@@ -321,7 +321,11 @@ def run_sch_erc(path: str | os.PathLike) -> ValidationReport:
 
 
 def run_pcb_drc(path: str | os.PathLike) -> ValidationReport:
-    """Run KiCad's DRC on a board and return a structured report."""
+    """Run KiCad's DRC on a board and return a structured report.
+
+    With a schematic of the same name next to it, the board is also compared
+    with that: parts, footprints and nets have to agree.
+    """
     report = ValidationReport(tool="kicad-cli pcb drc")
     p = Path(path)
 
@@ -334,4 +338,8 @@ def run_pcb_drc(path: str | os.PathLike) -> ValidationReport:
         report.add("error", "file_not_found", f"PCB not found: {p}")
         return report
 
-    return _run_check(report, ["pcb", "drc"], p)
+    compared = p.with_suffix(".kicad_sch").is_file()
+    _run_check(report, ["pcb", "drc", *(["--schematic-parity"] if compared else [])], p)
+    if not compared:
+        report.summary = f"{report._auto_summary()}. No {p.stem}.kicad_sch next to it, so not compared with a schematic"
+    return report

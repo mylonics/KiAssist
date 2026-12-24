@@ -245,6 +245,32 @@ def current_file(path: str | os.PathLike) -> Path:
         return path
 
 
+def current_board(path: str | os.PathLike) -> Path:
+    """Like :func:`current_file` for a board, with its schematic next to it.
+
+    The two can be open in KiCad with changes that are not saved.  Then both
+    are copied, so that they can be compared as the user sees them.
+    """
+    path = Path(path)
+    if not session.editor_sockets():
+        return path
+    try:
+        board = find_design(path)
+        designs = [board]
+        if board.root.with_suffix(".kicad_sch").is_file():
+            designs.append(board.partner())
+        found = [session.find_open(design.root) for design in designs]
+        if not any(one and one[1].modified for one in found):
+            return path
+        files: Files = {}
+        for design, one in zip(designs, found):
+            files.update(read_open(design, one[0]) if one else read_saved(design))
+        return _copies.of(board, files) / board.root.name
+    except (KiCadError, OSError, ValueError) as exc:
+        logger.warning("Reading the saved version of %s: %s", path, exc)
+        return path
+
+
 # --------------------------------------------------------------- copying
 
 

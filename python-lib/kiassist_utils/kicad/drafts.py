@@ -316,8 +316,8 @@ class DraftStore:
                     if libraries_ready():
                         raise
                     raise EditError(
-                        f"{exc} KiCad's own libraries are not set up on this computer. The user has to open KiCad once "
-                        "and answer its first questions."
+                        f"{exc} KiCad's own libraries are not installed on this computer, or KiCad's symbol editor was "
+                        "never opened. The user can fix that."
                     ) from None
                 notes += editor.notes
 

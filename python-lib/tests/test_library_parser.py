@@ -258,3 +258,45 @@ class TestLibraryDiscovery:
                 result = disc.resolve_footprint_library("LocalFP")
         assert result is not None
         assert result == fp_dir
+
+
+class TestStockLibraries:
+    """Until the user has a library table, KiCad's own one counts."""
+
+    @pytest.fixture
+    def share(self, tmp_path, monkeypatch):
+        from kiassist_utils.kicad_parser import library
+
+        monkeypatch.setenv("KICAD_CONFIG_HOME", str(tmp_path / "settings"))
+        table = tmp_path / "share" / "template" / "sym-lib-table"
+        table.parent.mkdir(parents=True)
+        table.write_text('(sym_lib_table (version 7) (lib (name "Device")(type "KiCad")(uri "x")(options "")(descr "")))')
+        monkeypatch.setattr(library, "stock_library_table", lambda name: table if name == table.name else None)
+        return tmp_path
+
+    def test_used_when_the_user_has_no_table(self, share):
+        found = LibraryDiscovery()
+        assert [entry.nickname for entry in found.list_symbol_libraries()] == ["Device"]
+        assert found.list_footprint_libraries() == []
+
+    def test_not_used_when_the_user_has_one(self, share):
+        settings = share / "settings" / "11.0"
+        settings.mkdir(parents=True)
+        (settings / "sym-lib-table").write_text("(sym_lib_table (version 7))")
+        assert LibraryDiscovery().list_symbol_libraries() == []
+
+    def test_kicad_gets_the_tables_the_user_does_not_have(self, share):
+        from kiassist_utils.kicad.cli import settings_environment
+
+        settings = share / "settings" / "11.0"
+        settings.mkdir(parents=True)
+        (settings / "kicad_common.json").write_text('{"environment": {}}')
+        (settings / "fp-lib-table").write_text("(fp_lib_table (version 7))")
+        own = Path(settings_environment((11, 0, 0))["KICAD_CONFIG_HOME"]) / "11.0"
+        assert (share / "share" / "template" / "sym-lib-table").as_posix() in (own / "sym-lib-table").read_text()
+        assert (settings / "fp-lib-table").as_posix() in (own / "fp-lib-table").read_text()
+        assert (own / "kicad_common.json").read_text() == '{"environment": {}}'
+        assert not (settings / "sym-lib-table").exists()  # KiCad still has to write that one itself
+
+        (settings / "sym-lib-table").write_text("(sym_lib_table (version 7))")
+        assert settings_environment((11, 0, 0)) == {}
