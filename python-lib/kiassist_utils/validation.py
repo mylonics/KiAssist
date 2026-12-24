@@ -173,7 +173,7 @@ def schematic_lint(path: str | os.PathLike) -> ValidationReport:
                 f"Symbol '{sym.reference}' has no Value field",
                 location=f"{sym.reference} @ {sym.position.x:.2f},{sym.position.y:.2f}",
             )
-        if not (sym.footprint or "").strip():
+        if not (sym.footprint or "").strip() and not sym.reference.startswith("#"):  # a power symbol has none
             report.add(
                 "warning",
                 "missing_footprint",

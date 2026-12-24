@@ -113,6 +113,28 @@ def ended(session) -> bool:
     return False
 
 
+# ------------------------------------------------------------- the web
+
+
+def test_claude_code_searches_in_a_chat_of_its_own(claude):
+    answer = claude.agent.provider("sonnet", effort="max").search_web("minimum on-time of TPS62933")
+    assert (answer.text, answer.sources) == ("70 ns.", [{"title": "TPS62933 datasheet", "url": "https://www.ti.com/x"}])
+    assert answer.usage == {"input_tokens": 4, "output_tokens": 9}
+    options = claude.got("start")[0]["options"]
+    assert (options["tools"], options["allowedTools"], options["model"]) == ("WebSearch", "WebSearch", "sonnet")
+
+
+@pytest.mark.parametrize("state, message", [("signed out", "claude auth login"), ("old", "claude update")])
+def test_claude_code_says_why_it_cannot_search(claude, state, message):
+    claude.state(state)
+    with pytest.raises(AIProviderError, match=message):
+        claude.agent.provider("default").search_web("q")
+
+
+def test_codex_has_no_search(codex_program):
+    assert codex_program.agent.provider("default").search_web("q") is None
+
+
 # ------------------------------------------------------------- a chat
 
 

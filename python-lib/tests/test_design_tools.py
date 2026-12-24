@@ -82,7 +82,7 @@ def test_supplies_and_pins(schematic):
     assert rails["+5V"]["volts"] == 5 and [load["part"] for load in rails["+5V"]["loads"]] == ["U1"]
     pins = call("design_pinout", path=schematic, reference="U1")["data"]["pins"]
     assert {pin["pin"]: pin["net"] for pin in pins} == {"4": "GND", "8": "+5V"}
-    assert call("design_pinout", path=schematic, reference="U7")["message"] == "There is no part U7."
+    assert call("design_pinout", path=schematic, reference="U7")["message"] == "There is no part U7 in this design."
 
 
 def test_calculate():

@@ -7,15 +7,7 @@ Implements :class:`~kiassist_utils.ai.base.AIProvider` using the
 * MCP tool schemas converted to Gemini ``FunctionDeclaration`` objects.
 * Synchronous and streaming response modes.
 
-Supported models (``model`` parameter shortcuts):
-
-=============  ============================================
-Shortcut       Actual model ID
-=============  ============================================
-``3.1-pro``    ``gemini-3.1-pro-preview``
-``3-flash``    ``gemini-3-flash-preview``
-``3.1-flash-lite``  ``gemini-3.1-flash-lite-preview``
-=============  ============================================
+``model`` is a full model ID, or a shortcut that an older KiAssist saved.
 """
 
 from __future__ import annotations
@@ -23,7 +15,8 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from typing import Any, AsyncIterator, Dict, List, Optional
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Tuple
 
 from google import genai
 from google.genai import errors, types
@@ -35,47 +28,40 @@ from .base import (
     AIProvider,
     AIResponse,
     AIToolCall,
-    AIToolResult,
     ToolSchema,
+    WEB_SEARCH_PROMPT,
+    WebAnswer,
 )
 
 # ---------------------------------------------------------------------------
-# Model map (shortcut → real model ID)
+# Models
 # ---------------------------------------------------------------------------
 
+_DEFAULT_MODEL = "gemini-helium"
+
+#: Names that older versions of KiAssist saved, and models that Google has shut
+#: down with what it names in their place.
+#: See https://ai.google.dev/gemini-api/docs/deprecations
 _MODEL_MAP: Dict[str, str] = {
-    # Stable GA models (Phase 6 — preferred defaults)
-    "2.5-pro":        "gemini-2.5-pro",
-    "2.5-flash":      "gemini-2.5-flash",
-    "2.5-flash-lite": "gemini-2.5-flash-lite",
-    # Preview / pre-GA aliases — kept for users who explicitly opt in
     "3.1-pro": "gemini-3.1-pro-preview",
     "3-flash": "gemini-3-flash-preview",
-    "3.1-flash-lite": "gemini-3.1-flash-lite-preview",
+    "3.1-flash-lite": "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite-preview": "gemini-3.5-flash-lite",
+    "2.5-pro": "gemini-3.8-flash",
+    "gemini-2.5-pro": "gemini-3.8-flash",
+    "2.5-flash": "gemini-3.5-flash-lite",
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
+    "2.5-flash-lite": "gemini-2.5-flash-lite",
 }
 
-# Default to the GA Flash model so users with a fresh API key don't hit
-# "model not found" errors against unreleased preview IDs.
-_DEFAULT_MODEL = "2.5-flash"
+#: The same for every current model.
+_CONTEXT_WINDOW = 1_048_576
+_MAX_OUTPUT_TOKENS = 65_536
 
-# Context window sizes (approximate, in tokens)
-_CONTEXT_WINDOWS: Dict[str, int] = {
-    "gemini-2.5-pro":               1_000_000,
-    "gemini-2.5-flash":             1_000_000,
-    "gemini-2.5-flash-lite":        1_000_000,
-    "gemini-3.1-pro-preview":       1_000_000,
-    "gemini-3-flash-preview":       1_000_000,
-    "gemini-3.1-flash-lite-preview": 1_000_000,
-}
 
-_MAX_OUTPUT_TOKENS: Dict[str, int] = {
-    "gemini-2.5-pro":               65_536,
-    "gemini-2.5-flash":             65_536,
-    "gemini-2.5-flash-lite":        32_768,
-    "gemini-3.1-pro-preview":       65_536,
-    "gemini-3-flash-preview":       65_536,
-    "gemini-3.1-flash-lite-preview": 32_768,
-}
+def resolve_model(model: str) -> str:
+    """Return the full model ID for a saved name; other names pass through."""
+    return _MODEL_MAP.get(model, model)
 
 
 # ---------------------------------------------------------------------------
@@ -84,131 +70,81 @@ _MAX_OUTPUT_TOKENS: Dict[str, int] = {
 
 
 def _mcp_schema_to_gemini(tool: ToolSchema) -> types.Tool:
-    """Convert an MCP tool schema dict to a Gemini :class:`types.Tool`.
+    """Convert an MCP tool schema to a Gemini tool.
 
-    Args:
-        tool: MCP-style tool schema with ``name``, ``description``, and
-              ``inputSchema`` keys.
-
-    Returns:
-        A :class:`types.Tool` containing a single
-        :class:`types.FunctionDeclaration`.
+    The schema goes as it is: Gemini reads JSON Schema, and every conversion
+    loses something, such as the type of an optional list or the allowed words.
     """
-    input_schema = tool.get("inputSchema", {})
-    properties: Dict[str, Any] = {}
-    required: List[str] = input_schema.get("required", [])
-
-    for prop_name, prop_def in input_schema.get("properties", {}).items():
-        gemini_prop: Dict[str, Any] = {}
-        prop_type = prop_def.get("type", "string")
-        # Map JSON Schema types to Gemini Schema types
-        type_map = {
-            "string": "STRING",
-            "number": "NUMBER",
-            "integer": "INTEGER",
-            "boolean": "BOOLEAN",
-            "array": "ARRAY",
-            "object": "OBJECT",
-        }
-        gemini_prop["type"] = type_map.get(prop_type, "STRING")
-        if "description" in prop_def:
-            gemini_prop["description"] = prop_def["description"]
-        if prop_type == "array" and "items" in prop_def:
-            item_type = prop_def["items"].get("type", "string")
-            gemini_prop["items"] = {"type": type_map.get(item_type, "STRING")}
-        properties[prop_name] = gemini_prop
-
-    func_decl = types.FunctionDeclaration(
+    return types.Tool(function_declarations=[types.FunctionDeclaration(
         name=tool["name"],
         description=tool.get("description", ""),
-        parameters=types.Schema(
-            type="OBJECT",
-            properties={k: types.Schema(**v) for k, v in properties.items()},
-            required=required if required else None,
-        ),
-    )
-    return types.Tool(function_declarations=[func_decl])
+        parameters_json_schema=tool.get("inputSchema") or {"type": "object", "properties": {}},
+    )])
 
 
-def _messages_to_gemini(
-    messages: List[AIMessage],
-) -> List[types.Content]:
-    """Convert a list of :class:`AIMessage` to Gemini ``Content`` objects.
+@dataclass(frozen=True)
+class GeminiContent:
+    """A turn of the model as Gemini sent it, to go back unchanged.
 
-    ``system`` role messages are filtered out here because they are handled
-    separately via ``system_instruction``.
-
-    For tool-result messages, the :class:`types.FunctionResponse` ``name``
-    field must contain the *function name* (not the unique tool call ID).
-    This function builds a lookup table from all assistant messages so each
-    result can be mapped to the correct function name regardless of whether
-    IDs are synthetic UUIDs.
-
-    Args:
-        messages: Ordered conversation turns.
-
-    Returns:
-        List of :class:`types.Content` ready for the Gemini API.
+    Its parts carry signatures of the model's reasoning.  Without them Gemini 3
+    and newer refuse the request that brings the results of a tool.
     """
-    # Build a lookup: tool_call_id → function_name from all assistant messages
-    id_to_name: Dict[str, str] = {}
-    for msg in messages:
-        if msg.role == "assistant":
-            for tc in msg.tool_calls:
-                id_to_name[tc.id] = tc.name
 
+    parts: Tuple[types.Part, ...]
+
+
+#: Google's stand-in for the signature of a call that has none, because another
+#: model made it or because the history around it was shortened.
+#: See https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures
+_NO_SIGNATURE = b"skip_thought_signature_validator"
+
+
+def _messages_to_gemini(messages: List[AIMessage], model: str = "") -> List[types.Content]:
+    """Convert messages to Gemini ``Content`` objects.
+
+    ``system`` messages are left out; they go in ``system_instruction``.
+    """
+    names = {call.id: call.name for message in messages for call in message.tool_calls}
+    signed = not model.startswith("gemini-2")
+    own_ids = set()  # ids that Gemini gave itself, and wants to see again
     contents: List[types.Content] = []
-    for msg in messages:
-        if msg.role == "system":
-            continue  # injected as system_instruction
-
-        if msg.role in ("user", "assistant"):
-            parts: List[types.Part] = []
-
-            parts += [_image_part(image) for image in msg.images]
-            if msg.content:
-                parts.append(types.Part(text=msg.content))
-
-            # Assistant messages may carry tool calls
-            for tc in msg.tool_calls:
-                parts.append(
+    for message in messages:
+        if message.role == "user":
+            parts = [_image_part(image) for image in message.images]
+            if message.content:
+                parts.append(types.Part(text=message.content))
+            role = "user"
+        elif message.role == "assistant":
+            role = "model"
+            if isinstance(message.provider_content, GeminiContent):
+                parts = list(message.provider_content.parts)
+                own_ids.update(part.function_call.id for part in parts if part.function_call and part.function_call.id)
+            else:
+                parts = [types.Part(text=message.content)] if message.content else []
+                parts += [
                     types.Part(
-                        function_call=types.FunctionCall(
-                            name=tc.name,
-                            args=tc.arguments,
-                        )
+                        function_call=types.FunctionCall(name=call.name, args=call.arguments),
+                        # Only the first of several calls has one.
+                        thought_signature=_NO_SIGNATURE if signed and number == 0 else None,
                     )
-                )
-
-            role_map = {"user": "user", "assistant": "model"}
-            if parts:
-                contents.append(
-                    types.Content(role=role_map[msg.role], parts=parts)
-                )
-
-        elif msg.role == "tool":
-            # Tool results become "user" messages with function_response parts.
-            # FunctionResponse.name must be the function name; look it up from
-            # the id_to_name map built above so synthetic unique IDs resolve
-            # to the correct function name.
-            parts = []
-            for tr in msg.tool_results:
-                func_name = id_to_name.get(tr.tool_call_id, tr.tool_call_id)
-                parts.append(
-                    types.Part(
-                        function_response=types.FunctionResponse(
-                            name=func_name,
-                            response={
-                                "content": tr.content,
-                                "is_error": tr.is_error,
-                            },
-                        )
-                    )
-                )
-                parts += [_image_part(image) for image in tr.images]
-            if parts:
-                contents.append(types.Content(role="user", parts=parts))
-
+                    for number, call in enumerate(message.tool_calls)
+                ]
+        elif message.role == "tool":
+            role = "user"
+            parts = [
+                types.Part(function_response=types.FunctionResponse(
+                    id=result.tool_call_id if result.tool_call_id in own_ids else None,
+                    name=names.get(result.tool_call_id, result.tool_call_id),
+                    response={"content": result.content, "is_error": result.is_error},
+                ))
+                for result in message.tool_results
+            ]
+            # Nothing may stand between the results of calls that were made together.
+            parts += [_image_part(image) for result in message.tool_results for image in result.images]
+        else:
+            continue
+        if parts:
+            contents.append(types.Content(role=role, parts=parts))
     return contents
 
 
@@ -216,36 +152,73 @@ def _image_part(image: AIImage) -> types.Part:
     return types.Part(inline_data=types.Blob(data=image.data, mime_type=image.media_type))
 
 
-def _extract_tool_calls(response: Any) -> List[AIToolCall]:
-    """Extract tool calls from a Gemini response object.
-
-    Each call gets a unique synthetic ID (``{function_name}_{short_uuid}``)
-    so that multiple calls to the same tool within one response can be
-    distinguished.  The function name is always preserved separately in the
-    ``name`` field.
-
-    Args:
-        response: The ``GenerateContentResponse`` object.
-
-    Returns:
-        List of :class:`AIToolCall` objects (may be empty).
-    """
-    tool_calls: List[AIToolCall] = []
+def _parts_of(response: Any) -> List[Any]:
     try:
-        for part in response.candidates[0].content.parts:
-            if part.function_call:
-                fc = part.function_call
-                unique_id = f"{fc.name}_{uuid.uuid4().hex[:8]}"
-                tool_calls.append(
-                    AIToolCall(
-                        id=unique_id,
-                        name=fc.name,
-                        arguments=dict(fc.args) if fc.args else {},
-                    )
-                )
-    except (AttributeError, IndexError):
-        pass
-    return tool_calls
+        return list(response.candidates[0].content.parts or [])
+    except (AttributeError, IndexError, TypeError):
+        return []
+
+
+def _extract_tool_calls(parts: Sequence[Any]) -> List[AIToolCall]:
+    """Return the tool calls in *parts*.  A call without an id gets one, so that two calls of a tool can be told apart."""
+    calls = []
+    for part in parts:
+        if call := part.function_call:
+            own_id = call.id if isinstance(call.id, str) else ""
+            calls.append(AIToolCall(
+                id=own_id or f"{call.name}_{uuid.uuid4().hex[:8]}", name=call.name, arguments=dict(call.args or {}),
+            ))
+    return calls
+
+
+def _text_of(parts: Sequence[Any], thoughts: bool = False) -> str:
+    """Return the text of the answer in *parts*, or with *thoughts* that of the reasoning."""
+    return "".join(
+        part.text for part in parts if isinstance(part.text, str) and (part.thought is True) == thoughts
+    )
+
+
+def _to_replay(parts: Sequence[Any]) -> Optional[GeminiContent]:
+    """Return a turn to send back, with the text that was streamed in pieces put together."""
+    kept: List[types.Part] = []
+    for part in parts:
+        if not isinstance(part, types.Part):
+            return None
+        plain = part.text is not None and not part.function_call and not part.thought_signature
+        if plain and not part.text:
+            continue
+        last = kept[-1] if kept else None
+        if plain and last and last.text and not last.thought_signature and bool(last.thought) == bool(part.thought):
+            kept[-1] = types.Part(text=last.text + part.text, thought=part.thought)
+        else:
+            kept.append(part)
+    return GeminiContent(tuple(kept)) if kept else None
+
+
+def _usage_of(response: Any) -> Dict[str, int]:
+    meta = getattr(response, "usage_metadata", None)
+    if not meta:
+        return {}
+
+    def count(name: str) -> int:
+        value = getattr(meta, name, 0)
+        return value if isinstance(value, int) else 0
+
+    usage = {
+        "input_tokens": count("prompt_token_count"),
+        "output_tokens": count("candidates_token_count") + count("thoughts_token_count"),
+    }
+    if cached := count("cached_content_token_count"):
+        usage["cache_read_tokens"] = cached  # already part of the input
+    return usage
+
+
+def _stop_reason(response: Any) -> str:
+    try:
+        reason = response.candidates[0].finish_reason
+    except (AttributeError, IndexError, TypeError):
+        return ""
+    return "max_tokens" if reason == types.FinishReason.MAX_TOKENS else ""
 
 
 # ---------------------------------------------------------------------------
@@ -258,14 +231,13 @@ class GeminiProvider(AIProvider):
 
     Args:
         api_key: Google Gemini API key.
-        model:   Model shortcut (``"3-flash"``, ``"3.1-pro"``, etc.) or a
-                 full model ID.
+        model:   Full model ID, such as ``"gemini-helium"``.
     """
 
     def __init__(self, api_key: str, model: str = _DEFAULT_MODEL) -> None:
         self._api_key = api_key
         self._model_shortcut = model
-        self._model_name = _MODEL_MAP.get(model, model)
+        self._model_name = resolve_model(model)
         self._client = genai.Client(api_key=api_key)
 
     # ------------------------------------------------------------------
@@ -273,10 +245,10 @@ class GeminiProvider(AIProvider):
     # ------------------------------------------------------------------
 
     def get_context_window(self) -> int:
-        return _CONTEXT_WINDOWS.get(self._model_name, 1_000_000)
+        return _CONTEXT_WINDOW
 
     def get_max_output_tokens(self) -> int:
-        return _MAX_OUTPUT_TOKENS.get(self._model_name, 65_536)
+        return _MAX_OUTPUT_TOKENS
 
     def supports_images(self) -> bool:
         return True
@@ -303,7 +275,7 @@ class GeminiProvider(AIProvider):
         Raises:
             Exception: On Gemini API errors.
         """
-        contents = _messages_to_gemini(messages)
+        contents = _messages_to_gemini(messages, self._model_name)
 
         # Build config
         config_kwargs: Dict[str, Any] = {}
@@ -341,26 +313,11 @@ class GeminiProvider(AIProvider):
                     continue
                 raise Exception(f"Gemini API error: {exc}") from exc
 
-        tool_calls = _extract_tool_calls(response)
-        # Only access .text when there are no tool calls to avoid
-        # "non-text parts in the response" warning from the SDK.
-        if tool_calls:
-            text = ""
-        else:
-            try:
-                text = response.text or ""
-            except (ValueError, AttributeError):
-                text = ""
-
-        usage: Dict[str, int] = {}
-        if hasattr(response, "usage_metadata") and response.usage_metadata:
-            meta = response.usage_metadata
-            usage = {
-                "input_tokens": getattr(meta, "prompt_token_count", 0) or 0,
-                "output_tokens": getattr(meta, "candidates_token_count", 0) or 0,
-            }
-
-        return AIResponse(content=text, tool_calls=tool_calls, usage=usage)
+        parts = _parts_of(response)
+        return AIResponse(
+            content=_text_of(parts), tool_calls=_extract_tool_calls(parts), usage=_usage_of(response),
+            stop_reason=_stop_reason(response), provider_content=_to_replay(parts),
+        )
 
     async def chat_stream(
         self,
@@ -384,7 +341,7 @@ class GeminiProvider(AIProvider):
         Raises:
             Exception: On Gemini API errors (both during setup and streaming).
         """
-        contents = _messages_to_gemini(messages)
+        contents = _messages_to_gemini(messages, self._model_name)
 
         config_kwargs: Dict[str, Any] = {}
         if system_prompt:
@@ -396,7 +353,9 @@ class GeminiProvider(AIProvider):
 
         config = types.GenerateContentConfig(**config_kwargs) if config_kwargs else None
 
-        accumulated_tool_calls: List[AIToolCall] = []
+        parts: List[Any] = []
+        usage: Dict[str, int] = {}
+        stop_reason = ""
         max_retries = 3
         retry_delay = 2.0  # seconds
 
@@ -412,31 +371,18 @@ class GeminiProvider(AIProvider):
                 async for chunk in await self._client.aio.models.generate_content_stream(
                     **stream_kwargs
                 ):
-                    tool_calls_in_chunk = _extract_tool_calls(chunk)
-                    accumulated_tool_calls.extend(tool_calls_in_chunk)
-
-                    # Extract text from parts manually to avoid the
-                    # "non-text parts" warning that .text triggers when
-                    # function_call parts are present.
-                    chunk_text = ""
-                    try:
-                        for part in chunk.candidates[0].content.parts:
-                            if hasattr(part, "text") and part.text:
-                                chunk_text += part.text
-                    except (AttributeError, IndexError):
-                        pass
-
-                    yield AIChunk(
-                        text=chunk_text,
-                        is_final=False,
-                    )
+                    new = _parts_of(chunk)
+                    parts += new
+                    usage = _usage_of(chunk) or usage
+                    stop_reason = _stop_reason(chunk) or stop_reason
+                    yield AIChunk(text=_text_of(new), thinking=_text_of(new, thoughts=True))
                 break  # Success — exit retry loop
             except errors.APIError as exc:
                 status = getattr(exc, "code", None) or getattr(exc, "status", None)
                 retryable = status in (429, 503) or "503" in str(exc) or "429" in str(exc) or "UNAVAILABLE" in str(exc)
-                if retryable and attempt < max_retries - 1:
+                # What the user has read already must not come a second time.
+                if retryable and attempt < max_retries - 1 and not parts:
                     await asyncio.sleep(retry_delay * (2 ** attempt))
-                    accumulated_tool_calls.clear()
                     continue
                 raise Exception(f"Gemini API error: {exc}") from exc
 
@@ -444,12 +390,19 @@ class GeminiProvider(AIProvider):
         yield AIChunk(
             text="",
             is_final=True,
-            tool_calls=accumulated_tool_calls,
+            tool_calls=_extract_tool_calls(parts),
+            usage=usage,
+            stop_reason=stop_reason,
+            provider_content=_to_replay(parts),
         )
 
     # ------------------------------------------------------------------
     # Google Search grounding
     # ------------------------------------------------------------------
+
+    def search_web(self, query: str) -> Optional[WebAnswer]:
+        found = self.search_grounded_query(query, WEB_SEARCH_PROMPT)
+        return WebAnswer(found["response_text"], found["search_results"], found["usage"])
 
     def search_grounded_query(
         self,
@@ -477,8 +430,6 @@ class GeminiProvider(AIProvider):
         Raises:
             Exception: On Gemini API errors.
         """
-        import time
-
         grounding_tool = types.Tool(google_search=types.GoogleSearch())
         config_kwargs: Dict[str, Any] = {"tools": [grounding_tool]}
         if system_prompt:
@@ -531,18 +482,10 @@ class GeminiProvider(AIProvider):
         except (AttributeError, IndexError, TypeError):
             pass
 
-        usage: Dict[str, int] = {}
-        if hasattr(response, "usage_metadata") and response.usage_metadata:
-            meta = response.usage_metadata
-            usage = {
-                "input_tokens": getattr(meta, "prompt_token_count", 0) or 0,
-                "output_tokens": getattr(meta, "candidates_token_count", 0) or 0,
-            }
-
         return {
             "response_text": response_text,
             "search_results": search_results,
-            "usage": usage,
+            "usage": _usage_of(response),
         }
 
     # ------------------------------------------------------------------

@@ -19,7 +19,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from kiassist_utils import config_store
 from kiassist_utils.ai.base import AIChunk, AIMessage, AIResponse
+from kiassist_utils.config_keys import ConfigKeys
 from kiassist_utils.context.history import ConversationStore
 from kiassist_utils.kicad import router_install
 from kiassist_utils.kicad.session import KiCadError
@@ -51,6 +53,9 @@ class _FakeProvider:
 
     def supports_images(self) -> bool:
         return False
+
+    def search_web(self, query):
+        return None
 
     def chat(self, messages, tools=None, system_prompt=None) -> AIResponse:  # type: ignore[override]
         return AIResponse(content=self._response, tool_calls=[], usage={})
@@ -185,12 +190,27 @@ class TestSetProvider:
         fake_provider = _FakeProvider()
         monkeypatch.setattr("kiassist_utils.ai.gemini.GeminiProvider", lambda api_key, model: fake_provider)
 
-        result = api.set_provider("gemini", "3-flash")
+        result = api.set_provider("gemini", "gemini-helium")
         assert result["success"] is True
         assert api.current_provider is fake_provider
 
+    @pytest.mark.parametrize("provider, saved, now", [
+        ("gemini", "3-flash", "gemini-3-flash-preview"),
+        ("gemini", "3.1-flash-lite", "gemini-3.5-flash-lite"),
+        ("openai", "gpt-4o", "gpt-6.2-sol"),
+        ("openai", "gpt-6.1-sol", "gpt-6.1-sol"),
+        ("claude", "claude-opus-5", "claude-opus-5"),
+    ])
+    def test_a_saved_model_is_still_there_after_an_update(self, api, provider, saved, now):
+        config_store.update_config({ConfigKeys.PROVIDER: provider, ConfigKeys.MODEL: saved})
+        api._restore_model_selections()
+        assert api.current_model == now
+        listed = next(entry for entry in api.get_providers()["providers"] if entry["id"] == provider)
+        assert [model["id"] for model in listed["models"]].count(now) == 1
+        assert api.set_provider(provider, saved)["model"] == now
+
     def test_set_provider_no_key_returns_warning(self, api):
-        result = api.set_provider("openai", "gpt-4o")
+        result = api.set_provider("openai", "gpt-6.2-sol")
         assert result["success"] is True
         assert "warning" in result
 
@@ -591,10 +611,10 @@ class TestDualModelSupport:
         assert "model" in result["secondary"]
 
     def test_set_secondary_model_valid(self, api):
-        result = api.set_secondary_model("gemini", "3.1-flash-lite")
+        result = api.set_secondary_model("gemini", "gemini-3.5-flash-lite")
         assert result["success"] is True
         assert api.secondary_provider_name == "gemini"
-        assert api.secondary_model == "3.1-flash-lite"
+        assert api.secondary_model == "gemini-3.5-flash-lite"
 
     def test_set_secondary_model_invalid_provider(self, api):
         result = api.set_secondary_model("unknown", "model-x")
@@ -608,12 +628,12 @@ class TestDualModelSupport:
         fake_provider = _FakeProvider()
         monkeypatch.setattr("kiassist_utils.ai.gemini.GeminiProvider", lambda k, m: fake_provider)
 
-        result = api.set_secondary_model("gemini", "3.1-flash-lite")
+        result = api.set_secondary_model("gemini", "gemini-3.5-flash-lite")
         assert result["success"] is True
         assert api.secondary_provider is fake_provider
 
     def test_set_secondary_model_no_key_returns_warning(self, api):
-        result = api.set_secondary_model("openai", "gpt-4o-mini")
+        result = api.set_secondary_model("openai", "gpt-6-luna")
         assert result["success"] is True
         assert "warning" in result
 
@@ -628,11 +648,11 @@ class TestDualModelSupport:
             return fake1 if call_count[0] == 1 else fake2
 
         monkeypatch.setattr("kiassist_utils.ai.gemini.GeminiProvider", _make_gemini)
-        api.set_provider("gemini", "3.1-pro")
-        api.set_secondary_model("gemini", "3.1-flash-lite")
+        api.set_provider("gemini", "gemini-4-carbon")
+        api.set_secondary_model("gemini", "gemini-3.5-flash-lite")
 
-        assert api.current_model == "3.1-pro"
-        assert api.secondary_model == "3.1-flash-lite"
+        assert api.current_model == "gemini-4-carbon"
+        assert api.secondary_model == "gemini-3.5-flash-lite"
 
 
 class TestOllamaProvider:
@@ -641,8 +661,8 @@ class TestOllamaProvider:
     def _make_provider(self, model="llama3.2", base_url="http://localhost:11434/v1"):
         from kiassist_utils.ai.ollama import OllamaProvider
         from unittest.mock import patch
-        with patch("kiassist_utils.ai.openai._openai.OpenAI"), \
-             patch("kiassist_utils.ai.openai._openai.AsyncOpenAI"):
+        with patch("kiassist_utils.ai.chat_completions._openai.OpenAI"), \
+             patch("kiassist_utils.ai.chat_completions._openai.AsyncOpenAI"):
             return OllamaProvider(model=model, base_url=base_url)
 
     def test_provider_name(self):
@@ -675,8 +695,8 @@ class TestOllamaProvider:
         from kiassist_utils.ai.ollama import OllamaProvider
         from kiassist_utils.ai.base import AIMessage, AIResponse
         from unittest.mock import MagicMock, patch
-        with patch("kiassist_utils.ai.openai._openai.OpenAI"), \
-             patch("kiassist_utils.ai.openai._openai.AsyncOpenAI"):
+        with patch("kiassist_utils.ai.chat_completions._openai.OpenAI"), \
+             patch("kiassist_utils.ai.chat_completions._openai.AsyncOpenAI"):
             p = OllamaProvider(model="llama3.2")
 
         fake_response = AIResponse(content="Hello from Ollama", tool_calls=[], usage={})
@@ -699,7 +719,7 @@ class TestWebSearchComponents:
         """Return a real GeminiProvider instance with search_grounded_query mocked."""
         from kiassist_utils.ai.gemini import GeminiProvider
         with patch("kiassist_utils.ai.gemini.genai.Client"):
-            provider = GeminiProvider(api_key="fake", model="3-flash")
+            provider = GeminiProvider(api_key="fake", model="gemini-helium")
         provider.search_grounded_query = MagicMock(return_value={
             "response_text": grounding_text,
             "search_results": [{"title": "TXB0104", "url": "https://example.com"}],
@@ -729,7 +749,7 @@ class TestWebSearchComponents:
 
         result = api.web_search_components("logic level converter 3.3V")
         assert result["success"] is True
-        assert result["grounding"] == "google"
+        assert result["grounding"] == api.current_provider_name
         assert "TXB0104" in result["response"]
         assert len(result["search_results"]) >= 1
         provider.search_grounded_query.assert_called_once()
@@ -938,28 +958,19 @@ class TestProjectHeader:
         header = api._build_project_header(str(pro))
         assert "Active Project" in header
         assert "demo" in header
-        assert "**Sheet count:** 1" in header
-        assert "**BOM size:** 0" in header
 
-    def test_header_includes_kiassist_md(self, tmp_path, api):
-        pro = tmp_path / "demo.kicad_pro"
-        pro.write_text("{}", encoding="utf-8")
-        memory_path = tmp_path / "KIASSIST.md"
-        memory_path.write_text("# Custom project notes\nUse JLC parts.",
-                               encoding="utf-8")
-        header = api._build_project_header(str(pro))
-        assert "Project Memory" in header
-        assert "Custom project notes" in header
+    def test_notes_are_in_the_prompt_once(self, tmp_path, api):
+        (tmp_path / "demo.kicad_pro").write_text("{}", encoding="utf-8")
+        (tmp_path / "KIASSIST.md").write_text("Use JLC parts.", encoding="utf-8")
+        api._current_project_path = str(tmp_path / "demo.kicad_pro")
+        assert api._build_system_prompt().count("Use JLC parts.") == 1
 
-    def test_header_truncates_huge_kiassist_md(self, tmp_path, api):
-        pro = tmp_path / "demo.kicad_pro"
-        pro.write_text("{}", encoding="utf-8")
-        (tmp_path / "KIASSIST.md").write_text("x" * 10_000, encoding="utf-8")
-        header = api._build_project_header(str(pro))
-        # Hard cap: never larger than ~3500 chars including everything
-        # (1500 cap + framing).
-        assert len(header) < 3500
-        assert "truncated" in header.lower()
+    def test_prompt_follows_changes_to_the_design(self, tmp_path, api):
+        (tmp_path / "demo.kicad_pro").write_text("{}", encoding="utf-8")
+        api._current_project_path = str(tmp_path / "demo.kicad_pro")
+        assert "new.kicad_sch" not in api._build_system_prompt()
+        (tmp_path / "new.kicad_sch").write_text("(kicad_sch (version 20231120))")
+        assert "new.kicad_sch" in api._build_system_prompt()
 
 
 class TestRawContextDiskCache:

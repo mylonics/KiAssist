@@ -11,7 +11,7 @@ Usage::
     # Record the start of an LLM call
     entry_id = llm_logger.start(
         provider="gemini",
-        model="3-flash",
+        model="gemini-helium",
         messages=[...],
         system_prompt="...",
         tool_count=5,

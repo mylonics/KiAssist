@@ -470,7 +470,7 @@ class TestLoading:
     def test_one_private_address_is_enough_to_refuse(self, monkeypatch):
         answers = [(0, 0, 0, "", (address, 443)) for address in ("93.184.216.34", "192.168.0.10")]
         monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_k: answers)
-        with pytest.raises(KiCadError, match="only loads datasheets from the internet"):
+        with pytest.raises(KiCadError, match="only loads what is on the internet"):
             find_datasheet("https://sneaky.example/a.pdf", unknown_site=True)
 
 

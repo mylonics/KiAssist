@@ -8,7 +8,7 @@ Example::
 
     from kiassist_utils.ai import GeminiProvider, AIMessage, AIToolCall
 
-    provider = GeminiProvider(api_key="...", model="3-flash")
+    provider = GeminiProvider(api_key="...", model="gemini-helium")
     response = provider.chat([AIMessage(role="user", content="Hello")])
     print(response.content)
 """

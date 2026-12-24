@@ -13,6 +13,7 @@ that a sentence in a PDF is not taken for an instruction of the user.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import http.client
@@ -33,7 +34,7 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
 from . import pdf_text
@@ -392,7 +393,7 @@ def _addresses(host: str, port: int) -> List[str]:
         raise KiCadError(f"The site {host} was not found. Check the address and the internet connection.") from exc
     if not found or not all(map(_is_public, found)):
         raise KiCadError(
-            f"{host} is this computer or in the local network. KiAssist only loads datasheets from the internet. "
+            f"{host} is this computer or in the local network. KiAssist only loads what is on the internet. "
             f"{_BY_HAND}"
         )
     return list(dict.fromkeys(found))
@@ -455,8 +456,30 @@ def load(address: str, target: Path) -> None:
     Raises:
         KiCadError: The site refuses, it is too large, or it is not a PDF.
     """
-    start, deadline = address, time.monotonic() + _DOWNLOAD_S
-    by_hand = f"Ask the user to open {start} in a browser, save the PDF in the project folder and give its path."
+    deadline = time.monotonic() + _DOWNLOAD_S
+    by_hand = f"Ask the user to open {address} in a browser, save the PDF in the project folder and give its path."
+    with open_address(address, "application/pdf,*/*;q=0.5", "datasheet", deadline, by_hand) as (answer, _):
+        _save(answer, target, deadline, by_hand)
+
+
+@contextlib.contextmanager
+def open_address(
+    address: str, accept: str, thing: str, deadline: float, by_hand: str,
+) -> Iterator[Tuple[http.client.HTTPResponse, str]]:
+    """Ask for *address*, go where it leads, and yield the answer with the address that gave it.
+
+    Only the internet is asked, never this computer or its network.
+
+    Args:
+        accept:   What to ask for, as in the header of that name.
+        thing:    What it is, for the texts of errors.
+        deadline: Everything has to be done by then, as :func:`time.monotonic` counts.
+        by_hand:  What the user can do instead.
+
+    Raises:
+        KiCadError: The site cannot be reached or refuses.  Also for what goes wrong in the block.
+    """
+    start = address
     try:
         for _ in range(_MAX_REDIRECTS):
             if is_cancelled():
@@ -468,14 +491,14 @@ def load(address: str, target: Path) -> None:
             timer.start()
             try:
                 connection.request("GET", wanted, headers={
-                    "User-Agent": _USER_AGENT, "Accept": "application/pdf,*/*;q=0.5", "Accept-Encoding": "identity",
+                    "User-Agent": _USER_AGENT, "Accept": accept, "Accept-Encoding": "identity",
                 })
                 answer = connection.getresponse()
                 if answer.status in (301, 302, 303, 307, 308) and answer.getheader("Location"):
                     address = urljoin(address, answer.getheader("Location"))
                     continue
-                _check_answer(answer, address, by_hand)
-                _save(answer, target, deadline, by_hand)
+                _check_answer(answer, address, thing, by_hand)
+                yield answer, address
                 return
             finally:
                 timer.cancel()
@@ -483,16 +506,16 @@ def load(address: str, target: Path) -> None:
     except TimeoutError as exc:
         raise KiCadError(f"{urlsplit(address).hostname} does not answer programs. {by_hand}") from exc
     except (OSError, http.client.HTTPException, ValueError) as exc:
-        raise KiCadError(f"The datasheet could not be loaded: {str(exc) or type(exc).__name__}. {by_hand}") from exc
+        raise KiCadError(f"The {thing} could not be loaded: {str(exc) or type(exc).__name__}. {by_hand}") from exc
     raise KiCadError(f"{start} leads from one address to the next without end. {by_hand}")
 
 
-def _check_answer(answer: http.client.HTTPResponse, address: str, by_hand: str) -> None:
+def _check_answer(answer: http.client.HTTPResponse, address: str, thing: str, by_hand: str) -> None:
     host = urlsplit(address).hostname
     if answer.status in (404, 410):
         raise KiCadError(f"{host} has no document at {address} any more. Look for its new address on the web.")
     if answer.status != 200:
-        raise KiCadError(f"{host} does not let programs load this datasheet (answer {answer.status}). {by_hand}")
+        raise KiCadError(f"{host} does not let programs load this {thing} (answer {answer.status}). {by_hand}")
     if int(answer.getheader("Content-Length") or 0) > MAX_BYTES:
         raise KiCadError(f"This document is larger than {MAX_BYTES >> 20} MB. {by_hand}")
 

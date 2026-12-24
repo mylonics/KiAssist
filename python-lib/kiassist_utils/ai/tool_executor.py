@@ -23,7 +23,7 @@ Example::
     import asyncio
     from kiassist_utils.ai import GeminiProvider, ToolExecutor, AIMessage
 
-    provider = GeminiProvider(api_key="...", model="3-flash")
+    provider = GeminiProvider(api_key="...", model="gemini-helium")
     executor = ToolExecutor(provider, max_iterations=10)
 
     messages = [AIMessage(role="user", content="Open my schematic.")]

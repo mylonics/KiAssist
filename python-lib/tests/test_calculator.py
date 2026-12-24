@@ -192,6 +192,21 @@ def test_crystal_load():
         calculate("crystal_load", load=18, stray=3)
 
 
+def test_lm317():
+    # 1.25 V × (1 + 390 / 240) + 50 µA × 390 Ω, the other way round than a divider.
+    answer = calculate("lm317", vout="3.3V", r_top="240")
+    best = answer["results"][0]
+    assert (best["r_top"], best["r_bottom"]) == ("240Ω", "392Ω") and best["calculation"].endswith("= 3.311V")
+    assert calculate("lm317", r_top=240, r_bottom=720)["results"][0]["vout"] == "5.036V"
+    assert answer["assumed"][:2] == ["vref: 1.25V, usual for an LM317", "adjust current: 50µA, usual for an LM317"]
+    assert calculate("lm317", vout=5)["results"][0]["r_top"] == "240Ω"
+    with pytest.raises(KiCadError, match="above vref"):
+        calculate("lm317", vout=1)
+    # Whoever takes a divider for it is told.
+    assert "kind lm317" in calculate("divider", vref=1.25, vout=3.3, r_top=240)["notes"][0]
+    assert not any("lm317" in note for note in calculate("divider", vin=12, vout=3.3, r_top="10k")["notes"])
+
+
 # ---------------------------------------------------------- combinations
 
 
@@ -233,6 +248,50 @@ def test_trace_width():
     assert any("outside" in note for note in calculate("trace_width", current="50A")["notes"])
     with pytest.raises(KiCadError, match="needs current"):
         calculate("trace_width")
+
+
+# -------------------------------------------------------------- supplies
+
+
+def test_heat():
+    linear = calculate("heat", vin="12V", vout="3.3V", current="500mA", theta="62°C/W")["results"][0]
+    assert (linear["power"], linear["chip_temperature"], linear["fits"]) == ("4.35W", "310°C", False)
+    # The current that comes out brings it just to its limit.
+    limit = calculate("heat", vin="12V", vout="3.3V", current=linear["highest_current"], theta=62)["results"][0]
+    assert limit["chip_temperature"] == "125°C"
+    without = calculate("heat", vin="5V", vout="3.3V", current="300mA", quiescent="5mA")
+    assert without["results"][0]["power"] == "535mW" and any("Give theta" in note for note in without["notes"])
+    switching = calculate("heat", vin="12V", vout="5V", current="3A", efficiency=90, theta=40, ambient=30)["results"][0]
+    assert (switching["power"], switching["chip_temperature"], switching["fits"]) == ("1.67W", "97°C", True)
+    assert calculate("heat", power="1.5W", theta=50)["results"][0]["chip_temperature"] == "115°C"
+    with pytest.raises(KiCadError, match="above vout for a linear regulator"):
+        calculate("heat", vin="3V", vout="5V", current="1A")
+    with pytest.raises(KiCadError, match="above ambient"):
+        calculate("heat", power="1W", ambient=130)
+
+
+def test_buck():
+    answer = calculate("buck", vin="24V", vout="5V", current="3A", frequency="500kHz")
+    assert answer["on_time"] == "417ns" and answer["input_capacitor_rms_current"] == "1.22A"
+    assert [one["inductance"] for one in answer["results"]] == ["6.8µH", "10µH", "15µH"]
+    ten = answer["results"][1]
+    assert number(ten["ripple_current"]) == pytest.approx(5 * (1 - 5 / 24) / 500e3 / 10e-6, rel=0.01)
+    assert number(ten["peak_current"]) == pytest.approx(3 + number(ten["ripple_current"]) / 2, rel=0.01)
+    assert number(ten["least_output_capacitance"]) == pytest.approx(number(ten["ripple_current"]) / 8 / 500e3 / 0.05, rel=0.01)
+    [one] = calculate("buck", vin="12V", vout="3.3V", current="2A", frequency="1.2MHz", inductance="2.2uH")["results"]
+    assert one["inductance"] == "2.2µH" and one["ripple_current"] == "906mA"
+    with pytest.raises(KiCadError, match="above vout"):
+        calculate("buck", vin="3V", vout="5V", current="1A", frequency="1MHz")
+
+
+def test_boost():
+    answer = calculate("boost", vin="3V", vout="5V", current="1A", frequency="1MHz")
+    # 5 W at 90% from 3 V
+    assert answer["input_current"] == "1.85A" and answer["duty_percent"] == 46
+    assert [one["inductance"] for one in answer["results"]] == ["1.5µH", "2.2µH", "3.3µH"]
+    assert number(answer["results"][1]["least_output_capacitance"]) == pytest.approx(0.46 / 1e6 / 0.05, rel=0.01)
+    with pytest.raises(KiCadError, match="below vout"):
+        calculate("boost", vin="5V", vout="5V", current="1A", frequency="1MHz")
 
 
 def test_unknown_kinds_are_named():
