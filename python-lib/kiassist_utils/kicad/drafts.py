@@ -25,7 +25,7 @@ from .changeset import (
 from .checks import Issue, item_names, new_and_fixed, run_checks
 from .circuit import circuit_of_files, reference_key, short_net_name
 from .design import (
-    Design, Files, editor_of, find_design, format_version, read_current, read_open, replace_files, write_copy,
+    Design, Files, editor_of, find_design, format_version, read_current, read_open, read_saved, replace_files, write_copy,
 )
 from .geometry import MM, Box, item_box
 from .pictures import Picture, board_picture, sheet_pictures
@@ -339,7 +339,12 @@ class DraftStore:
             draft = self._work_out(design, root, changes, sync, nets)
             draft.before, draft.source = before, source
             draft.path, draft.edits = str(path), [dict(change) for change in changes]
-            draft.after = {name: (work / name).read_bytes() for name in before}
+            if design.is_board:
+                draft.after = {root.name: root.read_bytes()}
+            else:
+                draft.after = read_saved(Design(root))
+                if taken := [name for name in draft.after if name not in before and (design.folder / name).exists()]:
+                    raise EditError(f"There is already a file {taken[0]} in the project. Give the sheet another file name.")
             draft.pictures = self._draw(draft, root)
         draft.about = list(about)
         self._note_format(draft)
@@ -399,7 +404,8 @@ class DraftStore:
         draft = self.get(draft_id)
         with tempfile.TemporaryDirectory(prefix="kiassist-before-", ignore_cleanup_errors=True) as folder:
             root = write_copy(draft.design, draft.before, Path(folder).resolve())
-            return self._draw(draft, root)
+            # A new sheet has no picture without the change.
+            return self._draw(draft, root, {key: s for key, s in draft.sheets.items() if s.file in draft.before})
 
     def _work_out(
         self, design: Design, root: Path, changes: Sequence[Dict[str, Any]], sync: Any, only_nets: Optional[Sequence[str]],
@@ -474,11 +480,11 @@ class DraftStore:
         )
 
     @staticmethod
-    def _draw(draft: Draft, root: Path) -> List[Picture]:
+    def _draw(draft: Draft, root: Path, sheets: Optional[Dict[str, Sheet]] = None) -> List[Picture]:
         try:
             if draft.design.is_board:
                 return [board_picture(root, draft.changes)]
-            return sheet_pictures(root, draft.sheets, draft.changes)
+            return sheet_pictures(root, draft.sheets if sheets is None else sheets, draft.changes)
         except (OSError, ValueError) as exc:
             logger.warning("No picture of the draft: %s", exc)
             return []
@@ -487,7 +493,7 @@ class DraftStore:
     def _note_format(draft: Draft) -> None:
         older = [
             name for name, content in _touched_files(draft).items()
-            if format_version(draft.before[name]) < format_version(content)
+            if name in draft.before and format_version(draft.before[name]) < format_version(content)
         ]
         if older:
             draft.notes.append(
@@ -513,7 +519,7 @@ class DraftStore:
                 )
 
             now = read_open(draft.design, editor)
-            if any(now.get(name) != draft.before[name] for name in _touched_files(draft)) or (
+            if any(now.get(name) != content for name, content in draft.before.items() if name in _touched_files(draft)) or (
                 draft.sync and read_current(draft.design.partner()) != draft.source
             ):
                 raise KiCadError(
@@ -523,18 +529,20 @@ class DraftStore:
                 raise KiCadError(
                     "KiCad can only update the open board when the schematic is open too. Open both from KiCad's project window."
                 )
+            steps = 1
             with open_document(editor.socket, draft.design.root) as document:
                 if draft.sync:
                     with connect(editor.socket, timeout_ms=60_000) as kicad:
                         kicad.update_board_from_schematic(draft.sync)
                 else:
-                    apply_changes(document, draft.changes, f"KiAssist: {draft.summary}"[:200])
+                    steps = apply_changes(document, draft.changes, f"KiAssist: {draft.summary}"[:200])
                     draft.placed = read_items(document, draft.changes)
             draft.state = "open"
             saved_drafts.save(draft)
             result = self._placed(
                 draft, "KiCad",
-                "It is in the open design as one step, not saved yet. Ctrl+Z in KiCad or kicad_undo takes it back.",
+                f"It is in the open design as {'one step' if steps < 2 else f'{steps} steps'}, not saved yet. "
+                f"{'Ctrl+Z' if steps < 2 else f'{steps} times Ctrl+Z'} in KiCad or kicad_undo takes it back.",
             )
             lost = 0 if draft.sync else len(draft.changes.created) + len(draft.changes.updated) - len(draft.placed)
             if lost:
@@ -581,7 +589,7 @@ class DraftStore:
                 if draft.state != "files":
                     raise KiCadError("The design was open in KiCad when this was placed and is closed now. Open it again first.")
                 touched = _touched_files(draft)
-                replace_files(draft.design.folder, {name: draft.before[name] for name in touched}, dict(touched))
+                replace_files(draft.design.folder, {name: draft.before.get(name) for name in touched}, touched)
             else:
                 if draft.sync:
                     raise KiCadError(f"An update from the schematic can only be undone in KiCad. {by_hand}")
@@ -608,7 +616,7 @@ def _touched_files(draft: Draft) -> Files:
     """Return the files that hold what the draft changes."""
     if draft.design.is_board:
         return draft.after
-    names = {draft.sheets[key].file for key in draft.changes.sheets}
+    names = {draft.sheets[key].file for key in draft.changes.sheets} | (draft.after.keys() - draft.before.keys())
     return {name: draft.after[name] for name in sorted(names)}
 
 

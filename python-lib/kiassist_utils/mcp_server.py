@@ -1298,7 +1298,8 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
     ``kicad_place`` is called with the ``draft_id`` that is returned.  Put
     everything that belongs together into one draft: it becomes one undo step.
     The result says which pins changed their net, which ERC or DRC issues are
-    new, and in ``hard_to_read`` which texts and parts lie on top of each other.
+    new, in ``hard_to_read`` which texts and parts lie on top of each other, and in
+    ``warnings`` what the user should know.
     If something is not as intended, make a corrected draft.
 
     Pins are written ``"U1.5"`` or ``"U1.SDA"``.  Lengths are in millimetres and
@@ -1322,6 +1323,11 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
     * add_no_connect: pins
     * add_wire: points (each [x, y] or a pin), [sheet]
     * add_label: text, pin or x and y, [kind (local, global, hierarchical), shape, direction, sheet]
+    * add_sheet: name, [file, near or x and y, width, height, sheet].  An empty sheet, with a file of its own.  Later
+      changes put parts on it with ``"sheet": "/NAME/"``.  Supplies reach it by themselves, other nets need a
+      hierarchical label on it and a pin.
+    * add_sheet_pins: sheet, [names, side (left, right)].  Pins for its hierarchical labels, all of them without names.
+      Connect one as ``"NAME.LABEL"``, with a net.
     * remove: references and/or ids (of wires, labels and so on)
 
     Board actions:

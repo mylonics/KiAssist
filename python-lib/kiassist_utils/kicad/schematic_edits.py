@@ -41,6 +41,8 @@ EDITS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
     "add_wire": (("points",), ("sheet",)),
     "add_label": (("text",), ("x", "y", "pin", "kind", "shape", "direction", "sheet")),
     "add_no_connect": (("pins",), ()),
+    "add_sheet": (("name",), ("file", "near", "x", "y", "width", "height", "sheet")),
+    "add_sheet_pins": (("sheet",), ("names", "side")),
     "remove": ((), ("references", "ids")),
 }
 
@@ -50,6 +52,10 @@ _BLOCK_PART = (("name", "lib_id"), ("value", "footprint", "fields", "dnp", "unit
 _DIRECTIONS = {"left": 1, "up": 2, "right": 3, "down": 4}
 _OUTWARD = {(-1, 0): 1, (0, -1): 2, (1, 0): 3, (0, 1): 4}
 _SHAPES = {"input": 1, "output": 2, "bidirectional": 3, "tri_state": 4, "passive": 5}
+#: Sides of a sheet by their number in KiCad's API, with the way out.
+_SIDES = {"left": (1, (-1, 0)), "right": (2, (1, 0)), "top": (3, (0, -1)), "bottom": (4, (0, 1))}
+#: A new sheet, and the room between two of its pins.
+_SHEET_SIZE, _SHEET_PITCH = (24 * GRID, 16 * GRID), 2 * GRID
 #: KiCad's frame and the border of its title block.
 _MARGIN = 12 * MM
 
@@ -101,7 +107,7 @@ class SchematicEditor:
     def __init__(self, kicad: Any, schematic: Any, default_sheet: str = "/") -> None:
         self._kicad = kicad
         self._schematic = schematic
-        self._sheets = {sheet.path.path_human_readable or "/": sheet for sheet in schematic.iter_sheets()}
+        self._read_sheets()
         self._default_sheet = default_sheet if default_sheet in self._sheets else "/"
         self._symbols: Optional[List[Any]] = None
         #: References of new parts, by the name the edits use for them.
@@ -113,6 +119,9 @@ class SchematicEditor:
         self._handlers: Dict[str, Callable[..., str]] = {
             name: getattr(self, f"_{name}") for name in EDITS
         }
+
+    def _read_sheets(self) -> None:
+        self._sheets = {sheet.path.path_human_readable or "/": sheet for sheet in self._schematic.iter_sheets()}
 
     # ------------------------------------------------------------- running
 
@@ -176,10 +185,16 @@ class SchematicEditor:
         return found
 
     def _pin(self, name: str) -> Tuple[Any, Pin]:
-        """Resolve ``"U1.5"`` or ``"U1.SDA"``."""
-        match = re.fullmatch(r"\s*([^.:\s]+)[.:](.+?)\s*", str(name))
+        """Resolve ``"U1.5"`` or ``"U1.SDA"``, or the pin of a sheet, ``"Power.VBUS"``."""
+        match = re.fullmatch(r"\s*([^.:]+?)[.:](.+?)\s*", str(name))
         if not match:
             raise EditError(f"Write a pin as REFERENCE.PIN, for example \"U1.5\", not {name!r}.")
+        if match[1] not in self._names and all(s.reference != match[1] for s in self.symbols):
+            if (box := self._sheet_symbol(match[1])) is not None:
+                pins = _sheet_pins(box)
+                if not pins:
+                    raise EditError(f"The sheet {match[1]} has no pins yet. Use add_sheet_pins.")
+                return box, pins[_pick_pin(pins, f"The sheet {match[1]}", match[2])]
         units = self._find(match[1])
         pins = [(unit, pin) for unit in units for pin in symbol_pins(unit) if pin.active]
         return pins[_pick_pin([pin for _, pin in pins], match[1], match[2])]
@@ -361,7 +376,8 @@ class SchematicEditor:
         self._check_block(members, nets, drawing.names, before)
         for net, pin in outside:
             symbol, found = self._pin(pin)
-            if pin_nets(self._schematic).get((symbol.reference, found.number), "").rsplit("/", 1)[-1] != net:
+            reference = getattr(symbol, "reference", "")  # a sheet has none
+            if pin_nets(self._schematic).get((reference, found.number), "").rsplit("/", 1)[-1] != net:
                 self._name_net(self._sheet_of(symbol), found, net)
 
         shown = dict.fromkeys(
@@ -588,6 +604,8 @@ class SchematicEditor:
             return f"Connect {', '.join(map(self._shown, pins))} to {net}"
         if len(found) < 2:
             raise EditError("Give two or more pins, or the net to connect the pin to.")
+        if boxes := [name for name, (symbol, _) in zip(pins, found) if type(symbol).__name__ == "SheetSymbol"]:
+            raise EditError(f"{boxes[0]} is the pin of a sheet. Give a net to connect it.")
         sheets = {self._sheet_of(symbol) for symbol, _ in found}
         if len(sheets) > 1:
             raise EditError("These pins are on different sheets. Give a net to connect them by name.")
@@ -816,7 +834,139 @@ class SchematicEditor:
         return "Remove " + " and ".join(filter(None, [", ".join(references), count]))
 
 
+    # -------------------------------------------------------------- sheets
+
+    def _sheet_symbol(self, name: str) -> Optional[Any]:
+        """Return the box that stands for a sheet, by the name on it or the whole path."""
+        found = [
+            box for parent in self._sheets for box in self._view(parent).get_sheet_symbols()
+            if name.strip("/") in (box.name_field.text.value, f"{parent}{box.name_field.text.value}".strip("/"))
+        ]
+        if len(found) > 1:
+            raise EditError(f"There are several sheets named {name}. Write the whole path, for example \"/Power/{name}\".")
+        return found[0] if found else None
+
+    def _add_sheet(
+        self, name: str, file: str = "", near: str = "", x: Optional[float] = None, y: Optional[float] = None,
+        width: Optional[float] = None, height: Optional[float] = None, sheet: Optional[str] = None,
+    ) -> str:
+        from kipy.geometry import Vector2
+        from kipy.schematic_types import SheetSymbol
+
+        name = str(name).strip()
+        if not name or re.search(r"[/\\.:\"{}\n]", name):
+            raise EditError("A sheet needs a name without / . : and quotes.")
+        anchor = self._find(near)[0] if near else None
+        parent = self._sheet_of(anchor) if anchor is not None and sheet is None else self._sheet_name(sheet)
+        if f"{parent}{name}/" in self._sheets:
+            raise EditError(f"There is already a sheet {parent}{name}/.")
+        if [one.filename for one in self._sheets.values()].count(self._sheets[parent].filename) > 1:
+            raise EditError(f"The sheet {parent} is used more than once, so a new one would be in each of them. Add it in KiCad.")
+        file = str(file).strip() or re.sub(r"[^\w-]+", "_", name).strip("_").lower() + ".kicad_sch"
+        if not re.fullmatch(r"[\w][\w .+-]*\.kicad_sch", file):
+            raise EditError("file must be a plain name that ends in .kicad_sch. It goes into the folder of the project.")
+        if any(one.filename.casefold() == file.casefold() for one in self._sheets.values()):
+            raise EditError(f"{file} is a sheet of this design already. Give another file.")
+
+        size = [
+            _SHEET_SIZE[number] if given is None else max(snap(given * MM), 4 * GRID)
+            for number, given in enumerate((width, height))
+        ]
+        if x is not None and y is not None:
+            left, top = snap(x * MM), snap(y * MM)
+        else:
+            # The name is above, the file below.
+            area = Box(0, -2 * GRID, size[0], size[1] + 2 * GRID)
+            left, top = self._free_area(parent, area, item_box(anchor) if anchor is not None else None)
+        box = SheetSymbol()
+        box.position, box.size = Vector2.from_xy(left, top), Vector2.from_xy(*size)
+        box.border_stroke.width = round(0.1524 * MM)
+        for field, value in (("name_field", name), ("filename_field", file)):
+            shown = getattr(box, field)
+            text = shown.text
+            text.value = value
+            shown.text = text
+            setattr(box, field, shown)
+        _place_sheet_texts(box)
+        self._view(parent).create_items(box)
+        self._read_sheets()
+        where = f"near {self._shown(near)}" if anchor is not None and x is None else f"at {mm(left)}, {mm(top)}"
+        return f"Add the sheet {parent}{name}/ with the file {file} {where}"
+
+    def _add_sheet_pins(self, sheet: str, names: Optional[Sequence[str]] = None, side: str = "") -> str:
+        from kipy.geometry import Vector2
+        from kipy.schematic_types import SheetPin
+
+        if side and side not in ("left", "right"):
+            raise EditError("side must be left or right.")
+        inside = self._sheet_name(sheet)
+        box = self._sheet_symbol(inside)
+        if box is None:
+            raise EditError(f"{inside} is the first sheet, which has no pins. Name one below it.")
+        shapes = {
+            label.text.value: label.shape for label in self._view(inside).get_labels() if type(label).__name__ == "HierarchicalLabel"
+        }
+        there = {pin.text.value for pin in box.pins}
+        if isinstance(names, str):
+            names = [names]
+        wanted = list(dict.fromkeys(names)) if names else sorted(set(shapes) - there)
+        if missing := [name for name in wanted if name not in shapes]:
+            raise EditError(
+                f"There is no hierarchical label {missing[0]!r} on {inside}. There are {', '.join(sorted(shapes)) or 'none'}. "
+                "Add it there first, with add_label and kind hierarchical."
+            )
+        wanted = [name for name in wanted if name not in there]
+        if not wanted:
+            raise EditError(f"Every hierarchical label on {inside} has its pin already.")
+        left, top = box.position.x, box.position.y
+        lowest = {name: max([top, *(pin.position.y for pin in box.pins if pin.side == number)]) for name, (number, _) in _SIDES.items()}
+        made = []
+        for name in wanted:
+            # Signals come in at the left and go out at the right.
+            at = side or ("right" if shapes[name] == _SHAPES["output"] else "left")
+            lowest[at] += _SHEET_PITCH
+            pin = SheetPin()
+            text = pin.text
+            text.value = name
+            pin.text = text
+            pin.shape, pin.side = shapes[name], _SIDES[at][0]
+            pin.spin_style = _DIRECTIONS["right" if at == "left" else "left"]  # the text goes inwards
+            pin.position = Vector2.from_xy(left + (box.size.x if at == "right" else 0), lowest[at])
+            made.append(pin)
+        box.pins = [*box.pins, *made]
+        if (needed := max(lowest["left"], lowest["right"]) + _SHEET_PITCH - top) > box.size.y:
+            box.size = Vector2.from_xy(box.size.x, needed)
+            _place_sheet_texts(box)
+        self._view(self._sheet_of(box)).update_items(box)
+        return f"Add {'pins' if len(wanted) > 1 else 'the pin'} {', '.join(wanted)} to the sheet {inside}"
+
+
 # ----------------------------------------------------------------- helpers
+
+
+def _place_sheet_texts(box: Any) -> None:
+    """Put the name of a sheet above it and its file below, as KiCad does."""
+    from kipy.geometry import Vector2
+
+    gap = MM * 3 // 5
+    for name, y, align in (("name_field", box.position.y - gap, 3), ("filename_field", box.position.y + box.size.y + gap, 1)):
+        field = getattr(box, name)
+        text = field.text
+        attributes = text.attributes
+        attributes.horizontal_alignment, attributes.vertical_alignment = 1, align
+        attributes.size = Vector2.from_xy(GRID, GRID)
+        text.attributes = attributes
+        text.position = Vector2.from_xy(box.position.x, y)
+        field.text, field.visible = text, True
+        setattr(box, name, field)
+
+
+def _sheet_pins(box: Any) -> List[Pin]:
+    ways = dict(_SIDES.values())
+    return [
+        Pin(pin.text.value, pin.text.value, (pin.position.x, pin.position.y), ways.get(pin.side, (-1, 0)), pin.id.value)
+        for pin in box.pins
+    ]
 
 
 class _Member:
