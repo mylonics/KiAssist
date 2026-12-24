@@ -94,6 +94,27 @@ def test_datasheet_errors_say_what_to_do(schematic):
     assert "a web address" in message
 
 
+def test_firmware_pins(tmp_path, monkeypatch):
+    controller = Circuit([
+        Part("U1", value="ESP32-WROOM-32", lib_id="RF_Module:ESP32-WROOM-32", pins=[
+            Pin("U1", "1", "GND", kind="power_in", net="GND"), Pin("U1", "33", "IO21", net="/SDA"),
+            Pin("U1", "36", "IO22", net="/SCL"),
+        ]),
+        Part("U2", value="BME280", pins=[Pin("U2", "3", "SDI", net="/SDA"), Pin("U2", "4", "SCK", net="/SCL")]),
+    ])
+    monkeypatch.setattr(mcp_server, "read_circuit", lambda path: controller)
+    path, main = str(tmp_path / "board.kicad_sch"), tmp_path / "main.cpp"
+    main.write_text("#define PIN_SDA 22\n#define PIN_SCL 21\n")
+    answer = call("design_firmware_pins", path=path, firmware=str(main), reference="U1")
+    assert answer["data"]["result"] == "differs" and len(answer["data"]["wrong"]) == 2
+    assert outcome("design_firmware_pins", json.dumps(answer), False) == "2 pins differ"
+    main.write_text("#define PIN_SDA 21\n#define PIN_SCL 22\n")
+    answer = call("design_firmware_pins", path=path, firmware=str(main), reference="U1")
+    assert outcome("design_firmware_pins", json.dumps(answer), False) == "2 pins match"
+    assert "absolute path" in call("design_firmware_pins", path=path, firmware="main.cpp")["message"]
+    assert "no firmware at" in call("design_firmware_pins", path=path, firmware=str(tmp_path / "gone"), reference="U1")["message"]
+
+
 class TestPartCheck:
     ROWS = [{"pin": "4", "name": "V-"}, {"pin": "8", "name": "V+"}]
 

@@ -46,6 +46,7 @@ from .kicad.design import current_board, current_file, find_design
 from .kicad.drafts import drafts
 from .kicad.fabrication import PackageOptions, make_package
 from .kicad.findings import Dismissals
+from .kicad.firmware_pins import firmware_check
 from .kicad.libraries import check_library
 from .kicad.order_check import check_for_order
 from .kicad.part_check import PartChecks, compare_with_datasheet, subject_of_library, subject_of_part
@@ -2404,6 +2405,29 @@ def simulate_circuit(
             path, analysis, probes or (), sources=sources, time=time, from_hz=from_hz, to_hz=to_hz,
             leave_out=leave_out or (), ideal_opamps=ideal_opamps or (),
         ))
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def design_firmware_pins(path: str, firmware: str, reference: str = "") -> Dict[str, Any]:
+    """Compare the pins a firmware uses with what the schematic connects to them.
+
+    Reads .ioc files of STM32CubeMX, devicetrees, sdkconfig, and pin constants in C, C++, Arduino and MicroPython
+    code.  ``wrong`` needs a change in one of the two: ask the user which one is right.  Look at ``unclear`` yourself.
+    ``not_understood`` and ``connected_but_not_in_the_firmware`` were not compared, so say that too.
+
+    Args:
+        path:      Absolute path of the project, schematic or board.
+        firmware:  Absolute path of the folder with the firmware, or of one of its files.
+        reference: The controller, if there are several, for example ``U1``.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN) or _validate_path(firmware):
+        return _err(err)
+    if not Path(firmware).expanduser().is_absolute():
+        return _err("Give the absolute path of the firmware.")
+    try:
+        return _ok(firmware_check(read_circuit(path), firmware, reference))
     except KiCadError as exc:
         return _err(str(exc))
 

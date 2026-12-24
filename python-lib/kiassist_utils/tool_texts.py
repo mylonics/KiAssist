@@ -55,6 +55,7 @@ _RUNNING: Dict[str, str] = {
     "design_check": "Checking the design",
     "design_power_tree": "Following the supplies",
     "design_pinout": "Reading the pins",
+    "design_firmware_pins": "Comparing with the firmware",
     "design_bench_plan": "Planning the first tests",
     "part_check_pins": "Comparing the part with its datasheet",
     "design_bom": "Listing the parts to buy",
@@ -123,6 +124,15 @@ def _datasheet(data: Mapping[str, Any]) -> str:
     return f"{data['datasheet']['title']}{named}"
 
 
+def _firmware(data: Mapping[str, Any]) -> str:
+    wrong = data["wrong"]
+    if wrong:
+        return f"{count(len(wrong), 'pin')} {'differ' if len(wrong) != 1 else 'differs'}"
+    unclear = len(data["unclear"]) + len(data["names_have_nothing_in_common"])
+    same = f"{count(len(data['same']), 'pin')} {'match' if len(data['same']) != 1 else 'matches'}"
+    return f"{same}, {unclear} unclear" if unclear else same
+
+
 def _listed(thing: str) -> Callable[[Any], str]:
     return lambda data: count(len(data), thing)
 
@@ -156,6 +166,7 @@ _DONE: Dict[str, Callable[[Any], str]] = {
     "design_check": lambda d: count(len(d["findings"]), "finding") if d["findings"] else "Nothing found",
     "design_power_tree": lambda d: count(len(d["rails"]), "supply"),
     "design_pinout": lambda d: f"{d['reference']}, {count(len(d['pins']), 'pin')}",
+    "design_firmware_pins": _firmware,
     "design_bench_plan": lambda d: count(len(d["steps"]), "step"),
     "part_check_pins": lambda d: f"{d['part']} {d['result']}" if d["result"] != "unclear" else f"{d['part']}: not clear yet",
     "design_bom": lambda d: count(d["part_count"], "part"),

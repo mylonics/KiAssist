@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from kiassist_utils.mcp_server import mcp
-from kiassist_utils.tool_policy import RULES, Access, path_problem, review
+from kiassist_utils.tool_policy import RULES, Access, outside_read, path_problem, review
 
 
 def test_every_tool_is_classified_and_says_so_to_clients():
@@ -53,6 +53,21 @@ def test_names_that_sound_like_changes_are_not_reads():
 def test_review(name, arguments, access, always_ask, summary):
     call = review(name, arguments)
     assert (call.access, call.always_ask, call.summary) == (access, always_ask, summary)
+
+
+def test_what_is_read_outside_the_project(tmp_path):
+    project, firmware = tmp_path / "hardware", tmp_path / "firmware"
+    (project / "src").mkdir(parents=True)
+    firmware.mkdir()
+    (firmware / "main.c").write_text("")
+    read = lambda value: outside_read("design_firmware_pins", {"firmware": str(value)}, project)  # noqa: E731
+    assert read(project / "src") is None and read(tmp_path / "missing") is None
+    assert read(firmware) == firmware.resolve() and read(firmware / "main.c") == (firmware / "main.c").resolve()
+    (project / "link").symlink_to(firmware)
+    assert read(project / "link") == firmware.resolve()
+    assert outside_read("part_check_pins", {"datasheet": str(firmware / "main.c")}, project)
+    assert outside_read("part_check_pins", {"reference": "U1"}, project) is None
+    assert outside_read("schematic_open", {"path": str(firmware / "main.c")}, project) is None
 
 
 class TestPaths:

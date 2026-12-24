@@ -83,9 +83,9 @@ GROUPS: Dict[str, ToolGroup] = {
         ("design_bom", "order_check", "order_files", "design_compare"),
     ),
     "cross_checks": ToolGroup(
-        "compare a symbol and its footprint with the pin table of the datasheet, plan the first tests of a new "
-        "board at the bench",
-        ("part_check_pins", "design_bench_plan"),
+        "compare a symbol and its footprint with the pin table of the datasheet, compare the schematic with the "
+        "pins a firmware uses, plan the first tests of a new board at the bench",
+        ("part_check_pins", "design_firmware_pins", "design_bench_plan"),
     ),
     "simulation": ToolGroup(
         "simulate a small analog circuit of the schematic with SPICE", ("simulate_circuit",),

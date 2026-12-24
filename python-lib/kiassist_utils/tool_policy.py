@@ -75,7 +75,7 @@ RULES: Dict[str, ToolRule] = {
         "library_search", "part_search", "part_lookup", "web_search", "block_list", "block_draft",
         "design_check", "design_power_tree", "design_pinout", "design_bom", "design_compare",
         "order_check", "simulate_circuit", "datasheet_read", "calculate",
-        "design_bench_plan", "part_check_pins",
+        "design_firmware_pins", "design_bench_plan", "part_check_pins",
     ),
     # Schematics and boards.  What a draft does is only known from the draft
     # itself, see _review_draft.
@@ -169,11 +169,11 @@ def review(name: str, arguments: Mapping[str, Any]) -> CallReview:
 
 
 #: The argument with which a tool reads something that need not belong to the project.
-_READS_FROM = {"datasheet_read": "source", "part_check_pins": "datasheet"}
+_READS_FROM = {"datasheet_read": "source", "part_check_pins": "datasheet", "design_firmware_pins": "firmware"}
 
 
 def outside_read(name: str, arguments: Mapping[str, Any], project: Optional[Path]) -> Optional[Path]:
-    """Return the file that the call would read, when it is not in *project*.
+    """Return the file or folder that the call would read, when it is not in *project*.
 
     A design or a web page can talk a model into reading a file of the user that
     has nothing to do with the project.  So the user is asked first.
