@@ -41,6 +41,8 @@ from .base import (
     AIToolCall,
     ToolSchema,
     UNREADABLE_ARGUMENTS,
+    WEB_SEARCH_PROMPT,
+    WebAnswer,
     parse_tool_arguments,
 )
 
@@ -115,6 +117,9 @@ _SERVER_FALLBACK_MODELS = frozenset({
 })
 _FALLBACK_BETA = "server-side-fallback-2026-07-01"
 _THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
+
+#: How often a search that the API has paused is taken up again.
+_MAX_RESUMES = 5
 
 _STREAM_MAX_TOKENS = 64_000
 _CHAT_MAX_TOKENS = 16_000  # larger non-streaming requests can time out
@@ -380,6 +385,29 @@ def _usage_dict(usage: Any) -> Dict[str, int]:
     return result
 
 
+def _read_search(blocks: List[Any], usage: Dict[str, int]) -> WebAnswer:
+    """Return the answer in *blocks*, which also have the searches and what was said before them."""
+    pages: List[Any] = []
+    texts: List[Any] = []
+    problem = ""
+    for block in blocks:
+        if block.type == "text":
+            texts.append(block)
+        elif block.type not in ("thinking", "redacted_thinking"):
+            texts = []
+        if block.type == "web_search_tool_result":
+            if isinstance(block.content, list):
+                pages += block.content
+            else:
+                problem = getattr(block.content, "error_code", "") or "unknown error"
+    text = "".join(block.text for block in texts)
+    if not text.strip():
+        raise AIProviderError(f"Claude's web search did not work{f' ({problem})' if problem else ''}. Try again.")
+    cited = [note for block in texts for note in block.citations or [] if note.type == "web_search_result_location"]
+    sources = {page.url: page.title or page.url for page in cited or pages}
+    return WebAnswer(text, [{"title": title, "url": url} for url, title in sources.items()], usage)
+
+
 # ---------------------------------------------------------------------------
 # Provider class
 # ---------------------------------------------------------------------------
@@ -560,6 +588,34 @@ class ClaudeProvider(AIProvider):
             stop_reason=stop_reason,
             provider_content=ClaudeContent(tuple(blocks)),
         )
+
+    def search_web(self, query: str) -> Optional[WebAnswer]:
+        """Search with Anthropic's web search, which runs on their side."""
+        spec = self._spec()
+        kwargs = self._request([AIMessage("user", query)], None, WEB_SEARCH_PROMPT, streaming=False)
+        # The newer one reads only what matters of each page, and comes with the models that think adaptively.
+        version = "web_search_20260318" if spec.adaptive_thinking else "web_search_20250305"
+        kwargs["tools"] = [{"type": version, "name": "web_search", "max_uses": 5}]
+        if "low" in spec.efforts:
+            kwargs["output_config"] = {"effort": "low"}
+        blocks: List[Any] = []
+        usage: Dict[str, int] = {}
+        for _ in range(_MAX_RESUMES + 1):
+            try:
+                response = self._client.beta.messages.create(**kwargs)
+            except _anthropic.AnthropicError as exc:
+                raise _provider_error(exc) from exc
+            blocks += response.content
+            for name, count in _usage_dict(response.usage).items():
+                usage[name] = usage.get(name, 0) + count
+            if response.stop_reason != "pause_turn":
+                break
+            kwargs["messages"] = [*kwargs["messages"], {"role": "assistant", "content": response.content}]
+            if response.container:
+                kwargs["container"] = response.container.id
+        if response.stop_reason == "refusal":
+            raise _refusal_error(response)
+        return _read_search(blocks, usage)
 
     async def chat_stream(
         self,

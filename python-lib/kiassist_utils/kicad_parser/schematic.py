@@ -13,7 +13,7 @@ Typical usage::
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
 
@@ -194,6 +194,8 @@ class SchematicSymbol:
     properties: List[Property] = field(default_factory=list)
     alternates: Dict[str, str] = field(default_factory=dict)  #: pin number -> the function in use
     uuid: KiUUID = field(default_factory=KiUUID)
+    #: Reference and unit on each use of the sheet, by the ids of the sheets that lead there.
+    instances: Dict[str, Tuple[str, int]] = field(default_factory=dict)
 
     @property
     def reference(self) -> str:
@@ -226,7 +228,19 @@ class SchematicSymbol:
                 str(pin[1]): str(_atom(pin, "alternate")) for pin in _find_all(tree, "pin") if _find(pin, "alternate")
             },
             uuid=_uuid(tree),
+            instances={
+                str(use[1]): (str(_atom(use, "reference", "")), int(_atom(use, "unit", 1)))
+                for project in _find_all(_find(tree, "instances") or [], "project") for use in _find_all(project, "path")
+            },
         )
+
+    def on(self, path: str) -> "SchematicSymbol":
+        """Return this symbol as it is on one use of its sheet."""
+        reference, unit = self.instances.get(path, ("", self.unit))
+        if not reference:
+            return self
+        others = [entry for entry in self.properties if entry.key != "Reference"]
+        return replace(self, unit=unit, properties=[Property("Reference", reference), *others])
 
     def to_sheet(self, position: Position) -> Position:
         """Return where a point of the library symbol is on the sheet."""
@@ -335,7 +349,7 @@ class Schematic:
 
         This only follows wires on one sheet, and leaves out nets without a
         label or power symbol.  KiCad knows better:
-        :func:`kiassist_utils.kicad.editor.read_nets`.
+        :func:`kiassist_utils.kicad.circuit.read_circuit`.
         """
         nets = _Nets()
         wires = [[_key(point) for point in wire.pts] for wire in self.wires if wire.pts]

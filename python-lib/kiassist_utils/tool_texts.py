@@ -23,13 +23,11 @@ def declined(reason: str) -> str:
 
 _RUNNING: Dict[str, str] = {
     "web_search": "Searching the web",
+    "web_read": "Reading the web page",
     "schematic_open": "Reading the schematic",
-    "schematic_list_symbols": "Listing components",
     "schematic_get_symbol": "Inspecting a component",
     "schematic_get_nets": "Reading nets",
     "schematic_find_pins": "Finding pins",
-    "schematic_get_power_pins": "Finding power pins",
-    "schematic_query": "Analysing the schematic",
     "schematic_lint": "Checking the schematic",
     "schematic_search": "Searching the schematic",
     "schematic_run_erc": "Running ERC",
@@ -40,6 +38,8 @@ _RUNNING: Dict[str, str] = {
     "pcb_list_nets": "Listing nets",
     "pcb_list_footprints": "Listing footprints",
     "pcb_list_tracks": "Listing tracks",
+    "pcb_nearby": "Measuring on the board",
+    "pcb_free_space": "Looking for free space",
     "pcb_list_vias": "Listing vias",
     "pcb_get_rules": "Reading the rules of the board",
     "pcb_score_placement": "Rating the placement",
@@ -142,11 +142,10 @@ def _listed(thing: str) -> Callable[[Any], str]:
 
 
 _DONE: Dict[str, Callable[[Any], str]] = {
-    "schematic_open": lambda d: count(d["component_count"], "component"),
-    "schematic_list_symbols": _listed("component"),
+    "schematic_open": lambda d: count(d["component_count"], "component") + (
+        f" on {len(d['sheets'])} sheets" if len(d["sheets"]) > 1 else ""),
     "schematic_search": lambda d: f"{len(d)} found",
     "schematic_find_pins": _listed("pin"),
-    "schematic_get_power_pins": _listed("pin"),
     "schematic_get_nets": _listed("net"),
     "schematic_get_symbol": lambda d: f"{d['reference']}, {d['value']}",
     "schematic_run_erc": _check,
@@ -157,6 +156,8 @@ _DONE: Dict[str, Callable[[Any], str]] = {
     "pcb_list_nets": _listed("net"),
     "pcb_list_footprints": _listed("footprint"),
     "pcb_list_tracks": _listed("track"),
+    "pcb_nearby": lambda d: f"{count(d['parts'], 'part')} near {d['place']}",
+    "pcb_free_space": lambda d: f"{count(d['places'], 'place')} near {d['near']}",
     "pcb_list_vias": _listed("via"),
     "library_search": lambda d: f"{len(d['found'] or d['libraries'])} found",
     "kicad_status": _status,
@@ -183,6 +184,8 @@ _DONE: Dict[str, Callable[[Any], str]] = {
     "order_files": lambda d: d["summary"],
     "simulate_circuit": lambda d: "; ".join(d["summary"][:2]) or count(len(d["results"]), "result"),
     "datasheet_read": _datasheet,
+    "web_search": lambda d: count(len(d["sources"] if "sources" in d else d["results"]), "page"),
+    "web_read": lambda d: d["title"] or d["address"],
     "part_search": lambda d: f"{len(d['in_design']) + len(d['in_libraries']) + len(d['found'])} found",
     "project_requirement": lambda d: count(len(d["requirements"]), "requirement"),
 }

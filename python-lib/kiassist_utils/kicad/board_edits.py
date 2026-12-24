@@ -10,18 +10,22 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..cancellation import Cancelled, is_cancelled
+from ..kicad_parser.pcb import PCBBoard
+from ..kicad_parser.sexpr import parse
 from .board_making import add_keepout, add_mounting_holes, add_outline, add_zone, fit_enclosure
 from .board_rules import RULE_EDITS, RuleEditor
+from .board_space import free_space
 from .circuit import reference_key
 from .geometry import MM, mm
 from .repeat_layout import repeat_layout
 from .router import route
 from .schematic_edits import EditError, check_edit
+from .session import KiCadError
 
 #: ``action: (required, optional)`` keys.
 EDITS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
-    "move_footprint": (("reference",), ("x", "y", "rotation", "side")),
-    "add_footprint": (("lib_id", "x", "y"), ("rotation", "side", "reference")),
+    "move_footprint": (("reference",), ("x", "y", "near", "rotation", "side")),
+    "add_footprint": (("lib_id",), ("x", "y", "near", "rotation", "side", "reference")),
     "add_track": (("points",), ("layer", "net", "width")),
     "add_via": (("net", "x", "y"), ("diameter", "drill")),
     "add_outline": ((), ("width", "height", "x", "y", "corner_radius", "replace", "points")),
@@ -41,6 +45,8 @@ SYNC = "update_from_schematic"
 _SYNC_EDIT = {SYNC: ((), ("delete_extra",))}
 
 _SIDES = ("front", "back")
+#: How much farther from its pin a part may go to keep clear of tracks.
+_DETOUR_MM = 1.0
 
 
 class BoardEditor:
@@ -130,15 +136,18 @@ class BoardEditor:
 
     def _move_footprint(
         self, reference: str, x: Optional[float] = None, y: Optional[float] = None,
-        rotation: Optional[float] = None, side: Optional[str] = None,
+        near: str = "", rotation: Optional[float] = None, side: Optional[str] = None,
     ) -> str:
         from kipy.geometry import Angle, Vector2
 
-        if x is None and y is None and rotation is None and side is None:
+        if x is None and y is None and rotation is None and side is None and not near:
             raise EditError("Nothing to change was given.")
         footprint = self._footprint(reference)
         if footprint.locked:
             raise EditError(f"{reference} is locked. The user has to unlock it in KiCad first.")
+        beside = ""
+        if near:
+            x, y, rotation, side, beside = self._free_place(near, reference, reference, x, y, rotation, side)
         attached = self._attached(footprint)
         if side is not None and side != _side(footprint):
             _check_side(side)
@@ -157,7 +166,30 @@ class BoardEditor:
         now = self._footprint(reference)
         turned = f", turned to {now.orientation.degrees:g}°" if rotation is not None else ""
         flipped = f", on the {_side(now)}" if side is not None else ""
-        return f"Move {reference} to {mm(now.position.x)}, {mm(now.position.y)}{turned}{flipped}"
+        return f"Move {reference} to {mm(now.position.x)}, {mm(now.position.y)}{turned}{flipped}{beside}"
+
+    def _free_place(
+        self, near: str, part: str, name: str, x: Optional[float], y: Optional[float], rotation: Optional[float],
+        side: Optional[str],
+    ) -> Tuple[float, float, float, str, str]:
+        """Return the closest place to *near* where *part* fits as the board is now, and how to say it."""
+        if x is not None or y is not None:
+            raise EditError("Give near, or x and y, not both.")
+        # The parts that were placed by the changes before this one count too.
+        board = PCBBoard._from_tree(parse(self._board.get_as_string()))
+        try:
+            found = free_space(
+                board, str(near), part, side=side or "", project=self._board.document.project.path or None, rotation=rotation,
+            )
+        except KiCadError as exc:
+            raise EditError(str(exc)) from None
+        # A little farther is better than on top of a track.
+        places = found["places"]
+        place = next((one for one in places if "on_top_of" not in one and one["mm"] < places[0]["mm"] + _DETOUR_MM), places[0])
+        if under := place.get("on_top_of"):
+            nets = ", ".join(sorted({net for names in under.values() for net in names if net})) or "no net"
+            self.notes.append(f"{name} lies on top of tracks or vias of {nets}, which have to be moved.")
+        return place["x"], place["y"], place["rotation"], found["side"], f", {place['mm']:g} mm from {found['near']}"
 
     def _attached(self, footprint: Any) -> int:
         """Return how many track ends are at the pads of *footprint*."""
@@ -167,7 +199,8 @@ class BoardEditor:
         )
 
     def _add_footprint(
-        self, lib_id: str, x: float, y: float, rotation: float = 0, side: str = "front", reference: str = "",
+        self, lib_id: str, x: Optional[float] = None, y: Optional[float] = None, near: str = "",
+        rotation: Optional[float] = None, side: Optional[str] = None, reference: str = "",
     ) -> str:
         from kipy.errors import ApiError
         from kipy.geometry import Angle, Vector2
@@ -175,7 +208,14 @@ class BoardEditor:
 
         if ":" not in lib_id:
             raise EditError(f"lib_id must be LIBRARY:FOOTPRINT, not {lib_id!r}.")
-        _check_side(side)
+        if side is not None:
+            _check_side(side)
+        beside = ""
+        if near:
+            x, y, rotation, side, beside = self._free_place(near, lib_id, reference or lib_id, x, y, rotation, side)
+        elif x is None or y is None:
+            raise EditError("Give x and y, or near.")
+        rotation, side = rotation or 0, side or "front"
         if reference and any(_reference(f) == reference for f in self._board.get_footprints()):
             raise EditError(f"{reference} is already on the board.")
         try:
@@ -191,11 +231,13 @@ class BoardEditor:
             text.value = reference
             field.text = text
             footprint.reference_field = field
-            self._board.update_items(footprint)
+        # KiCad turns a part along when it puts it on the back.
+        footprint.orientation = Angle.from_degrees(rotation)
+        self._board.update_items(footprint)
         self.notes.append(
             f"{reference or lib_id} is not in the schematic, so updating the board from the schematic can remove it."
         )
-        return f"Add {reference + ' from ' if reference else ''}{lib_id} at {x:g}, {y:g}"
+        return f"Add {reference + ' from ' if reference else ''}{lib_id} at {x:g}, {y:g}{beside}"
 
     def _add_track(
         self, points: Sequence[Any], layer: str = "F.Cu", net: str = "", width: Optional[float] = None,

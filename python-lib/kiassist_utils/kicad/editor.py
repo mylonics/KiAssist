@@ -35,14 +35,6 @@ def status() -> Dict[str, Any]:
     return found
 
 
-def read_nets(path: str) -> Optional[Dict[str, List[str]]]:
-    """Return every net of a schematic with its pins, or ``None`` without KiCad 11."""
-    if find_kicad_cli(MIN_API_VERSION) is None:
-        return None
-    circuit = read_circuit(path)
-    return {net: [f"{pin.part}:{pin.number}" for pin in circuit.nets[net]] for net in sorted(circuit.nets)}
-
-
 def show(path: str, references: Sequence[str] = (), ids: Sequence[str] = (), nets: Sequence[str] = ()) -> Dict[str, Any]:
     """Select items in the open KiCad and bring them into view."""
     from kipy.errors import KiCadError as KipyError

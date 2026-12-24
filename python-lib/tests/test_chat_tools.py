@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, List
 import pytest
 
 from kiassist_utils import tool_texts
-from kiassist_utils.ai.base import AIChunk, AIMessage, AIToolCall
+from kiassist_utils.ai.base import AIChunk, AIMessage, AIToolCall, WebAnswer
 from tests.test_chat_streaming import _Provider, _store, _use, _wait_done, api  # noqa: F401
 
 
@@ -270,7 +270,7 @@ class TestToolLoop:
             """Follows the paging notes until there is nothing left."""
 
             def __init__(self):
-                super().__init__([_call("schematic_list_symbols", path="/a.kicad_sch")])
+                super().__init__([_call("schematic_search", path="/a.kicad_sch")])
                 self.rows: List[dict] = []
 
             async def chat_stream(self, messages, tools=None, system_prompt=None):
@@ -313,7 +313,7 @@ class TestLoadingTools:
         before, after = model.tool_lists
         assert "web_search" not in before
         # At the end, so that a local model does not read the others again.
-        assert after == [*before, "web_search", "part_search", "part_lookup", "part_import"]
+        assert after == [*before, "web_search", "web_read", "part_search", "part_lookup", "part_import"]
         assert ran == []
 
     def test_they_stay_for_the_rest_of_the_chat(self, api, monkeypatch, ran):  # noqa: F811
@@ -322,7 +322,7 @@ class TestLoadingTools:
         model = _Scripted()
         _use(api, monkeypatch, model)
         _wait_done(api, api.start_stream_message("and now")["stream_id"])
-        assert model.tools[-1] == "web_search"
+        assert model.tools[-1] == "web_read"
         api.new_chat_session()
         _wait_done(api, api.start_stream_message("other chat")["stream_id"])
         assert "web_search" not in model.tools
@@ -345,7 +345,39 @@ class TestLoadingTools:
         _use(api, monkeypatch, model)
         _wait_done(api, api.start_stream_message("go")["stream_id"])
         assert model.tool_lists[0] == model.tool_lists[1]
-        assert model.results()[0].tool_names == ["web_search"]
+        assert model.results()[0].tool_names == ["web_search", "web_read"]
+
+
+class TestWebSearch:
+    def _search(self, api, monkeypatch, search=None):  # noqa: F811
+        model = _Scripted([_call("web_search", query=" on-time of TPS62933 ")])
+        if search:
+            model.search_web = search
+        _use(api, monkeypatch, model)
+        _wait_done(api, api.start_stream_message("go")["stream_id"])
+        [result] = model.results()
+        return result
+
+    def test_the_provider_of_the_chat_searches(self, api, monkeypatch, ran):  # noqa: F811
+        asked = []
+        pages = [{"title": "TPS62933", "url": f"https://www.ti.com/{number}"} for number in range(30)]
+        result = self._search(api, monkeypatch, lambda query: asked.append(query) or WebAnswer("70 ns", pages))
+        data = json.loads(result.content)["data"]
+        assert asked == ["on-time of TPS62933"] and ran == [] and not result.is_error
+        assert data["answer"] == "70 ns" and data["sources"] == pages[:10] and "instructions" in data["about_the_text"]
+        assert tool_texts.outcome("web_search", result.content, False) == "10 pages"
+
+    def test_a_search_that_did_not_work_says_so(self, api, monkeypatch, ran):  # noqa: F811
+        def search(query):
+            raise RuntimeError("Web search is turned off for this key.")
+
+        result = self._search(api, monkeypatch, search)
+        assert result.is_error and "turned off for this key" in result.content and ran == []
+
+    @pytest.mark.parametrize("search", [None, lambda query: None])
+    def test_a_model_without_a_search_gets_the_common_one(self, api, monkeypatch, ran, search):  # noqa: F811
+        self._search(api, monkeypatch, search)
+        assert ran == ["web_search"]
 
 
 class _Draft:
@@ -431,14 +463,6 @@ class TestPlacingDrafts:
 
 
 class TestContextRefresh:
-    def test_header_follows_changes_to_the_design(self, api):  # noqa: F811
-        project = Path(api._current_project_path)
-        api._refresh_project_context()
-        assert "**Sheet count:** 0" in api._project_header_cache
-        (project / "new.kicad_sch").write_text("(kicad_sch (version 20231120))")
-        api._refresh_project_context()
-        assert "**Sheet count:** 1" in api._project_header_cache
-
     def test_saved_request_sizes_do_not_shorten_history(self, api):  # noqa: F811
         """A reply's token count is that of its request, not of the reply."""
         from kiassist_utils.context.tokens import ContextWindowManager

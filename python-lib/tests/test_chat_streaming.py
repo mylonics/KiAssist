@@ -82,7 +82,7 @@ def api(tmp_path, monkeypatch):
     instance = KiAssistAPI()
     instance._current_project_path = str(project)
     instance.current_provider_name = "gemini"
-    instance.current_model = "3-flash"
+    instance.current_model = "gemini-helium"
     yield instance
     instance.shutdown()
 
@@ -277,10 +277,10 @@ class TestProviderSelection:
 
         monkeypatch.setattr("kiassist_utils.ai.gemini.GeminiProvider", boom)
         api.current_provider_name = "openai"
-        api.current_model = "gpt-4o"
-        result = api.set_provider("gemini", "3-flash")
+        api.current_model = "gpt-6.2-sol"
+        result = api.set_provider("gemini", "gemini-helium")
         assert result["success"] is False
-        assert (api.current_provider_name, api.current_model) == ("openai", "gpt-4o")
+        assert (api.current_provider_name, api.current_model) == ("openai", "gpt-6.2-sol")
 
     def test_fetched_and_manual_models_are_accepted(self, api):
         api._fetched_models["gemini"] = [{"id": "gemini-2.5-pro", "name": "Gemini 2.5 Pro"}]

@@ -46,6 +46,8 @@ touch its files.
 | `board_making.py`, `enclosure.py`, `repeat_layout.py` | outline, mounting holes, zones, keep-outs; an outline for an enclosure; the same layout for copies of a sheet |
 | `board_rules.py` | net classes, minimum sizes and custom rules |
 | `placement.py` | how long the missing connections are, and where they cross |
+| `board_space.py` | what is near a part, a pin or a point, with real distances; where a part fits |
+| `stackup.py`, `impedance.py` | the layers with thickness and planes; the impedance of a track or pair, from the field around it |
 | `router.py`, `router_install.py` | routes a draft with KiCadRoutingTools; downloads that program |
 | `circuit.py`, `values.py`, `kinds.py` | parts, pins and nets of a design, and what they mean |
 | `rules.py`, `requirements_check.py`, `findings.py` | electrical rules, the user's requirements, what was found and dismissed |
@@ -100,9 +102,9 @@ the others with `load_tools`, by group. Skills are read with `load_skill`; see
 
 | | Tools |
 |---|---|
-| Core | `schematic_open` `schematic_search` `schematic_get_symbol` `schematic_get_nets` `schematic_run_erc` `pcb_open` `pcb_get_footprint` `pcb_run_drc` `library_search` `design_check` `datasheet_read` `calculate` `kicad_status` `kicad_draft` `kicad_place` `kicad_undo` `kicad_show` `kicad_picture` |
+| Core | `schematic_open` `schematic_search` `schematic_get_symbol` `schematic_get_nets` `schematic_run_erc` `pcb_open` `pcb_get_footprint` `pcb_nearby` `pcb_free_space` `pcb_run_drc` `library_search` `design_check` `datasheet_read` `calculate` `kicad_status` `kicad_draft` `kicad_place` `kicad_undo` `kicad_show` `kicad_picture` |
 | `blocks` | `block_list` `block_draft` `block_save` |
-| `schematic_details` | `design_power_tree` `design_pinout` `schematic_list_symbols` `schematic_find_pins` `schematic_get_power_pins` `schematic_query` `schematic_lint` |
+| `schematic_details` | `design_power_tree` `design_pinout` `schematic_find_pins` `schematic_lint` |
 | `board_details` | `pcb_get_layer_stackup` `pcb_list_nets` `pcb_list_footprints` `pcb_list_tracks` `pcb_list_vias` `pcb_get_rules` `pcb_score_placement` `board_fit_print` `router_install` |
 | `symbol_library` | `symbol_lib_…`: list, open, get, create, modify, add pin, bulk update, delete |
 | `footprint_library` | `footprint_…`: list, open, get, create, modify, add, remove and renumber pads |
@@ -111,7 +113,7 @@ the others with `load_tools`, by group. Skills are read with `load_skill`; see
 | `cross_checks` | `part_check_pins` `design_firmware_pins` `design_bench_plan` |
 | `simulation` | `simulate_circuit` |
 | `project` | `project_requirement` `project_get_context` `project_read_memory` `project_write_memory` `project_create` `kicad_get_project_info` |
-| `web` | `web_search` |
+| `web` | `web_search` `web_read` |
 
 Every tool answers `{"status": "ok", "data": …}` or `{"status": "error", "message": "…"}`.
 Large answers are cut and can be read on with `tool_result_page`.
@@ -136,6 +138,13 @@ Datasheets load without a question from the makers and distributors in `datashee
 From any other site `datasheet_read` refuses and says where to look first. If the model finds
 nothing better, KiAssist shows the address and asks. It also asks before it reads a PDF or a
 firmware outside the project (`outside_read`), and each time before it installs the router.
+`web_read` opens pages of these sites without a question and asks for any other site.
+
+`web_search` uses the search of the model that the chat runs on: Gemini, OpenAI, Claude, or
+Claude Code. KiAssist never sends a question to a provider the user did not pick for the chat.
+Codex, local models and other MCP clients have no search of their own here; for them it asks
+DuckDuckGo, which often answers programs with a puzzle. Then the tool says that it did not
+work, instead of finding nothing.
 
 ### Adding a tool
 

@@ -81,9 +81,18 @@ def _root_of(project: Path) -> Path:
 def find_design(path: str | os.PathLike) -> Design:
     """Return the design that *path* belongs to.
 
-    *path* can be a project, a board, or any sheet of a schematic.
+    *path* can be a project, its folder, a board, or any sheet of a schematic.
     """
     path = Path(os.path.abspath(Path(path).expanduser()))
+    if path.is_dir():
+        projects = sorted(path.glob("*.kicad_pro"))
+        if len(projects) != 1:
+            names = ", ".join(project.name for project in projects)
+            raise KiCadError(
+                f"{path} has more than one project: {names}. Give the path of one." if projects
+                else f"There is no KiCad project in {path}."
+            )
+        [path] = projects
     if path.suffix not in (".kicad_pro", ".kicad_sch", ".kicad_pcb"):
         raise KiCadError(f"{path.name} is not a KiCad schematic, board or project.")
     if not path.is_file():

@@ -12,6 +12,7 @@ import math
 import re
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from .impedance import CrossSection, line_of, solve_for
 from .session import KiCadError
 from .values import format_value, parse_value, rated_voltage
 
@@ -108,7 +109,7 @@ class _Inputs:
         if name not in self.given:
             self.assumed.append(f"{name.replace('_', ' ')}: {default:g}{unit}")
             return default
-        match = re.fullmatch(r"(\d+(?:[.,]\d+)?)\s*(?:°?\s*[CK])?", str(self.given[name]).strip())
+        match = re.fullmatch(r"(\d+(?:[.,]\d+)?)\s*(?:°?\s*[CK](?:/W)?)?", str(self.given[name]).strip())
         if not match:
             raise KiCadError(f"{name} = {self.given[name]!r} cannot be read. Write a number, like {default:g}.")
         return float(match[1].replace(",", "."))
@@ -126,7 +127,7 @@ class _Inputs:
         return self.percent(name, _TOLERANCE[series], f", usual for {series}")
 
 
-_EXAMPLES = {"": "0.5", "V": "3.3V", "A": "20mA", "Ω": "4.7k", "F": "100nF", "H": "10uH", "Hz": "1kHz", "s": "300ns"}
+_EXAMPLES = {"": "0.5", "V": "3.3V", "A": "20mA", "Ω": "4.7k", "F": "100nF", "H": "10uH", "Hz": "1kHz", "s": "300ns", "W": "1.2W"}
 _TOO_MUCH = {"F": 1.0, "H": 100.0, "s": 10.0}
 
 
@@ -255,10 +256,57 @@ def _divider(inputs: _Inputs) -> Dict[str, Any]:
     formula = "Vout = Vref × (1 + R_top / R_bottom)" if feedback else f"Vout = Vin × {lower} / (R_top + {lower})"
     return _answer(
         inputs, formula, _best(result(*pair) for pair in pairs),
+        "Here vref is between the feedback pin and ground. For an LM317, LM1117 or AMS1117-ADJ this is wrong: their "
+        "reference is between the output and ADJ. Use the kind lm317 for them." if feedback else "",
         "The current into the feedback pin is not included." if feedback else
         "" if load else
         "This is without a load. Whatever draws current from the middle lowers the voltage; give it as load.",
         "" if not feedback or inputs.has("vref_tolerance") else
+        "The worst case only covers the resistors. Give vref_tolerance from the datasheet to include the regulator.",
+    )
+
+
+def _lm317(inputs: _Inputs) -> Dict[str, Any]:
+    """The two resistors of a regulator that holds its reference between its output and ADJ."""
+    vout, bottom = inputs.amount("vout", "V"), inputs.amount("r_bottom", "Ω")
+    if vout is None and bottom is None:
+        raise KiCadError("lm317 needs vout, the voltage to reach, or r_bottom (ADJ to ground) to get the voltage.")
+
+    def usual(name: str, unit: str, value: float) -> float:
+        if (given := inputs.amount(name, unit)) is not None:
+            return given
+        inputs.assumed.append(f"{name.replace('_', ' ')}: {format_value(value, unit)}, usual for an LM317")
+        return value
+
+    vref, adjust = usual("vref", "V", 1.25), usual("adjust_current", "A", 50e-6)
+    top = usual("r_top", "Ω", 240)
+    if vout is not None and vout <= vref:
+        raise KiCadError(f"vout has to be above vref ({_shown(vref, 'V')}); this regulator cannot go lower.")
+    if bottom:
+        values, t = [bottom], inputs.percent("tolerance", 1.0)
+    else:
+        series = inputs.series("E96")
+        t = inputs.tolerance(series)
+        values = nearest((vout - vref) / (vref / top + adjust), series, 3)
+    vref_t = inputs.percent("vref_tolerance")
+
+    def output(v: float, r1: float, r2: float) -> float:
+        return v * (1 + r2 / r1) + adjust * r2
+
+    results = []
+    for r2 in values:
+        value = output(vref, top, r2)
+        results.append({
+            "r_top": _ohms(top), "r_bottom": _ohms(r2), "vout": _shown(value, "V"), **_off(value, vout),
+            "worst_case": _span(_corners(output, (vref, vref_t), (top, t), (r2, t)), "V"),
+            "current": format_value(vref / top, "A"),
+            "calculation": f"{_shown(vref, 'V')} × (1 + {_ohms(r2)} / {_ohms(top)}) + {format_value(adjust, 'A')} × {_ohms(r2)} = {_shown(value, 'V')}",
+        })
+    return _answer(
+        inputs, "Vout = Vref × (1 + R_bottom / R_top) + I_ADJ × R_bottom", _best(results),
+        "r_top goes from the output to ADJ, r_bottom from ADJ to ground. Take vref and the current of ADJ from the datasheet.",
+        "The current through r_top is the smallest load that is always there. An LM317 can need up to 10mA to hold its voltage.",
+        "" if inputs.has("vref_tolerance") else
         "The worst case only covers the resistors. Give vref_tolerance from the datasheet to include the regulator.",
     )
 
@@ -695,6 +743,187 @@ def _outside_of_ipc(current: float, rise: float, width: float) -> str:
     return ""
 
 
+#: Tracks that a board maker can still make, and that still are tracks, in mm.
+_NARROWEST, _WIDEST = 0.05, 8.0
+
+
+def _impedance(inputs: _Inputs) -> Dict[str, Any]:
+    height = _length(inputs, "height")
+    if not height:
+        raise KiCadError(
+            "impedance needs height: the distance from the track to the next plane, from the stackup "
+            "(pcb_get_layer_stackup), like 0.21mm."
+        )
+    width, gap = _length(inputs, "width"), _length(inputs, "gap")
+    wanted = inputs.amount("target", "Ω", "" if width else "the impedance to reach, like 90, or width to get the impedance")
+    pair = str(inputs.given.get("pair", "")).lower() in ("true", "yes", "1") or bool(gap)
+    if pair and not gap and not width:
+        raise KiCadError("A pair needs its gap or its width too, for example the smallest gap of the board maker, 0.15mm.")
+    if pair and not gap and not wanted:
+        raise KiCadError("A pair needs its gap, or target to get the gap.")
+    epsilon = inputs.number("epsilon_r", 4.4, ", usual for FR4")
+    second = _length(inputs, "second_height")
+    beside = _length(inputs, "coplanar_gap")
+    if second and beside:
+        raise KiCadError("coplanar_gap only works for an outer layer, without second_height.")
+    mask = 0.0
+    if not second and str(inputs.given.get("mask", "")).strip().lower() not in ("0", "no", "none", "false"):
+        mask = _length(inputs, "mask", 0.02, "20µm of solder mask over the tracks")
+    shape = CrossSection(
+        width=width, height=height, epsilon_r=epsilon, thickness=_length(inputs, "thickness", 0.035, "35µm (1 oz) of copper"),
+        gap=gap, second_height=second, coplanar_gap=beside, mask=mask,
+    )
+    if epsilon < 1:
+        raise KiCadError("epsilon_r cannot be below 1.")
+    if max(width, gap, height, second, beside) > 50:
+        raise KiCadError("The lengths are in mm; more than 50 mm cannot be right.")
+
+    if not width:
+        solved = solve_for(shape, wanted, "width", _NARROWEST, _WIDEST)
+    elif pair and not gap:
+        solved = solve_for(shape, wanted, "gap", _NARROWEST, _WIDEST)
+    else:
+        solved = shape
+    if solved is None:
+        name = "width" if not width else "gap"
+        raise KiCadError(
+            f"No {name} from {_NARROWEST:g} to {_WIDEST:g} mm gives {_ohms(wanted)} at this height. "
+            "Change the other lengths, or use a layer that is closer to a plane."
+        )
+    # Board makers work in steps of 0.001 mm at best.
+    solved = CrossSection(**{**solved.__dict__, "width": round(solved.width, 3), "gap": round(solved.gap, 3)})
+    line = line_of(solved)
+    thinner, thicker = (
+        line_of(CrossSection(**{**solved.__dict__, "height": height * by, "second_height": second * by})).impedance
+        for by in (0.9, 1.1)
+    )
+    found: Dict[str, Any] = {"width": f"{solved.width:g}mm"}
+    if pair:
+        found["gap"] = f"{solved.gap:g}mm"
+    found.update({
+        "differential_impedance" if pair else "impedance": f"{line.impedance:.1f}Ω",
+        **({"error_percent": round(100 * (line.impedance / wanted - 1), 1) + 0.0} if wanted else {}),
+        "with_height_10_percent_off": f"{thinner:.1f}Ω to {thicker:.1f}Ω",
+        "epsilon_effective": round(line.epsilon_effective, 2), "delay": f"{line.delay:.2f}ps/mm",
+    })
+    return _answer(
+        inputs, "field calculation over the cross section (method of moments), Z = 1 / (c × √(C × C_air))", [found],
+        "It is within about 2% of a field solver for these numbers. The calculator of the board maker knows the real "
+        "stackup; compare with it when the board is made with controlled impedance.",
+        "Without second_height the track is on an outer layer. Ground on the same layer closer than about twice the "
+        "height lowers the impedance; give its distance as coplanar_gap." if not second and not beside else "",
+        "The plane has to be there without a gap along the whole track, or this number means nothing.",
+        "Tracks or gaps below 0.1mm cost extra at most board makers, or cannot be made."
+        if min(solved.width, solved.gap or 1, beside or 1) < 0.1 else "",
+    )
+
+
+# ---------------------------------------------------------------- supplies
+
+
+def _heat(inputs: _Inputs) -> Dict[str, Any]:
+    power = inputs.amount("power", "W")
+    current = None if power else inputs.amount(
+        "current", "A", "the current it delivers, with vin and vout; or power, what it turns into heat",
+    )
+    if power is None:
+        vin, vout = inputs.amount("vin", "V", "the voltage in"), inputs.amount("vout", "V", "the voltage out")
+        if efficiency := inputs.percent("efficiency"):
+            each = vout * (1 / efficiency - 1)
+            formula = f"{_shown(vout, 'V')} × {_shown(current, 'A')} × (1 / {efficiency:g} - 1)"
+        elif vin > vout:
+            each = vin - vout
+            formula = f"({_shown(vin, 'V')} - {_shown(vout, 'V')}) × {_shown(current, 'A')}"
+        else:
+            raise KiCadError("vin has to be above vout for a linear regulator. For a switching one give efficiency, in percent.")
+        power = each * current
+        own = inputs.amount("quiescent", "A")
+        if own:
+            power += vin * own
+            formula += f" + {_shown(vin, 'V')} × {_shown(own, 'A')}"
+        formula += f" = {format_value(power, 'W')}"
+    else:
+        each, formula = 0.0, f"P = {format_value(power, 'W')}"
+    ambient, limit = inputs.number("ambient", 40, "°C"), inputs.number("limit", 125, "°C, the usual highest for the chip")
+    if limit <= ambient:
+        raise KiCadError("limit, the highest temperature of the chip, has to be above ambient.")
+    found: Dict[str, Any] = {"power": format_value(power, "W"), "theta_needed": f"below {(limit - ambient) / power:.3g}°C/W"}
+    if inputs.has("theta"):
+        theta = inputs.number("theta", 0)
+        chip = ambient + power * theta
+        found.update({
+            "chip_temperature": f"{chip:.0f}°C", "fits": chip <= limit, "highest_power": format_value((limit - ambient) / theta, "W"),
+        })
+        if each:
+            found["highest_current"] = format_value((limit - ambient) / theta / each, "A")
+        formula += f"; {ambient:g}°C + {format_value(power, 'W')} × {theta:g}°C/W = {chip:.0f}°C"
+    found["calculation"] = formula
+    return _answer(
+        inputs, "T_chip = T_ambient + P × θJA", [found],
+        "θJA in a datasheet is for a test board with a lot of copper. On a small board it is often half as much again "
+        "or more, so stay well below the limit.",
+        "" if inputs.has("theta") else "Give theta, θJA from the datasheet of the part in its package, to get the temperature.",
+    )
+
+
+def _switcher(boost: bool) -> Callable[[_Inputs], Dict[str, Any]]:
+    def calculate_it(inputs: _Inputs) -> Dict[str, Any]:
+        vin = inputs.amount("vin", "V", "the lowest voltage in" if boost else "the highest voltage in")
+        vout = inputs.amount("vout", "V", "the voltage out")
+        current = inputs.amount("current", "A", "the highest current out")
+        frequency = inputs.amount("frequency", "Hz", "the switching frequency from the datasheet, like 500kHz")
+        if (vin >= vout) if boost else (vin <= vout):
+            raise KiCadError(f"vin has to be {'below' if boost else 'above'} vout for a {inputs.kind} converter.")
+        if boost:
+            efficiency = inputs.percent("efficiency", 90.0)
+            duty, through = 1 - vin * efficiency / vout, vout * current / (vin * efficiency)
+            rise = vin * duty / frequency  # volts times seconds on the inductor in each cycle
+        else:
+            duty, through = vout / vin, current
+            rise = vout * (1 - duty) / frequency
+        if given := inputs.amount("inductance", "H"):
+            values = [given]
+        else:
+            ripple = inputs.percent("ripple", 30.0, " of the current in the inductor")
+            values = nearest(rise / (ripple * through), inputs.series("E6"), 3)
+        allowed = inputs.amount("output_ripple", "V")
+        if not allowed:
+            allowed = vout / 100
+            inputs.assumed.append(f"output ripple: {format_value(allowed, 'V')}, 1% of vout")
+        results = []
+        for inductance in sorted(values):
+            swing = rise / inductance
+            least = current * duty / (frequency * allowed) if boost else swing / (8 * frequency * allowed)
+            entry = {
+                "inductance": _shown(inductance, "H"), "ripple_current": format_value(swing, "A"),
+                "ripple_percent": round(100 * swing / through), "peak_current": format_value(through + swing / 2, "A"),
+                "least_output_capacitance": format_value(least, "F"),
+                "highest_esr": _ohms(allowed / (through + swing / 2 if boost else swing)),
+                "calculation": (
+                    f"{_shown(vin, 'V')} × {duty:.3g}" if boost else f"{_shown(vout, 'V')} × (1 - {duty:.3g})"
+                ) + f" / ({format_value(frequency, 'Hz')} × {_shown(inductance, 'H')}) = {format_value(swing, 'A')}",
+            }
+            if swing > 2 * through:
+                entry["note"] = "The current falls to zero in each cycle, so these numbers are not right for it."
+            results.append(entry)
+        facts = {"duty_percent": round(100 * duty, 1), "on_time": format_value(duty / frequency, "s")}
+        if boost:
+            facts["input_current"] = format_value(through, "A")
+        else:
+            facts["input_capacitor_rms_current"] = format_value(current * math.sqrt(duty * (1 - duty)), "A")
+        return _answer(
+            inputs, "ΔI = V_in × D / (f × L), C = I_out × D / (f × ΔV), D = 1 - V_in × η / V_out" if boost else
+            "ΔI = V_out × (1 - D) / (f × L), C = ΔI / (8 × f × ΔV), D = V_out / V_in", results,
+            "What the datasheet of the regulator recommends comes first: its control loop only works with some inductors and capacitors.",
+            "The saturation current of the inductor has to be above peak_current with 20% to spare"
+            + (", and the current limit of the switch above peak_current." if boost else "."),
+            "A ceramic capacitor loses half or more of its value near its rated voltage, so take several times the least capacitance.",
+            "" if boost else "Compare on_time with the minimum on-time of the regulator.", **facts,
+        )
+
+    return calculate_it
+
+
 # ------------------------------------------------------------------ kinds
 
 #: The function and the inputs of each kind.
@@ -702,6 +931,9 @@ KINDS: Dict[str, Tuple[Callable[[_Inputs], Dict[str, Any]], Tuple[str, ...]]] = 
     "divider": (_divider, (
         "vin", "vout", "ratio", "vref", "total", "current", "r_top", "r_bottom", "load", "series", "tolerance",
         "vref_tolerance", "vin_tolerance",
+    )),
+    "lm317": (_lm317, (
+        "vout", "r_top", "r_bottom", "vref", "adjust_current", "series", "tolerance", "vref_tolerance",
     )),
     "rc_filter": (_rc_filter, ("frequency", "r", "c", "at", "series", "c_series", "tolerance", "c_tolerance")),
     "lc_filter": (_lc_filter, ("frequency", "l", "c", "impedance", "series", "c_series", "tolerance", "c_tolerance")),
@@ -718,6 +950,16 @@ KINDS: Dict[str, Tuple[Callable[[_Inputs], Dict[str, Any]], Tuple[str, ...]]] = 
     "nearest": (_nearest, ("value", "series", "tolerance")),
     "trace_width": (_trace_width, (
         "current", "width", "temperature_rise", "thickness", "layer", "length", "ambient",
+    )),
+    "impedance": (_impedance, (
+        "height", "target", "width", "gap", "pair", "epsilon_r", "thickness", "coplanar_gap", "second_height", "mask",
+    )),
+    "heat": (_heat, ("vin", "vout", "current", "power", "efficiency", "quiescent", "theta", "ambient", "limit")),
+    "buck": (_switcher(boost=False), (
+        "vin", "vout", "current", "frequency", "inductance", "ripple", "output_ripple", "series",
+    )),
+    "boost": (_switcher(boost=True), (
+        "vin", "vout", "current", "frequency", "efficiency", "inductance", "ripple", "output_ripple", "series",
     )),
 }
 

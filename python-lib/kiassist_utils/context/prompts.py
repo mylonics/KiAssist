@@ -294,6 +294,10 @@ class SystemPromptBuilder:
 
         lines.append(f"\n**Project directory:** `{project_dir}`")
 
+        # The user's notes come first: a prompt that gets too long is cut at the end.
+        if notes := ProjectMemory(project_dir).read():
+            lines.append(f"\n## Project Memory (KIASSIST.md)\n\n{notes.strip()}")
+
         # --- Rich project context (hierarchy, BOM, netlist) ---
         try:
             from .project_context import get_raw_context
@@ -359,11 +363,5 @@ class SystemPromptBuilder:
                 f"\n**Design-rule files:** "
                 + ", ".join(f.name for f in dru_files)
             )
-
-        # --- KIASSIST.md project memory ---
-        memory = ProjectMemory(project_dir)
-        memory_content = memory.read()
-        if memory_content:
-            lines.append(f"\n## Project Memory (KIASSIST.md)\n\n{memory_content.strip()}")
 
         return "\n".join(lines)

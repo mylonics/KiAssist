@@ -4,7 +4,7 @@ This provider targets locally-hosted models served by tools such as
 `Ollama <https://ollama.com>`_ or `LM Studio <https://lmstudio.ai>`_, both of
 which expose an OpenAI-compatible HTTP API.
 
-The implementation is a thin wrapper around :class:`OpenAIProvider` that
+The implementation is a thin wrapper around :class:`ChatCompletionsProvider` that
 pre-configures the ``base_url`` for the local server and makes the API key
 optional (most local servers do not require authentication).
 
@@ -42,7 +42,7 @@ from .base import (
     AIToolResult,
     ToolSchema,
 )
-from .openai import OpenAIProvider
+from .chat_completions import ChatCompletionsProvider
 
 # ---------------------------------------------------------------------------
 # Default configuration
@@ -67,7 +67,7 @@ _DEFAULT_MAX_OUTPUT_TOKENS = 8_192
 class OllamaProvider(AIProvider):
     """AI provider for locally-hosted OpenAI-compatible servers.
 
-    Delegates all API calls to :class:`~kiassist_utils.ai.openai.OpenAIProvider`
+    Delegates all API calls to :class:`~kiassist_utils.ai.chat_completions.ChatCompletionsProvider`
     with a custom ``base_url`` pointing at the local server.
 
     Args:
@@ -102,17 +102,14 @@ class OllamaProvider(AIProvider):
             else _DEFAULT_CONTEXT_WINDOW
         )
         self._supports_tools = supports_tools
-        self._delegate = OpenAIProvider(
+        self._delegate = ChatCompletionsProvider(
             api_key=api_key,
             model=model,
             base_url=base_url,
         )
-        # Keep the model name in sync with the delegate so callers can read it
-        # via the base-class `model_name` property.
-        self._delegate._model_name = model
 
     # ------------------------------------------------------------------
-    # AIProvider interface – delegate to OpenAIProvider
+    # AIProvider interface – delegate to ChatCompletionsProvider
     # ------------------------------------------------------------------
 
     def get_context_window(self) -> int:
