@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
+
+from kiassist_utils.mcp_server import web_search as web_search_tool
 from kiassist_utils.web_search import (
+    WebSearchError,
     _DDGResultParser,
     build_component_search_prompt,
     web_search,
-    _search_ddg_html,
-    _search_ddg_lite,
 )
 
 
@@ -158,8 +160,9 @@ SAMPLE_DDG_HTML = """
 class _FakeResponse:
     """Minimal file-like object for mocking urllib.request.urlopen."""
 
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, status: int = 200) -> None:
         self._data = data
+        self.status = status
 
     def read(self) -> bytes:
         return self._data
@@ -201,13 +204,20 @@ class TestWebSearch:
             results = web_search("anything", max_results=1)
         assert len(results) <= 1
 
-    def test_returns_empty_list_on_network_error(self):
-        with patch(
-            "kiassist_utils.web_search.urllib.request.urlopen",
-            side_effect=OSError("network unreachable"),
-        ):
-            results = web_search("logic level converter")
-        assert results == []
+    @pytest.mark.parametrize("answer, message", [
+        ({"side_effect": OSError("network unreachable")}, "network unreachable"),
+        ({"return_value": _FakeResponse(b"<html>Select all ducks</html>", 202)}, "proof that a person"),
+    ])
+    def test_a_search_that_did_not_work_says_so(self, answer, message):
+        with patch("kiassist_utils.web_search.urllib.request.urlopen", **answer):
+            with pytest.raises(WebSearchError, match=message):
+                web_search("logic level converter")
+            result = web_search_tool("logic level converter")
+        assert result["status"] == "error" and message in result["message"]
+
+    def test_nothing_found_is_no_error(self):
+        with patch("kiassist_utils.web_search.urllib.request.urlopen", return_value=_FakeResponse(b"<html></html>")):
+            assert web_search_tool("xyzzy")["data"] == {"results": []}
 
     def test_falls_back_to_lite_when_html_empty(self):
         """When the HTML endpoint returns no parseable results, lite is tried."""
@@ -222,42 +232,3 @@ class TestWebSearch:
             results = web_search("something")
         # At least two calls were made (html + lite fallback)
         assert call_count["n"] >= 2
-
-
-# ---------------------------------------------------------------------------
-# Individual backend helpers
-# ---------------------------------------------------------------------------
-
-
-class TestSearchBackends:
-    def test_ddg_html_returns_list(self):
-        with patch(
-            "kiassist_utils.web_search.urllib.request.urlopen",
-            return_value=_FakeResponse(SAMPLE_DDG_HTML),
-        ):
-            results = _search_ddg_html("test", 8)
-        assert isinstance(results, list)
-
-    def test_ddg_html_handles_exception(self):
-        with patch(
-            "kiassist_utils.web_search.urllib.request.urlopen",
-            side_effect=Exception("boom"),
-        ):
-            results = _search_ddg_html("test", 8)
-        assert results == []
-
-    def test_ddg_lite_returns_list(self):
-        with patch(
-            "kiassist_utils.web_search.urllib.request.urlopen",
-            return_value=_FakeResponse(b"<html><body></body></html>"),
-        ):
-            results = _search_ddg_lite("test", 8)
-        assert isinstance(results, list)
-
-    def test_ddg_lite_handles_exception(self):
-        with patch(
-            "kiassist_utils.web_search.urllib.request.urlopen",
-            side_effect=OSError("timeout"),
-        ):
-            results = _search_ddg_lite("test", 8)
-        assert results == []

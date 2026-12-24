@@ -60,7 +60,7 @@ class TestToolList:
 class TestAnswers:
     def test_groups(self):
         text, is_error, names = answer_chat_tool("load_tools", {"groups": ["web", "web", "part_import"]})
-        assert not is_error and names == ["web_search", "part_search", "part_lookup", "part_import"]
+        assert not is_error and names == ["web_search", "web_read", "part_search", "part_lookup", "part_import"]
         assert "web_search" in text
 
     @pytest.mark.parametrize("groups", [None, [], ["nope"], ["web", "nope"], 3])
@@ -125,7 +125,7 @@ class TestInstructionsAreUpToDate:
     @pytest.mark.parametrize("name", sorted(TEXTS))
     def test_names_in_code_marks_exist(self, name):
         known = {*RULES, *CHAT_TOOLS, *GROUPS, "lib_id", "new_issues", "fixed_issues", "not_checked", "hard_to_read", "power_in", "power_out",
-                 "open_collector", "no_connect", "near", "name", "kind", "footprint"}
+                 "open_collector", "no_connect", "near", "name", "kind", "footprint", "between_copper", "coplanar_gap"}
         known |= {*schematic_edits.EDITS, *board_edits.EDITS, board_edits.SYNC}
         used = set(re.findall(r"`([a-z]+(?:_[a-z]+)+)`", self.TEXTS[name]))
         assert used <= known

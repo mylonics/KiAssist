@@ -15,15 +15,17 @@ from __future__ import annotations
 import json
 import queue
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence
 
+from ..cancellation import Cancelled, is_cancelled
 from .agent_cli import (
-    START_SECONDS, AgentCliProvider, AgentProgram, AgentSession, AgentStatus, new_folder, run_once,
+    START_SECONDS, AgentCliProvider, AgentProgram, AgentSession, AgentStatus, JsonProcess, new_folder, run_once,
 )
 from .base import (
-    EFFORT_LEVELS, AIChunk, AIImage, AIMessage, AIProviderError, AIToolCall, AIToolResult, ToolSchema,
-    parse_tool_arguments, transcript,
+    EFFORT_LEVELS, WEB_SEARCH_PROMPT, AIChunk, AIImage, AIMessage, AIProviderError, AIToolCall, AIToolResult, ToolSchema,
+    WebAnswer, parse_tool_arguments, transcript,
 )
 
 CLAUDE_CODE = AgentProgram(
@@ -61,10 +63,13 @@ _ENVIRONMENT = {
 }
 
 #: The arguments that every use has in common.
-_ARGUMENTS = (
-    "-p", "--input-format=stream-json", "--output-format=stream-json", "--verbose", "--include-partial-messages",
-    "--safe-mode", "--strict-mcp-config", "--tools=", "--no-session-persistence",
+_COMMON_ARGUMENTS = (
+    "-p", "--input-format=stream-json", "--output-format=stream-json", "--verbose", "--safe-mode", "--strict-mcp-config",
+    "--no-session-persistence",
 )
+_ARGUMENTS = (*_COMMON_ARGUMENTS, "--include-partial-messages", "--tools=")
+
+_SEARCH_SECONDS = 180.0
 
 
 def _environment(path: str) -> Dict[str, str]:
@@ -227,8 +232,8 @@ class ClaudeCodeSession(AgentSession):
             elif kind == "result":
                 self._learn_limits(message, model)
                 text = str(message.get("result") or "")
-                if message.get("is_error") or message.get("subtype") != "success":
-                    raise self._failure(text or "; ".join(map(str, message.get("errors") or [])))
+                if problem := _failure(message):
+                    raise problem
                 if text and not said_something:
                     yield AIChunk(text=text)
                 yield AIChunk(is_final=True, usage=_usage(usage), stop_reason=stop_reason)
@@ -286,16 +291,25 @@ class ClaudeCodeSession(AgentSession):
             if model and name.startswith(model) and isinstance(use.get("contextWindow"), int):
                 self.context_window = use["contextWindow"]
 
-    def _failure(self, text: str) -> AIProviderError:
-        lowered = text.lower()
-        if "/login" in lowered or "not logged in" in lowered or "failed to authenticate" in lowered:
-            return CLAUDE_CODE.signed_out()
-        return AIProviderError(f"Claude Code: {text or 'the reply failed without a reason. Try again.'}")
-
     def _explain_end(self, errors: str) -> AIProviderError:
-        if "unknown option" in errors:
-            return CLAUDE_CODE.outdated()
-        return AIProviderError(f"Claude Code stopped unexpectedly. {errors}".strip())
+        return _explain_end(errors)
+
+
+def _failure(message: Dict[str, Any]) -> Optional[AIProviderError]:
+    """Return what went wrong when *message*, the last one of a turn, says that something did."""
+    if not message.get("is_error") and message.get("subtype") == "success":
+        return None
+    text = str(message.get("result") or "") or "; ".join(map(str, message.get("errors") or []))
+    lowered = text.lower()
+    if "/login" in lowered or "not logged in" in lowered or "failed to authenticate" in lowered:
+        return CLAUDE_CODE.signed_out()
+    return AIProviderError(f"Claude Code: {text or 'the reply failed without a reason. Try again.'}")
+
+
+def _explain_end(errors: str) -> AIProviderError:
+    if "unknown option" in errors:
+        return CLAUDE_CODE.outdated()
+    return AIProviderError(f"Claude Code stopped unexpectedly. {errors}".strip())
 
 
 def _usage(usage: Dict[str, Any]) -> Dict[str, int]:
@@ -322,6 +336,60 @@ class ClaudeCodeProvider(AgentCliProvider):
 
     def _new_session(self, tools: Sequence[ToolSchema], system_prompt: str) -> ClaudeCodeSession:
         return ClaudeCodeSession(self._model_name, self._effort, tools, system_prompt)
+
+    def search_web(self, query: str) -> Optional[WebAnswer]:
+        """Search with the tool that Claude Code has for it, in a chat of its own."""
+        path = CLAUDE_CODE.find()
+        if path is None:
+            raise CLAUDE_CODE.missing()
+        command = [path, *_COMMON_ARGUMENTS, "--tools=WebSearch", "--allowedTools=WebSearch",
+                   "--effort=low", f"--system-prompt={WEB_SEARCH_PROMPT}"]
+        if self._model_name != "default":
+            command.append(f"--model={self._model_name}")
+        try:
+            process = JsonProcess(command, _environment(path), new_folder())
+        except OSError as exc:
+            raise AIProviderError(f"Claude Code could not be started: {exc}") from exc
+        pages: Dict[str, str] = {}
+        try:
+            process.send({"type": "user", "message": {"role": "user", "content": query}})
+            deadline = time.monotonic() + _SEARCH_SECONDS
+            while time.monotonic() < deadline:
+                if is_cancelled():
+                    raise Cancelled("Stopped by the user.")
+                try:
+                    message = process.read(0.2)
+                except queue.Empty:
+                    continue
+                if message is None:
+                    raise _explain_end(process.errors())
+                if message.get("type") == "user":
+                    pages.update(_found_pages(message))
+                elif message.get("type") == "result":
+                    if problem := _failure(message):
+                        raise problem
+                    sources = [{"title": title, "url": url} for url, title in pages.items()]
+                    return WebAnswer(str(message.get("result") or ""), sources, _usage(message.get("usage") or {}))
+            raise AIProviderError("Claude Code took too long to search. Try again.")
+        finally:
+            process.stop()
+
+
+def _found_pages(message: Dict[str, Any]) -> Dict[str, str]:
+    """Return the pages in the result of a search, as title by address."""
+    content = (message.get("message") or {}).get("content")
+    pages: Dict[str, str] = {}
+    for block in content if isinstance(content, list) else []:
+        text = block.get("content") if isinstance(block, dict) else None
+        _, found, rest = text.partition("Links: ") if isinstance(text, str) else ("", "", "")
+        if not found:
+            continue
+        try:
+            links, _ = json.JSONDecoder().raw_decode(rest)
+            pages.update({link["url"]: " ".join(str(link["title"]).split()) for link in links})
+        except (ValueError, KeyError, TypeError):
+            continue  # the answer names its pages as well
+    return pages
 
 
 # ---------------------------------------------------------------------------

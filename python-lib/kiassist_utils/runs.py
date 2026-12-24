@@ -12,7 +12,7 @@ from __future__ import annotations
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from .events import EventHub
 
@@ -65,6 +65,8 @@ class Run:
         self.images: List[str] = []
         #: The model can look at pictures.
         self.sees = False
+        #: The search that the model's provider has for the web.
+        self.search_web: Optional[Callable[[str], Any]] = None
         #: Drafts that were placed, by their ids.
         self.placed: List[str] = []
         #: The model works on a plan in this reply, and was reminded of open ends.

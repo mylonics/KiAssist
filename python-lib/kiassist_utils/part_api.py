@@ -102,7 +102,8 @@ def _unit_numbers(symbol: SymbolDef) -> List[int]:
 
 
 def _missing_units(part: Part) -> List[int]:
-    return [unit for unit in range(1, part.unit_count + 1) if unit not in part.units]
+    placed = {place.unit for place in part.places}
+    return [unit for unit in range(1, part.unit_count + 1) if unit not in placed]
 
 
 class PartCalls(DesignCalls):

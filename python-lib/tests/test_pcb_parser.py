@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from kiassist_utils.kicad_parser.pcb import PCBBoard
+from kiassist_utils.kicad_parser.sexpr import parse
 
 FIXTURES = Path(__file__).parent / "fixtures"
 #: Written by KiCad 8, which refers to nets by number.
@@ -74,6 +75,39 @@ class TestAgainstKiCad:
 
     def test_track_has_the_name_of_its_net(self, board):
         assert {track.net for track in board.tracks} == {"Net-(R1-Pad1)"}
+
+
+class TestShapes:
+    """What a part covers, which KiCad 11 writes in another way than the versions before it."""
+
+    def _module(self, place: str, area: str) -> PCBBoard:
+        return PCBBoard._from_tree(parse(
+            f'(kicad_pcb (footprint "a:b" (layer "F.Cu") {place} (property "Reference" "U1") '
+            '(fp_line (start -2 -1) (end 2 -1) (layer "F.CrtYd")) (fp_line (start 2 -1) (end 2 1) (layer "F.CrtYd")) '
+            '(fp_arc (start 2 1) (mid 0 3) (end -2 1) (layer "F.CrtYd")) (fp_line (start -2 1) (end -2 -1) (layer "F.CrtYd")) '
+            '(pad "1" smd rect (at -2 0 90) (size 1 0.5) (layers "F.Cu")) '
+            f'(zone (net 0) (layers "F.Cu" "B.Cu") (keepout (tracks not_allowed) (copperpour allowed)) (polygon (pts {area})))))'
+        ))
+
+    def test_courtyard_and_keepout(self):
+        # Both are what KiCad makes of one and the same board.
+        old = self._module("(at 100 100 90)", "(xy 101 101) (xy 105 101) (xy 105 110) (xy 101 110)")
+        new = self._module("(transform (translate 100 100) (rotate 90) (scale 1 1))", "(xy -1 1) (xy -1 5) (xy -10 5) (xy -10 1)")
+        for board in (old, new):
+            [zone], [part] = board.zones, board.footprints
+            assert set(zone.outline[0]) == {(101, 101), (105, 101), (105, 110), (101, 110)}
+            assert zone.forbids == {"tracks"} and zone.on("B.Cu") and not zone.on("In1.Cu") and board.poured == []
+            assert part.size() == (4, 4) and part.has_courtyard
+            points = [point for path in part.courtyard["F"] for point in path]
+            assert min(x for x, _ in points) == 99 and max(x for x, _ in points) == pytest.approx(103)
+
+    def test_a_part_without_a_courtyard(self):
+        board = PCBBoard._from_tree(parse(
+            '(kicad_pcb (footprint "a:b" (layer "B.Cu") (at 10 10 45) (property "Reference" "R1") '
+            '(pad "1" smd rect (at -1 0 45) (size 1 1) (layers "B.Cu")) (pad "2" smd rect (at 1 0 45) (size 1 1) (layers "B.Cu"))))'
+        ))
+        [part] = board.footprints
+        assert not part.has_courtyard and list(part.courtyard) == ["B"] and part.size() == (3.5, 1.5)
 
 
 class TestInvalidFiles:

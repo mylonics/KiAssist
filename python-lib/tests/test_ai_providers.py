@@ -5,7 +5,7 @@ Covers:
 * Abstract interface contract
 * GeminiProvider (with mock client)
 * ClaudeProvider (with mock client)
-* OpenAIProvider (with mock client)
+* ChatCompletionsProvider (with mock client)
 * ToolExecutor agentic loop (with mock provider and mock MCP calls)
 * ApiKeyStore multi-provider support
 """
@@ -19,6 +19,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from google.genai import types
 
 from kiassist_utils.ai.base import (
     AIChunk,
@@ -40,8 +41,8 @@ from kiassist_utils.ai.claude import (
     _mcp_schema_to_claude,
     _messages_to_claude,
 )
-from kiassist_utils.ai.openai import (
-    OpenAIProvider,
+from kiassist_utils.ai.chat_completions import (
+    ChatCompletionsProvider,
     _mcp_schema_to_openai,
     _messages_to_openai,
 )
@@ -158,6 +159,12 @@ class TestAIProviderAbstract:
 # ---------------------------------------------------------------------------
 
 
+def _gemini_text(text: str) -> types.GenerateContentResponse:
+    return types.GenerateContentResponse(candidates=[
+        types.Candidate(content=types.Content(role="model", parts=[types.Part(text=text)])),
+    ])
+
+
 class TestGeminiProvider:
     def _make_provider(self):
         with patch("kiassist_utils.ai.gemini.genai.Client"):
@@ -174,7 +181,7 @@ class TestGeminiProvider:
 
     def test_get_context_window(self):
         p = self._make_provider()
-        assert p.get_context_window() == 1_000_000
+        assert p.get_context_window() == 1_048_576
 
     def test_get_max_output_tokens(self):
         p = self._make_provider()
@@ -188,10 +195,7 @@ class TestGeminiProvider:
         p = self._make_provider()
 
         # Build a mock response
-        mock_resp = MagicMock()
-        mock_resp.text = "Hello from Gemini"
-        mock_resp.candidates = []  # no tool calls
-        mock_resp.usage_metadata = None
+        mock_resp = _gemini_text("Hello from Gemini")
         p._client.models.generate_content = MagicMock(return_value=mock_resp)
 
         r = p.chat([AIMessage(role="user", content="hi")])
@@ -297,7 +301,7 @@ class TestGeminiProvider:
         # FunctionResponse.name must be the actual function name, not the synthetic ID
         assert func_resp.name == "schematic_open"
 
-
+    def test_messages_to_gemini_skips_system(self):
         msgs = [
             AIMessage(role="system", content="You are KiAssist"),
             AIMessage(role="user", content="hello"),
@@ -310,10 +314,7 @@ class TestGeminiProvider:
         """Legacy send_message() API should still work."""
         p = self._make_provider()
 
-        mock_resp = MagicMock()
-        mock_resp.text = "Legacy response"
-        mock_resp.candidates = []
-        mock_resp.usage_metadata = None
+        mock_resp = _gemini_text("Legacy response")
         p._client.models.generate_content = MagicMock(return_value=mock_resp)
 
         result = p.send_message("hello")
@@ -467,45 +468,24 @@ class TestClaudeProvider:
 
 
 # ---------------------------------------------------------------------------
-# OpenAI Provider tests (mocked)
+# Chat Completions tests (mocked).  For OpenAI's own models see test_provider_wire.py.
 # ---------------------------------------------------------------------------
 
 
-class TestOpenAIProvider:
+class TestChatCompletionsProvider:
     def _make_provider(self):
-        with patch("kiassist_utils.ai.openai._openai.OpenAI"), \
-             patch("kiassist_utils.ai.openai._openai.AsyncOpenAI"):
-            return OpenAIProvider(api_key="fake_key", model="gpt-4o")
+        with patch("kiassist_utils.ai.chat_completions._openai.OpenAI"), \
+             patch("kiassist_utils.ai.chat_completions._openai.AsyncOpenAI"):
+            return ChatCompletionsProvider(api_key="fake_key", model="llama3.2", base_url="http://localhost/v1")
 
-    def test_model_name_resolved(self):
-        p = self._make_provider()
-        assert p._model_name == "gpt-4o"
-
-    def test_unknown_model_passthrough(self):
-        with patch("kiassist_utils.ai.openai._openai.OpenAI"), \
-             patch("kiassist_utils.ai.openai._openai.AsyncOpenAI"):
-            p = OpenAIProvider(api_key="fake", model="my-custom-model")
-        assert p._model_name == "my-custom-model"
-
-    def test_get_context_window(self):
-        p = self._make_provider()
-        assert p.get_context_window() == 128_000
-
-    def test_supports_tool_calling_gpt4o(self):
-        p = self._make_provider()
-        assert p.supports_tool_calling() is True
-
-    def test_supports_tool_calling_o1(self):
-        with patch("kiassist_utils.ai.openai._openai.OpenAI"), \
-             patch("kiassist_utils.ai.openai._openai.AsyncOpenAI"):
-            p = OpenAIProvider(api_key="fake", model="o1")
-        assert p.supports_tool_calling() is False
+    def test_model_name(self):
+        assert self._make_provider().model_name == "llama3.2"
 
     def test_chat_returns_text(self):
         p = self._make_provider()
 
         mock_message = MagicMock()
-        mock_message.content = "Hello from GPT-4o"
+        mock_message.content = "Hello from Llama"
         mock_message.tool_calls = None
 
         mock_choice = MagicMock()
@@ -517,7 +497,7 @@ class TestOpenAIProvider:
         p._client.chat.completions.create = MagicMock(return_value=mock_resp)
 
         r = p.chat([AIMessage(role="user", content="hi")])
-        assert r.content == "Hello from GPT-4o"
+        assert r.content == "Hello from Llama"
         assert r.tool_calls == []
 
     def test_chat_with_tool_calls(self):
@@ -546,11 +526,11 @@ class TestOpenAIProvider:
         assert r.tool_calls[0].name == "schematic_open"
 
     def test_import_error_without_openai(self, monkeypatch):
-        import kiassist_utils.ai.openai as openai_mod
+        import kiassist_utils.ai.chat_completions as openai_mod
         monkeypatch.setattr(openai_mod, "_OPENAI_AVAILABLE", False)
         monkeypatch.setattr(openai_mod._openai, "OpenAI", None)
         with pytest.raises(ImportError, match="openai"):
-            OpenAIProvider(api_key="fake")
+            ChatCompletionsProvider(api_key="fake", model="llama3.2", base_url="http://localhost/v1")
 
     def test_mcp_schema_to_openai(self):
         result = _mcp_schema_to_openai(SAMPLE_TOOL)
@@ -909,8 +889,8 @@ class TestApiKeyStoreMultiProvider:
 
 class TestOllamaProvider:
     def _make_provider(self, model="llama3.2", base_url="http://localhost:11434/v1"):
-        with patch("kiassist_utils.ai.openai._openai.OpenAI"), \
-             patch("kiassist_utils.ai.openai._openai.AsyncOpenAI"):
+        with patch("kiassist_utils.ai.chat_completions._openai.OpenAI"), \
+             patch("kiassist_utils.ai.chat_completions._openai.AsyncOpenAI"):
             return OllamaProvider(model=model, base_url=base_url)
 
     def test_provider_name(self):

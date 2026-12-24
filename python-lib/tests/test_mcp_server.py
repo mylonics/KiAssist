@@ -114,37 +114,16 @@ class TestSchematicOpen:
         assert result["status"] == "error"
 
 
-class TestSchematicListSymbols:
-    def test_returns_list(self):
-        result = _call("schematic_list_symbols", path=str(FIXTURE_SCH))
-        assert result["status"] == "ok"
-        assert isinstance(result["data"], list)
-        assert len(result["data"]) >= 1
-
-    def test_symbol_fields(self):
-        result = _call("schematic_list_symbols", path=str(FIXTURE_SCH))
-        sym = result["data"][0]
-        assert "reference" in sym
-        assert "value" in sym
-        assert "position" in sym
-
-
 class TestSchematicGetSymbol:
     def test_found(self):
-        # Get list first to find a valid reference
-        symbols = _call("schematic_list_symbols", path=str(FIXTURE_SCH))["data"]
-        ref = symbols[0]["reference"]
-        result = _call("schematic_get_symbol", path=str(FIXTURE_SCH), reference=ref)
+        result = _call("schematic_get_symbol", path=str(FIXTURE_SCH), reference="R1")
         assert result["status"] == "ok"
-        assert result["data"]["reference"] == ref
-        assert "properties" in result["data"]
+        assert result["data"]["reference"] == "R1" and result["data"]["units"][0]["sheet"] == "/"
         assert {"number", "name", "type", "net"} == set(result["data"]["pins"][0])
 
     def test_not_found(self):
-        result = _call(
-            "schematic_get_symbol", path=str(FIXTURE_SCH), reference="ZZZNOTEXIST"
-        )
-        assert result["status"] == "error"
+        result = _call("schematic_get_symbol", path=str(FIXTURE_SCH), reference="R11")
+        assert result["status"] == "error" and "Close: R1." in result["message"]
 
 
 class TestSchematicGetNets:
@@ -152,33 +131,16 @@ class TestSchematicGetNets:
         result = _call("schematic_get_nets", path=str(FIXTURE_SCH))
         assert result["status"] == "ok"
         assert isinstance(result["data"], dict)
+        assert "without KiCad" not in result.get("note", "") and "KiCad did not work out the nets" in result["note"]
 
 
 class TestSchematicFindPins:
-    def test_find_by_reference(self):
-        symbols = _call("schematic_list_symbols", path=str(FIXTURE_SCH))["data"]
-        ref = symbols[0]["reference"]
-        result = _call(
-            "schematic_find_pins", path=str(FIXTURE_SCH), reference=ref
-        )
-        assert result["status"] == "ok"
-        # Each entry has required fields
-        for entry in result["data"]:
-            assert "symbol_reference" in entry
-            assert "pin_number" in entry
-            assert "pin_name" in entry
+    def test_by_reference(self):
+        result = _call("schematic_find_pins", path=str(FIXTURE_SCH), reference="r1")
+        assert [pin["number"] for pin in result["data"]] == ["1", "2"]
 
-
-class TestSchematicGetPowerPins:
-    def test_returns_list(self):
-        symbols = _call("schematic_list_symbols", path=str(FIXTURE_SCH))["data"]
-        ref = symbols[0]["reference"]
-        result = _call(
-            "schematic_get_power_pins", path=str(FIXTURE_SCH), reference=ref
-        )
-        # May be empty for resistor, but should succeed
-        assert result["status"] == "ok"
-        assert isinstance(result["data"], list)
+    def test_needs_something_to_look_for(self):
+        assert _call("schematic_find_pins", path=str(FIXTURE_SCH))["status"] == "error"
 
 
 class TestSchematicSearch:
@@ -708,8 +670,8 @@ class TestMCPWiringContract:
         # back to the LLM.  Check it has at least the documented keys.
         data = result["data"]
         assert "component_count" in data
-        assert "sheet_count" in data
-        assert "version" in data
+        assert "sheets" in data
+        assert "supplies" in data
 
     def test_in_process_call_web_search_tool_registered(self):
         """The web_search MCP tool moved out of main.py must be callable
@@ -724,7 +686,7 @@ class TestMCPWiringContract:
 
 
 # ---------------------------------------------------------------------------
-# Phase 2 — create / save / library_search / schematic_query
+# Phase 2 — create / save / library_search
 # ---------------------------------------------------------------------------
 
 
@@ -813,57 +775,6 @@ class TestLibrarySearch:
         empty = tmp_path / "empty"
         empty.mkdir()
         assert "Is KiCad installed" in _call("library_search", query="R", project_path=str(empty))["message"]
-
-
-class TestSchematicQuery:
-    def test_summary_question(self, tmp_sch: Path):
-        result = _call(
-            "schematic_query", path=str(tmp_sch), question="give me a summary"
-        )
-        assert result["status"] == "ok"
-        assert result["data"]["answer_type"] == "summary"
-        assert "component_count" in result["data"]["result"]
-
-    def test_bom_question(self, tmp_sch: Path):
-        result = _call(
-            "schematic_query",
-            path=str(tmp_sch),
-            question="list all components",
-        )
-        assert result["status"] == "ok"
-        assert result["data"]["answer_type"] == "components"
-        assert isinstance(result["data"]["result"], list)
-
-    def test_nets_question(self, tmp_sch: Path):
-        result = _call(
-            "schematic_query", path=str(tmp_sch), question="what nets exist?"
-        )
-        assert result["status"] == "ok"
-        assert result["data"]["answer_type"] == "nets"
-        assert "local_labels" in result["data"]["result"]
-
-    def test_power_question(self, tmp_sch: Path):
-        result = _call(
-            "schematic_query",
-            path=str(tmp_sch),
-            question="show me the power nets",
-        )
-        assert result["status"] == "ok"
-        assert result["data"]["answer_type"] == "power"
-
-    def test_fallback_substring_search(self, tmp_sch: Path):
-        result = _call(
-            "schematic_query", path=str(tmp_sch), question="resistor"
-        )
-        assert result["status"] == "ok"
-        # Must always succeed even on an unrecognised question.
-        assert result["data"]["answer_type"] in (
-            "search_fallback", "components", "nets", "power", "summary",
-        )
-
-    def test_empty_question_rejected(self, tmp_sch: Path):
-        result = _call("schematic_query", path=str(tmp_sch), question="   ")
-        assert result["status"] == "error"
 
 
 # ---------------------------------------------------------------------------

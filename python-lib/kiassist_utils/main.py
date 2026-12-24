@@ -4,6 +4,7 @@ import asyncio
 import atexit
 import base64
 import contextlib
+import functools
 import json
 import logging
 import os
@@ -21,14 +22,15 @@ import webview
 from .api_key import ApiKeyStore
 from .ai.agent_cli import AgentStatus, JsonProcess
 from .ai.agents import AGENTS, AgentStatuses, describe_agent
-from .ai.base import EFFORT_LEVELS, AIImage, AIMessage, AIProvider, AIToolCall, AIToolResult
+from .ai.base import EFFORT_LEVELS, AIImage, AIMessage, AIProvider, AIToolCall, AIToolResult, WebAnswer
 from .call_guard import CallGuard
+from .cancellation import Cancelled
 from .chat_tools import (
     ASK_USER_NAME, PROPOSE_PLAN_NAME, UPDATE_PLAN_NAME, ChatToolError, describe_answers, describe_plan_answer,
     make_plan, make_question, open_steps, update_plan,
 )
 from .local_llm import LocalModelManager
-from .kicad.design import current_file, fingerprint
+from .kicad.design import fingerprint
 from .kicad import router_install, selection as kicad_selection, setup as kicad_setup
 from .kicad.drafts import drafts
 from .kicad.session import KiCadError, running_editors
@@ -86,11 +88,11 @@ _PROVIDER_REGISTRY: List[Dict[str, Any]] = [
         "id": "gemini",
         "name": "Google Gemini",
         "models": [
-            {"id": "3.1-pro", "name": "Gemini 3.1 Pro"},
-            {"id": "3-flash", "name": "Gemini 3 Flash"},
-            {"id": "3.1-flash-lite", "name": "Gemini 3.1 Flash Lite"},
+            {"id": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
+            {"id": "gemini-helium", "name": "Gemini Helium"},
+            {"id": "gemini-3.5-flash-lite", "name": "Gemini 3.5 Flash-Lite"},
         ],
-        "default_model": "3-flash",
+        "default_model": "gemini-helium",
         "key_url": "https://aistudio.google.com/apikey",
         "key_prefix": "AIza",
         "key_min_length": 30,
@@ -130,11 +132,11 @@ _PROVIDER_REGISTRY: List[Dict[str, Any]] = [
         "id": "openai",
         "name": "OpenAI",
         "models": [
-            {"id": "gpt-4o", "name": "GPT-4o"},
-            {"id": "gpt-4o-mini", "name": "GPT-4o Mini"},
-            {"id": "o3", "name": "o3"},
+            {"id": "gpt-6.3-astra", "name": "GPT-6.3 Astra"},
+            {"id": "gpt-6.2-sol", "name": "GPT-6.2 Sol"},
+            {"id": "gpt-6-luna", "name": "GPT-6 Luna"},
         ],
-        "default_model": "gpt-4o",
+        "default_model": "gpt-6.2-sol",
         "key_url": "https://platform.openai.com/api-keys",
         "key_prefix": "sk-",
         "key_min_length": 20,
@@ -186,10 +188,24 @@ _PROVIDER_REGISTRY: List[Dict[str, Any]] = [
 
 #: Models of providers that tell only later which ones they have.
 _LISTED_LATER = {
+    "gemini": re.compile(r"gemini-"),
     "claude": re.compile(r"claude-"),
     "claude-code": re.compile(r"claude-|fable$"),
+    "openai": re.compile(r"gpt-|chatgpt-|o\d"),
     "codex": re.compile(r"gpt-|codex-|o\d"),
 }
+
+
+def _current_model(provider_id: str, model: str) -> str:
+    """Return the model that took the place of a saved one, or *model* itself."""
+    if provider_id == "gemini":
+        from .ai.gemini import resolve_model
+    elif provider_id == "openai":
+        from .ai.openai import resolve_model
+    else:
+        return model
+    return resolve_model(model)
+
 
 #: Providers whose models can put more or less work into a reply.
 _EFFORT_KEYS = {
@@ -562,14 +578,14 @@ class KiAssistAPI(PartCalls):
         if saved_provider and saved_provider in valid_ids:
             self.current_provider_name = saved_provider
             if saved_model:
-                self.current_model = saved_model
+                self.current_model = _current_model(saved_provider, saved_model)
 
         saved_sec_provider = config.get(self._CFG_SECONDARY_PROVIDER)
         saved_sec_model = config.get(self._CFG_SECONDARY_MODEL)
         if saved_sec_provider and saved_sec_provider in valid_ids:
             self.secondary_provider_name = saved_sec_provider
             if saved_sec_model:
-                self.secondary_model = saved_sec_model
+                self.secondary_model = _current_model(saved_sec_provider, saved_sec_model)
 
         logger.info(
             "Restored model selections: primary=%s/%s, secondary=%s/%s",
@@ -647,6 +663,7 @@ class KiAssistAPI(PartCalls):
 
         * If *model* is in the provider's static registry, return it.
         * If *model* matches a discovered local/Ollama model, return it.
+        * If *model* is gone and has a successor, return that.
         * Otherwise return the provider's ``default_model``.
 
         Returns ``None`` when the provider id is unknown.
@@ -678,6 +695,8 @@ class KiAssistAPI(PartCalls):
         valid.update(m["id"] for m in self._fetched_models.get(provider_id, []) if m.get("id"))
         if model and model in valid:
             return model
+        if model:
+            model = _current_model(provider_id, model)
         # A model picked from the fetched list in an earlier session.
         listed_later = _LISTED_LATER.get(provider_id)
         if model and listed_later and listed_later.match(model):
@@ -964,6 +983,8 @@ class KiAssistAPI(PartCalls):
             entry["models"] += [
                 m for m in self._fetched_models.get(info["id"], []) if m["id"] not in known
             ]
+            if info["id"] in _LISTED_LATER:
+                entry["models"] = self._with_chosen(info["id"], entry["models"])
             # Surface a single-source-of-truth readiness flag so the UI
             # can stop juggling has_key / gemmaReady / serverStatus.
             reason = self._provider_ready_reason(info["id"])
@@ -985,15 +1006,17 @@ class KiAssistAPI(PartCalls):
         if status.models:
             # "default" stays: it is what the program itself would use.
             models = [*(model for model in models if model["id"] == "default"), *status.models]
+        return self._with_chosen(info["id"], models)
+
+    def _with_chosen(self, provider_id: str, models: List[Dict[str, str]]) -> List[Dict[str, str]]:
+        """Add the models that are in use to a list that may not have them, as after a restart."""
         chosen = [
             model for provider, model in (
                 (self.current_provider_name, self.current_model), (self.secondary_provider_name, self.secondary_model),
-            ) if provider == info["id"]
+            ) if provider == provider_id
         ]
-        for model in dict.fromkeys(chosen):
-            if all(model != known["id"] for known in models):
-                models.append({"id": model, "name": model})
-        return models
+        known = {model["id"] for model in models}
+        return models + [{"id": model, "name": model} for model in dict.fromkeys(chosen) if model not in known]
 
     def _gemma_model_choices(self) -> List[Dict[str, Any]]:
         """Model dropdown entries for gemma4: known variants + extra GGUFs."""
@@ -2329,6 +2352,7 @@ class KiAssistAPI(PartCalls):
                     raise RuntimeError("No AI provider configured.")
                 run.set_activity(None)
             run.sees = provider.supports_images()
+            run.search_web = getattr(provider, "search_web", None)
             if run.cancel.is_set():
                 return
 
@@ -2654,7 +2678,7 @@ class KiAssistAPI(PartCalls):
                     content, is_error = await self._talk_to_user(run, tc)
                     guard.clear()  # the user may have done what was missing
                 else:
-                    content, is_error, images = await self._run_tool(tc, run.cancel, ctx_mgr, run.sees)
+                    content, is_error, images = await self._run_tool(tc, run, ctx_mgr)
                 if not run.cancel.is_set():
                     guard.record(tc.name, tc.arguments, content, is_error)
             if not is_error and tc.name == "kicad_place":
@@ -2731,9 +2755,8 @@ class KiAssistAPI(PartCalls):
     async def _run_tool(
         self,
         call: AIToolCall,
-        cancel: threading.Event,
+        run: Run,
         ctx_mgr: Optional["ContextWindowManager"],
-        sees: bool,
     ) -> tuple[str, bool, List[AIImage]]:
         """Run one approved call; returns text that fits the context, and pictures."""
         if call.name == PAGE_TOOL_NAME:
@@ -2749,15 +2772,45 @@ class KiAssistAPI(PartCalls):
                 return f"Invalid page request: {exc}", True, []
             return json.dumps(page, ensure_ascii=False, default=str), page["status"] == "error", []
         access = review(call.name, call.arguments).access
-        content, is_error = await self._tool_runner.run(
-            self._execute_mcp_tool, call.name, call.arguments, access, cancel,
-        )
+        execute = self._execute_mcp_tool
+        if call.name == "web_search" and run.search_web is not None:
+            execute = functools.partial(self._search_web, run.search_web, run.provider, run.model)
+        content, is_error = await self._tool_runner.run(execute, call.name, call.arguments, access, run.cancel)
         images: List[AIImage] = []
         if not is_error:
-            content, images = _pictures_of(call.name, content, sees)
+            content, images = _pictures_of(call.name, content, run.sees)
         if ctx_mgr is not None:
             content = ctx_mgr.fit_tool_result(content)
         return content, is_error, images
+
+    async def _search_web(
+        self, search: Callable[[str], Optional[WebAnswer]], provider: str, model: str, name: str, arguments: Dict[str, Any],
+    ) -> tuple[str, bool]:
+        """Run ``web_search`` with the search of the model's own provider, if it has one.
+
+        No other provider is asked, as the user chose who gets to see their questions.
+        """
+        from .web_page import ABOUT_TEXT
+
+        query = str(arguments.get("query") or "").strip()
+        answer: Optional[WebAnswer] = None
+        if query:
+            log_id = llm_logger.start(
+                provider=provider, model=model, messages=[AIMessage("user", query)], is_stream=False,
+            )
+            try:
+                answer = search(query)
+            except Cancelled:
+                llm_logger.finish(log_id, error="Stopped by the user.")
+                raise
+            except Exception as exc:  # noqa: BLE001 - each SDK has its own errors
+                llm_logger.finish(log_id, error=str(exc))
+                return json.dumps({"status": "error", "message": f"The web search did not work. {exc}"}), True
+            llm_logger.finish(log_id, response_text=answer.text if answer else "", usage=answer.usage if answer else {})
+        if answer is None:
+            return await self._execute_mcp_tool(name, arguments)
+        found = {"answer": answer.text, "sources": answer.sources[:10], "about_the_text": ABOUT_TEXT}
+        return json.dumps({"status": "ok", "data": found}, ensure_ascii=False), False
 
     def _write_roots(self) -> List[Path]:
         """Folders and files that tools may change."""
@@ -3450,67 +3503,17 @@ class KiAssistAPI(PartCalls):
 
     @staticmethod
     def _build_project_header(project_path: str) -> str:
-        """Build the always-injected, tiny project header.
-
-        Includes only headline data: project name, sheet count, BOM size,
-        and the first 1500 chars of any ``KIASSIST.md`` memory file.  The
-        full synthesized blob remains available via the
-        ``project_get_context`` MCP tool that the agent can call on demand.
-        Total budget: <2000 chars.
-
-        Args:
-            project_path: Path to ``.kicad_pro`` or project directory.
-
-        Returns:
-            Markdown header string.
-        """
+        """Say which project is open.  Its parts, nets and notes come from the project context."""
         p = Path(project_path)
         project_dir = p.parent if p.is_file() else p
-        name = (
-            p.stem if p.suffix == ".kicad_pro"
-            else project_dir.name
-        )
-        # Best-effort sheet & BOM counts.  Errors fall through to "?".
-        sheet_count = 0
-        bom_size = 0
-        try:
-            schematics = list(project_dir.rglob("*.kicad_sch"))
-            sheet_count = len(schematics)
-            for sch_path in schematics:
-                try:
-                    from .kicad_parser.schematic import Schematic
-                    sch = Schematic.load(current_file(sch_path))
-                    bom_size += len(sch.symbols)
-                except Exception:  # noqa: BLE001
-                    pass
-        except Exception:  # noqa: BLE001
-            pass
-
-        lines = [
+        name = p.stem if p.suffix == ".kicad_pro" else project_dir.name
+        return "\n".join([
             "## Active Project",
             f"- **Name:** {name}",
             f"- **Path:** `{project_dir}`",
-            f"- **Sheet count:** {sheet_count}",
-            f"- **BOM size:** {bom_size} component instance(s)",
             "",
-            "_Call the `project_get_context` MCP tool for the full project "
-            "summary, or `schematic_query` to ask specific questions._",
-        ]
-
-        # Inject KIASSIST.md memory file if present.
-        memory_file = project_dir / "KIASSIST.md"
-        if memory_file.is_file():
-            try:
-                memory_text = memory_file.read_text(encoding="utf-8")
-                if len(memory_text) > 1500:
-                    memory_text = memory_text[:1500] + "\n_…(truncated)_"
-                lines.append("")
-                lines.append("### Project Memory (KIASSIST.md)")
-                lines.append(memory_text)
-            except Exception:  # noqa: BLE001
-                pass
-
-        return "\n".join(lines)
+            "_The tools about a design take the path of the project and read all its sheets._",
+        ])
 
     def _warm_raw_context_cache(self, project_path: str) -> None:
         """Background helper: build (or load) the raw project context.
@@ -4399,12 +4402,8 @@ class KiAssistAPI(PartCalls):
     ) -> Dict[str, Any]:
         """Search the web for electronic components and return AI-synthesized recommendations.
 
-        When the active provider is Gemini, uses native **Google Search
-        grounding** (``types.Tool(google_search=types.GoogleSearch())``) for
-        authoritative results with automatic citations – no HTML scraping
-        required.  For all other providers (Claude, OpenAI, local models), a
-        DuckDuckGo HTML search is performed first and the results are passed to
-        the AI for synthesis.
+        The active provider searches with what it has for that.  For a model
+        on this computer DuckDuckGo is asked, and the model reads the results.
 
         Args:
             query: Natural-language description of the needed component (e.g.
@@ -4413,101 +4412,42 @@ class KiAssistAPI(PartCalls):
 
         Returns:
             Dictionary with ``response`` (AI-synthesized Markdown text),
-            ``search_results`` (web result list), and ``success`` flag.
+            ``search_results`` (web result list), ``grounding`` (who
+            searched) and ``success`` flag.
         """
-        if not query or not query.strip():
+        query = (query or "").strip()
+        if not query:
             return {"success": False, "error": "Query cannot be empty."}
+        from .web_search import build_component_search_prompt, web_search
 
+        log_id = ""
         try:
             provider = self._get_or_create_provider(model)
             if not provider:
-                return {
-                    "success": False,
-                    "error": (
-                        "No AI provider configured. "
-                        "Please add an API key or start a local model."
-                    ),
-                }
-
-            from .ai.llm_logger import llm_logger
-            from .ai.base import AIMessage as _AIMessage
-
-            # ------------------------------------------------------------------
-            # Path A: Gemini provider – use native Google Search grounding
-            # ------------------------------------------------------------------
-            try:
-                from .ai.gemini import GeminiProvider
-                is_gemini = isinstance(provider, GeminiProvider)
-            except ImportError:
-                is_gemini = False
-
-            if is_gemini:
-                grounding_prompt = (
-                    "You are a knowledgeable electronics engineer assistant helping "
-                    "with PCB design component selection.\n\n"
-                    f"User request: {query.strip()}\n\n"
-                    "Search the web and recommend 2–4 specific components that best "
-                    "match this request. For each component, provide key specifications, "
-                    "notable features, and trade-offs relevant to PCB design. "
-                    "Format your response in clear Markdown with component names as headings."
-                )
-
-                log_id = llm_logger.start(
-                    provider=self.current_provider_name,
-                    model=model or self.current_model,
-                    messages=[_AIMessage(role="user", content=grounding_prompt)],
-                    is_stream=False,
-                )
-                try:
-                    result = provider.search_grounded_query(grounding_prompt)
-                    response_text = result["response_text"]
-                    search_results = result["search_results"]
-                    llm_logger.finish(log_id, response_text=response_text, usage=result["usage"])
-                except Exception as exc:
-                    llm_logger.finish(log_id, error=str(exc))
-                    raise
-
-                return {
-                    "success": True,
-                    "response": response_text,
-                    "search_results": search_results,
-                    "query": query.strip(),
-                    "grounding": "google",
-                }
-
-            # ------------------------------------------------------------------
-            # Path B: Other providers – DuckDuckGo scrape + AI synthesis
-            # ------------------------------------------------------------------
-            from .web_search import web_search, build_component_search_prompt
-
-            search_query = f"{query.strip()} electronic component specifications"
-            search_results = web_search(search_query)
-            prompt = build_component_search_prompt(query.strip(), search_results)
-
+                raise RuntimeError("No AI provider configured. Please add an API key or start a local model.")
             log_id = llm_logger.start(
-                provider=self.current_provider_name,
-                model=model or self.current_model,
-                messages=[_AIMessage(role="user", content=prompt)],
-                is_stream=False,
+                provider=self.current_provider_name, model=model or self.current_model,
+                messages=[AIMessage(role="user", content=query)], is_stream=False,
             )
-            try:
-                ai_response = provider.chat([_AIMessage(role="user", content=prompt)])
-                response_text = ai_response.content
-                llm_logger.finish(log_id, response_text=response_text, usage=ai_response.usage)
-            except Exception as exc:
-                llm_logger.finish(log_id, error=str(exc))
-                raise
-
-            return {
-                "success": True,
-                "response": response_text,
-                "search_results": search_results,
-                "query": query.strip(),
-                "grounding": "duckduckgo",
-            }
+            answer = provider.search_web(
+                f"{query}\n\nRecommend 2\u20134 parts that fit best. Give the key values of each and what speaks for and "
+                "against it, in Markdown with the parts as headings."
+            )
+            grounding = self.current_provider_name
+            if answer is None:
+                results = web_search(f"{query} electronic component specifications")
+                reply = provider.chat([AIMessage(role="user", content=build_component_search_prompt(query, results))])
+                answer, grounding = WebAnswer(reply.content, results, reply.usage), "duckduckgo"
+            llm_logger.finish(log_id, response_text=answer.text, usage=answer.usage)
         except Exception as exc:
+            if log_id:
+                llm_logger.finish(log_id, error=str(exc))
             logger.error("web_search_components failed: %s", exc, exc_info=True)
             return {"success": False, "error": str(exc)}
+        return {
+            "success": True, "response": answer.text, "search_results": answer.sources, "query": query,
+            "grounding": grounding,
+        }
 
     # ------------------------------------------------------------------
     # Symbol / Footprint Importer

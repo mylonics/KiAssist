@@ -298,3 +298,56 @@ class TestReplies:
 @pytest.mark.parametrize("raw, expected", [("", {}), (None, {}), ('{"a": 1}', {"a": 1})])
 def test_parse_tool_arguments_accepts(raw, expected):
     assert parse_tool_arguments(raw) == (expected, "")
+
+
+class TestWebSearch:
+    PAGE = {"type": "web_search_result", "url": "https://www.ti.com/x", "title": "TPS62933", "encrypted_content": "e", "page_age": None}
+    CITED = {
+        "type": "web_search_result_location", "url": "https://www.ti.com/x", "title": "TPS62933", "cited_text": "70 ns",
+        "encrypted_index": "i",
+    }
+
+    def _search(self, **content: Any) -> List[Dict[str, Any]]:
+        return [
+            {"type": "text", "text": "I will search.", "citations": None},
+            {"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "q"}, "caller": {"type": "direct"}},
+            {"type": "web_search_tool_result", "tool_use_id": "s1", "caller": {"type": "direct"}, **content},
+        ]
+
+    def test_answer_with_its_pages(self):
+        api = FakeApi(_message([
+            *self._search(content=[self.PAGE, {**self.PAGE, "url": "https://b.example", "title": "Other"}]),
+            {"type": "text", "text": "It is ", "citations": None},
+            {"type": "text", "text": "70 ns", "citations": [self.CITED]},
+            {"type": "text", "text": ".", "citations": None},
+        ]))
+        answer = _provider(api, "sonnet", effort="max").search_web("minimum on-time of TPS62933")
+        assert answer.text == "It is 70 ns."
+        assert answer.sources == [{"title": "TPS62933", "url": "https://www.ti.com/x"}]
+        assert answer.usage["input_tokens"] == 1000
+        assert api.body["tools"] == [{"type": "web_search_20260318", "name": "web_search", "max_uses": 5}]
+        assert api.body["output_config"] == {"effort": "low"}
+
+    def test_older_models_get_the_basic_search(self, monkeypatch):
+        monkeypatch.setattr(ClaudeProvider, "_spec", lambda self: claude._UNKNOWN_MODEL)
+        api = FakeApi(_message([{"type": "text", "text": "ok", "citations": None}]))
+        _provider(api, "claude-haiku-4-5").search_web("q")
+        assert api.body["tools"][0]["type"] == "web_search_20250305"
+        assert "output_config" not in api.body
+
+    def test_goes_on_after_a_pause(self):
+        container = {"id": "container_1", "expires_at": "2027-01-01T00:00:00Z", "skills": None}
+        api = FakeApi(
+            _message(self._search(content=[self.PAGE])[:2], "pause_turn", container=container),
+            _message([*self._search(content=[self.PAGE])[2:], {"type": "text", "text": "70 ns.", "citations": None}]),
+        )
+        answer = _provider(api).search_web("q")
+        assert answer.text == "70 ns." and answer.sources == [{"title": "TPS62933", "url": "https://www.ti.com/x"}]
+        assert answer.usage["output_tokens"] == 10
+        assert [message["role"] for message in api.body["messages"]] == ["user", "assistant"]
+        assert api.body["container"] == "container_1"
+
+    def test_a_failure_says_so(self):
+        api = FakeApi(_message(self._search(content={"type": "web_search_tool_result_error", "error_code": "unavailable"})))
+        with pytest.raises(AIProviderError, match=r"did not work \(unavailable\)"):
+            _provider(api).search_web("q")

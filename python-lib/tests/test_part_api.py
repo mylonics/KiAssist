@@ -18,7 +18,7 @@ from kiassist_utils.importer import part_lookup
 from kiassist_utils.importer.models import ImportResult
 from kiassist_utils.importer.part_library import panel_folders, project_target, save_part
 from kiassist_utils.kicad import drafts as drafts_module
-from kiassist_utils.kicad.circuit import Circuit, Part, Pin
+from kiassist_utils.kicad.circuit import Circuit, Part, Pin, Place
 from kiassist_utils.kicad.session import KiCadError, in_plain_words
 from kiassist_utils.kicad_parser.library import find_model
 from tests.test_chat_streaming import api  # noqa: F401
@@ -250,7 +250,7 @@ class TestPlacing:
 
     def test_what_is_left(self, window, made, monkeypatch, project):  # noqa: F811
         amplifier = Part(
-            "U1", lib_id="lib:LM358", units=(2,), unit_count=3,
+            "U1", lib_id="lib:LM358", places=(Place("/", 0, 0, unit=2),), unit_count=3,
             pins=[Pin("U1", "5", net="IN"), Pin("U1", "6"), Pin("U1", "7", kind="no_connect")],
         )
         monkeypatch.setattr(part_api, "read_circuit", lambda path: _circuit(amplifier))

@@ -15,7 +15,8 @@ import pytest
 
 from kiassist_utils.kicad.cli import MIN_API_VERSION, find_kicad_cli, run_kicad_cli
 from kiassist_utils.kicad.drafts import DraftStore, drafts
-from kiassist_utils.kicad.editor import find_items, read_nets
+from kiassist_utils.kicad.circuit import read_circuit
+from kiassist_utils.kicad.editor import find_items
 from kiassist_utils.kicad.requirements_check import Requirement, Requirements
 from kiassist_utils.kicad.session import KiCadError, windowless
 from kiassist_utils.kicad_parser.analyzer import LibraryAnalyzer
@@ -67,7 +68,7 @@ class TestSchematic:
         changed = [name for name, content in _content(project).items() if before[name] != content]
         assert changed == ["kicad11.kicad_sch"]
         assert [part.value for part in Schematic.load(schematic).find_symbols(reference="C1")] == ["100nF"]
-        assert "C1:1" in read_nets(str(schematic))["+5V"]
+        assert "C1.1" in [pin.id for pin in read_circuit(schematic).nets["+5V"]]
 
         drafts.undo(draft.id)
         assert _content(project) == before

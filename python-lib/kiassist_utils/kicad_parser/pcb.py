@@ -10,11 +10,17 @@ import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 from .models import Position
 from .sexpr import SExpr, parse
 from ._helpers import _find, _find_all, _parse_position
+
+
+#: A line through several points on the board, in mm.  A closed one ends where it starts.
+Path2D = List[Tuple[float, float]]
+#: KiCad's usual distance from the pads of a part to its courtyard.
+_COURTYARD_MM = 0.25
 
 
 def _text(node: List[SExpr], tag: str, index: int = 1, default: str = "") -> str:
@@ -70,6 +76,27 @@ class PCBFootprint:
     uuid: str = ""
     pads: List[PCBPad] = field(default_factory=list)
     properties: Dict[str, str] = field(default_factory=dict)  #: its fields, by name
+    #: The room it needs on ``"F"`` and ``"B"``, as KiCad's courtyard or, without one, a box around its pads.
+    courtyard: Dict[str, List[Path2D]] = field(default_factory=dict)
+    has_courtyard: bool = True
+
+    @property
+    def side(self) -> str:
+        """``"F"`` or ``"B"``, the side it is mounted on."""
+        return "B" if self.layer == "B.Cu" else "F"
+
+    def size(self) -> Tuple[float, float]:
+        """Return width and height of the room it needs, before it is turned."""
+        points = [self.unturned(*point) for path in self.courtyard.get(self.side, ()) for point in path]
+        if not points:
+            return 0.0, 0.0
+        xs, ys = zip(*points)
+        return round(max(xs) - min(xs), 3), round(max(ys) - min(ys), 3)
+
+    def unturned(self, x: float, y: float) -> Tuple[float, float]:
+        """Return a point of the board as seen from the footprint, before it is turned."""
+        point = _turned(Position(0, 0), x - self.position.x, y - self.position.y, -math.radians(self.position.angle))
+        return point.x, point.y
 
     def middle(self) -> Position:
         """Return the middle of its pads, which can be far from :attr:`position` on a connector."""
@@ -104,6 +131,40 @@ class PCBVia:
 
 
 @dataclass
+class PCBZone:
+    """A copper area, or an area where something is not allowed."""
+
+    net: str = ""
+    name: str = ""
+    layers: List[str] = field(default_factory=list)  #: can have ``*.Cu`` and ``F&B.Cu``
+    outline: List[Path2D] = field(default_factory=list)
+    filled: Dict[str, float] = field(default_factory=dict)  #: the copper on each layer, in mm²
+    #: What a keepout does not allow: ``tracks``, ``vias``, ``pads``, ``copperpour``, ``footprints``.
+    forbids: FrozenSet[str] = frozenset()
+
+    def on(self, layer: str) -> bool:
+        return layer in self.layers or "*.Cu" in self.layers or (
+            "F&B.Cu" in self.layers and layer in ("F.Cu", "B.Cu")
+        )
+
+
+@dataclass
+class PCBMaterial:
+    """A layer of the stackup: copper, what is between it, or solder mask."""
+
+    name: str = ""
+    type: str = ""
+    thickness: float = 0.0
+    material: str = ""
+    epsilon_r: float = 0.0
+    loss_tangent: float = 0.0
+
+    @property
+    def is_copper(self) -> bool:
+        return self.name.endswith(".Cu")
+
+
+@dataclass
 class PCBBoard:
     """What is on a board."""
 
@@ -116,6 +177,10 @@ class PCBBoard:
     vias: List[PCBVia] = field(default_factory=list)
     poured: List[str] = field(default_factory=list)  #: nets with a copper area
     edge: List[Position] = field(default_factory=list)  #: points on the outline
+    outline: List[Path2D] = field(default_factory=list)  #: the lines on Edge.Cuts, with cutouts, in no order
+    zones: List[PCBZone] = field(default_factory=list)
+    thickness: float = 0.0
+    stackup: List[PCBMaterial] = field(default_factory=list)  #: from front to back, empty when the file has none
 
     @classmethod
     def load(cls, path: str | os.PathLike) -> "PCBBoard":
@@ -157,14 +222,12 @@ class PCBBoard:
             ],
         )
         for node in _find_all(tree, "footprint"):
-            properties = {str(p[1]): str(p[2]) for p in _find_all(node, "property") if len(p) > 2}
-            position = _placement(node)
-            board.footprints.append(PCBFootprint(
-                name=str(node[1]) if len(node) > 1 else "",
-                reference=properties.get("Reference", ""), value=properties.get("Value", ""),
-                layer=_text(node, "layer", default="F.Cu"), position=position, uuid=_text(node, "uuid"),
-                pads=[_pad(pad, position, net_of(pad)) for pad in _find_all(node, "pad")], properties=properties,
-            ))
+            footprint = read_footprint(node, net_of)
+            board.footprints.append(footprint)
+            board.outline += _drawings(node, "Edge.Cuts", footprint.position)
+            # Up to KiCad 10 the areas of a footprint are where they are on the board, like those of the board.
+            origin = footprint.position if _find(node, "transform") else None
+            board.zones += [_zone(zone, net_of(zone), origin) for zone in _find_all(node, "zone")]
         for node in [*_find_all(tree, "segment"), *_find_all(tree, "arc")]:
             board.tracks.append(PCBTrack(
                 start=_point(node, "start"), end=_point(node, "end"), width=_number(node, "width", default=0.25),
@@ -176,13 +239,168 @@ class PCBBoard:
                 drill=_number(node, "drill", default=0.8), layer_from=_text(node, "layers", 1, "F.Cu"),
                 layer_to=_text(node, "layers", 2, "B.Cu"), net=net_of(node), uuid=_text(node, "uuid"),
             ))
-        zones = [node for node in _find_all(tree, "zone") if not _find(node, "keepout")]
-        board.poured = sorted({net_of(node) for node in zones} - {""})
+        own_zones = [_zone(node, net_of(node)) for node in _find_all(tree, "zone")]
+        board.zones += own_zones
+        board.poured = sorted({zone.net for zone in own_zones if not zone.forbids} - {""})
         board.edge = _outline_points(tree)
+        board.outline += _drawings(tree, "Edge.Cuts")
+        board.thickness = _number(_find(tree, "general") or [], "thickness")
+        board.stackup = _stackup(tree)
         used: List[Any] = [*(pad for fp in board.footprints for pad in fp.pads), *board.tracks, *board.vias]
         found = {*names.values(), *(item.net for item in used), *(net_of(z) for z in _find_all(tree, "zone"))}
         board.nets = sorted(found - {""})
         return board
+
+
+def read_footprint(node: List[SExpr], net_of: Any = lambda node: "") -> PCBFootprint:
+    """Read a footprint of a board, or the one of a ``.kicad_mod`` file, which lies at 0, 0 on the front."""
+    properties = {str(p[1]): str(p[2]) for p in _find_all(node, "property") if len(p) > 2}
+    position = _placement(node)
+    footprint = PCBFootprint(
+        name=str(node[1]) if len(node) > 1 else "",
+        reference=properties.get("Reference", ""), value=properties.get("Value", ""),
+        layer=_text(node, "layer", default="F.Cu"), position=position, uuid=_text(node, "uuid"),
+        pads=[_pad(pad, position, net_of(pad)) for pad in _find_all(node, "pad")], properties=properties,
+    )
+    found = {side: _drawings(node, f"{side}.CrtYd", position) for side in "FB"}
+    footprint.courtyard = {side: paths for side, paths in found.items() if paths}
+    if footprint.side not in footprint.courtyard:
+        footprint.has_courtyard = False
+        around = [(point.x, point.y) for pad in footprint.pads for point in pad.corners()]
+        around += [point for path in _drawings(node, f"{footprint.side}.Fab", position) for point in path]
+        if around:
+            footprint.courtyard[footprint.side] = [_box_around(around, position)]
+    return footprint
+
+
+def _box_around(points: Sequence[Tuple[float, float]], origin: Position) -> Path2D:
+    """Return the box around *points* that is turned like the footprint at *origin*, with the usual room."""
+    xs, ys = zip(*(PCBFootprint(position=origin).unturned(*point) for point in points))
+    left, right = min(xs) - _COURTYARD_MM, max(xs) + _COURTYARD_MM
+    top, bottom = min(ys) - _COURTYARD_MM, max(ys) + _COURTYARD_MM
+    return _moved([(left, top), (right, top), (right, bottom), (left, bottom), (left, top)], origin)
+
+
+def _drawings(node: List[SExpr], layer: str, origin: Optional[Position] = None) -> List[Path2D]:
+    """Return the lines that a board or footprint has on *layer*."""
+    paths = [
+        _path(shape) for shape in node[1:]
+        if isinstance(shape, list) and shape and str(shape[0]).startswith(("gr_", "fp_")) and _text(shape, "layer") == layer
+    ]
+    return [_moved(path, origin) for path in paths if len(path) > 1]
+
+
+def _moved(path: Path2D, origin: Optional[Position]) -> Path2D:
+    if origin is None:
+        return path
+    angle = math.radians(origin.angle)
+    return [(p.x, p.y) for p in (_turned(origin, x, y, angle) for x, y in path)]
+
+
+def _path(shape: List[SExpr]) -> Path2D:
+    """Return the line of a drawn shape.  Curves become short straight pieces."""
+    kind = str(shape[0])[3:]
+
+    def at(tag: str) -> Tuple[float, float]:
+        point = _point(shape, tag)
+        return point.x, point.y
+
+    if kind == "line":
+        return [at("start"), at("end")]
+    if kind == "rect":
+        (left, top), (right, bottom) = at("start"), at("end")
+        return [(left, top), (right, top), (right, bottom), (left, bottom), (left, top)]
+    if kind == "circle":
+        (x, y), end = at("center"), at("end")
+        return _round(x, y, math.dist((x, y), end), 0, 2 * math.pi)
+    if kind == "arc":
+        return _arc(at("start"), at("mid"), at("end")) if _find(shape, "mid") else []
+    if kind in ("poly", "curve"):
+        points: Path2D = []
+        for node in (_find(shape, "pts") or [])[1:]:
+            if isinstance(node, list) and node[:1] == ["xy"] and len(node) > 2:
+                points.append((float(node[1]), float(node[2])))
+            elif isinstance(node, list) and node[:1] == ["arc"]:
+                ends = [_point(node, tag) for tag in ("start", "mid", "end")]
+                points += _arc(*((point.x, point.y) for point in ends))
+        if kind == "curve" and len(points) == 4:
+            steps = [n / 16 for n in range(17)]
+            weights = [((1 - s) ** 3, 3 * s * (1 - s) ** 2, 3 * s * s * (1 - s), s ** 3) for s in steps]
+            return [
+                (sum(w * p[0] for w, p in zip(row, points)), sum(w * p[1] for w, p in zip(row, points))) for row in weights
+            ]
+        return [*points, points[0]] if points else []
+    return []
+
+
+def _round(x: float, y: float, radius: float, start: float, sweep: float) -> Path2D:
+    steps = max(2, math.ceil(abs(sweep) / math.radians(11.25)))
+    return [
+        (round(x + radius * math.cos(start + sweep * n / steps), 6), round(y + radius * math.sin(start + sweep * n / steps), 6))
+        for n in range(steps + 1)
+    ]
+
+
+def _arc(start: Tuple[float, float], mid: Tuple[float, float], end: Tuple[float, float]) -> Path2D:
+    """Return the arc through three points."""
+    (ax, ay), (bx, by), (cx, cy) = start, mid, end
+    across = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+    if abs(across) < 1e-9:
+        return [start, mid, end]
+    a, b, c = ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy
+    x = (a * (by - cy) + b * (cy - ay) + c * (ay - by)) / across
+    y = (a * (cx - bx) + b * (ax - cx) + c * (bx - ax)) / across
+    first, middle, last = (math.atan2(py - y, px - x) for px, py in (start, mid, end))
+    turn = 2 * math.pi
+    sweep = (last - first) % turn
+    if (middle - first) % turn > sweep:
+        sweep -= turn
+    return [start, *_round(x, y, math.dist((x, y), start), first, sweep)[1:-1], end]
+
+
+def _zone(node: List[SExpr], net: str, origin: Optional[Position] = None) -> PCBZone:
+    def corners(polygon: List[SExpr]) -> Path2D:
+        return _moved(_path(["gr_poly", *polygon[1:]]), origin)
+
+    zone = PCBZone(
+        net=net, name=_text(node, "name"),
+        layers=[str(name) for tag in ("layer", "layers") for name in (_find(node, tag) or [])[1:]],
+        outline=[corners(polygon) for polygon in _find_all(node, "polygon")],
+        forbids=frozenset(
+            str(rule[0]) for rule in (_find(node, "keepout") or [])[1:]
+            if isinstance(rule, list) and rule[1:] == ["not_allowed"]
+        ),
+    )
+    for polygon in _find_all(node, "filled_polygon"):
+        layer = _text(polygon, "layer", default=zone.layers[0] if zone.layers else "")
+        zone.filled[layer] = zone.filled.get(layer, 0) + area_of(corners(polygon))
+    return zone
+
+
+def area_of(path: Path2D) -> float:
+    """Return the area inside a closed line."""
+    return abs(sum(x1 * y2 - x2 * y1 for (x1, y1), (x2, y2) in zip(path, path[1:]))) / 2
+
+
+def _stackup(tree: List[SExpr]) -> List[PCBMaterial]:
+    found = []
+    for node in _find_all(_find(_find(tree, "setup") or [], "stackup") or [], "layer"):
+        # A layer between copper can be made of several, one after the other.
+        parts: List[List[SExpr]] = [[]]
+        for item in node[2:]:
+            if item == "addsublayer":
+                parts.append([])
+            elif isinstance(item, list):
+                parts[-1].append(item)
+        kind = _text(parts[0], "type")
+        for part in parts:
+            if thickness := _number(part, "thickness"):
+                found.append(PCBMaterial(
+                    name=str(node[1]), type=_text(part, "type", default=kind), thickness=thickness,
+                    material=_text(part, "material"), epsilon_r=_number(part, "epsilon_r"),
+                    loss_tangent=_number(part, "loss_tangent"),
+                ))
+    return found
 
 
 def _outline_points(tree: List[SExpr]) -> List[Position]:

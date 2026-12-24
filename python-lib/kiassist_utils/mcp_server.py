@@ -27,6 +27,8 @@ import re
 import shutil
 import time
 import tempfile
+from collections import Counter
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
@@ -35,15 +37,16 @@ from mcp.types import ToolAnnotations
 
 logger = logging.getLogger(__name__)
 
-from . import blocks, datasheets
+from . import blocks, datasheets, web_page
 from .exceptions import PathValidationError
 from .kicad import editor as kicad_editor
 from .kicad.bench import plan_of
 from .kicad.board_rules import rules_of
+from .kicad.board_space import free_space, nearby
 from .kicad.bom import read_bom
 from .kicad.calculator import calculate as run_calculation
-from .kicad.circuit import read_circuit
-from .kicad.design import current_board, current_file, find_design
+from .kicad.circuit import Circuit, Part, look_at, read_circuit, rough_circuit, sheets_of
+from .kicad.design import Design, current_board, current_file, find_design
 from .kicad.drafts import drafts
 from .kicad.fabrication import PackageOptions, make_package
 from .kicad.findings import Dismissals
@@ -62,15 +65,17 @@ from .kicad.router_install import install_router
 from .kicad.rules import check_circuit
 from .kicad.session import KiCadError, running_editors
 from .kicad.simulation import simulate
+from .kicad.stackup import stackup_of
 from .kicad.versions import compare
 from .kicad_parser.footprint import NEW_FOOTPRINT_FORMAT, Footprint
 from .kicad_parser.library import LibraryDiscovery
 from .kicad_parser.models import Position
 from .kicad_parser.pcb import PCBBoard, PCBFootprint
-from .kicad_parser.schematic import Schematic
 from .kicad_parser.symbol_lib import NEW_LIBRARY_FORMAT, Pin, SymbolDef, SymbolLibrary
 from .context.memory import ProjectMemory
 from .tool_policy import annotations
+from .web_search import WebSearchError
+from .web_search import web_search as _duckduckgo
 
 # ---------------------------------------------------------------------------
 # Server instance
@@ -127,6 +132,8 @@ def _validate_path(path: str, *, allowed_extensions: frozenset[str] | None = Non
     # it may be an attempt to escape the intended directory.
     if ".." in Path(path).parts:
         return f"Path traversal not allowed: {path}"
+    if allowed_extensions is _DESIGN and resolved.is_dir():
+        return None  # the folder of a project
     if allowed_extensions is not None:
         # Check all suffixes (e.g. ".kicad_sch" is a compound suffix)
         name = resolved.name
@@ -244,412 +251,171 @@ def _safe_save(obj: Any, path: str | os.PathLike) -> None:
 # ===========================================================================
 
 
+def _read_design(path: str) -> Tuple[Design, Circuit, Dict[str, str]]:
+    """Return a design with all its sheets, and what to add to the answer about how it was read.
+
+    Raises:
+        KiCadError: There is no such design, or it cannot be read.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
+        raise KiCadError(err)
+    design, circuit, note = look_at(path)
+    return design, circuit, {"note": note} if note else {}
+
+
+def _part_row(part: Part, whole: bool = False) -> Dict[str, Any]:
+    row: Dict[str, Any] = {
+        "reference": part.reference, "value": part.value, "footprint": part.footprint, "sheet": part.sheet,
+    }
+    if part.dnp:
+        row["dnp"] = True
+    if whole:
+        row.update(
+            lib_id=part.lib_id, description=part.description, datasheet=part.datasheet,
+            fields={name: text for name, text in part.fields.items() if text.strip("~")},
+        )
+    return row
+
+
+def _part_named(circuit: Circuit, reference: str) -> Part:
+    part = circuit.parts.get(reference) or circuit.parts.get(reference.upper())
+    if part is None:
+        close = difflib.get_close_matches(reference.upper(), circuit.parts, 5, 0.6)
+        raise KiCadError(f"There is no part {reference} in this design.{f' Close: {", ".join(close)}.' if close else ''}")
+    return part
+
+
 @_tool
 def schematic_open(path: str) -> Dict[str, Any]:
-    """Load a schematic file and return a summary.
+    """Get an overview of a schematic: its sheets, how many parts are on each, and its supplies.
 
     Args:
-        path: Absolute or relative path to a ``.kicad_sch`` file.
-
-    Returns:
-        Summary dict with ``component_count``, ``sheet_count``, ``paper``,
-        ``title``, and ``version``.
+        path: Absolute path of the project, its folder, the schematic or any of its sheets, or the board.
     """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
-        return _err(err)
     try:
-        sch = Schematic.load(current_file(path))
-    except FileNotFoundError:
-        return _err(f"File not found: {path}")
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to load schematic: {exc}")
-
-    title = ""
-    if sch.title_block:
-        title = sch.title_block.title
-    return _ok(
-        {
-            "path": str(path),
-            "version": sch.version,
-            "paper": sch.paper,
-            "title": title,
-            "component_count": len(sch.symbols),
-            "wire_count": len(sch.wires),
-            "sheet_count": len(sch.sheets),
-            "lib_symbol_count": len(sch.lib_symbols),
-        }
-    )
+        design, circuit, note = _read_design(path)
+        on_sheet = Counter(part.sheet for part in circuit.parts.values())
+        root = design.partner().root if design.is_board else design.root
+        sheets = list(sheets_of(Design(root, design.project)))
+    except (KiCadError, OSError, ValueError) as exc:
+        return _err(str(exc))
+    title = sheets[0][2].title_block
+    return {**_ok({
+        "path": str(root),
+        "title": title.title if title else "",
+        "paper": sheets[0][2].paper,
+        "component_count": len(circuit.parts),
+        "net_count": len(circuit.nets),
+        "supplies": circuit.supplies(),
+        "sheets": [{"sheet": name, "file": file.name, "components": on_sheet[name]} for name, file, _ in sheets],
+    }), **note}
 
 
 @_tool
-def schematic_list_symbols(path: str) -> Dict[str, Any]:
-    """List all placed symbols in a schematic.
+def schematic_search(path: str, query: str = "", sheet: str = "") -> Dict[str, Any]:
+    """Find parts anywhere in a schematic, on all its sheets.
 
     Args:
-        path: Path to a ``.kicad_sch`` file.
+        path:  Absolute path of the project, its folder, the schematic or any of its sheets, or the board.
+        query: Words that a part must have in its reference, value, footprint, description or fields, for example
+               ``100nF 0402``.  Without it, every part is listed.
+        sheet: Only parts on this sheet, for example ``/Power/``.
 
     Returns:
-        List of dicts, each with ``reference``, ``value``, ``footprint``,
-        ``lib_id``, and ``position``.
+        A list of parts with ``reference``, ``value``, ``footprint`` and ``sheet``; with a query also ``lib_id``,
+        ``description``, ``datasheet`` and ``fields``.
     """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
-        return _err(err)
     try:
-        sch = Schematic.load(current_file(path))
-    except Exception as exc:  # noqa: BLE001
+        _, circuit, note = _read_design(path)
+    except KiCadError as exc:
         return _err(str(exc))
-
-    result = []
-    for sym in sch.symbols:
-        result.append(
-            {
-                "reference": sym.reference,
-                "value": sym.value,
-                "footprint": sym.footprint,
-                "lib_id": sym.lib_id,
-                "position": _pos_dict(sym.position),
-            }
-        )
-    return _ok(result)
+    words = query.lower().split()
+    found = []
+    for part in circuit.parts.values():
+        if sheet and part.sheet.strip("/").lower() != sheet.strip("/").lower():
+            continue
+        text = " ".join((
+            part.reference, part.value, part.footprint, part.lib_id, part.description, part.keywords, *part.fields.values(),
+        )).lower()
+        if all(word in text for word in words):
+            found.append(part)
+    # A part that is named exactly comes first: R1 before R10.
+    found.sort(key=lambda part: part.reference.lower() not in words)
+    return {**_ok([_part_row(part, whole=bool(words)) for part in found]), **note}
 
 
 @_tool
 def schematic_get_symbol(path: str, reference: str) -> Dict[str, Any]:
-    """Get detailed information for a specific symbol.
+    """Get everything about one part of a schematic: its fields, where it is drawn, and its pins with their nets.
 
     Args:
-        path:      Path to a ``.kicad_sch`` file.
-        reference: Reference designator (e.g. ``"U1"``).
+        path:      Absolute path of the project, its folder, the schematic or any of its sheets, or the board.
+        reference: Reference of the part, for example ``U1``.
 
     Returns:
-        Dict with ``reference``, ``value``, ``footprint``, ``lib_id``,
-        ``position``, ``properties``, and ``pins``, each with ``number``,
-        ``name``, ``type`` and ``net`` (empty when unconnected).
+        The part with ``units``, one for each unit with its sheet and position in millimetres, and ``pins``, each
+        with ``number``, ``name``, ``type`` (supply pins are ``power_in``) and ``net`` (empty when not connected).
     """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
-        return _err(err)
     try:
-        sch = Schematic.load(current_file(path))
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    syms = sch.find_symbols(reference=reference)
-    if not syms:
-        return _err(f"Symbol '{reference}' not found")
-
-    sym = syms[0]
-    nets, _ = _nets_of(path, sch)
-    net_of = {pin: net for net, pins in nets.items() for pin in pins}
-    pins = {pin.number: pin for placed in syms for pin in sch.pins_of(placed)}
-    return _ok(
-        {
-            "reference": sym.reference,
-            "value": sym.value,
-            "footprint": sym.footprint,
-            "lib_id": sym.lib_id,
-            "position": _pos_dict(sym.position),
-            "properties": {p.key: p.value for p in sym.properties},
-            "pins": [
-                {"number": number, "name": pin.name, "type": pin.type, "net": net_of.get(f"{reference}:{number}", "")}
-                for number, pin in pins.items()
-            ],
-        }
-    )
-
-
-def _nets_of(path: str, sch: Schematic) -> Tuple[Dict[str, List[str]], bool]:
-    """Return the nets, and whether they are KiCad's own rather than read from one sheet."""
-    try:
-        if (nets := kicad_editor.read_nets(path)) is not None:
-            return nets, True
+        _, circuit, note = _read_design(path)
+        part = _part_named(circuit, reference)
     except KiCadError as exc:
-        logger.warning("KiCad could not list the nets of %s: %s", path, exc)
-    return sch.get_connected_nets(), False
-
-
-@_tool
-def schematic_get_nets(path: str) -> Dict[str, Any]:
-    """List every net of the design with the pins on it, across all sheets.
-
-    Args:
-        path: Path to a ``.kicad_sch`` file.
-
-    Returns:
-        Dict mapping net name → list of ``"RefDes:PinNum"`` strings.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
-        return _err(err)
-    try:
-        return _ok(_nets_of(path, Schematic.load(current_file(path)))[0])
-    except Exception as exc:  # noqa: BLE001
         return _err(str(exc))
+    return {**_ok({
+        **_part_row(part, whole=True),
+        "units": [asdict(place) for place in part.places],
+        "pins": [{"number": pin.number, "name": pin.name, "type": pin.kind, "net": pin.net} for pin in part.pins],
+    }), **note}
 
 
 @_tool
-def schematic_find_pins(
-    path: str,
-    reference: Optional[str] = None,
-    pin_name: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Find pins matching a reference designator or pin name pattern.
+def schematic_get_nets(path: str, net: str = "") -> Dict[str, Any]:
+    """List the nets of a schematic with the pins on them, across all its sheets.
 
     Args:
-        path:      Path to a ``.kicad_sch`` file.
-        reference: Filter by reference designator prefix (substring match).
-        pin_name:  Filter by pin name (substring match, case-insensitive).
+        path: Absolute path of the project, its folder, the schematic or any of its sheets, or the board.
+        net:  Only nets with this in their name, for example ``SDA``.  Give it whenever you know which net you want.
 
     Returns:
-        List of dicts with ``symbol_reference``, ``pin_number``, ``pin_name``,
-        and ``position``.
+        Each net name with its pins as ``U1:5``.
     """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
-        return _err(err)
     try:
-        sch = Schematic.load(current_file(path))
-    except Exception as exc:  # noqa: BLE001
+        _, circuit, note = _read_design(path)
+    except KiCadError as exc:
         return _err(str(exc))
-
-    results = []
-    for sym in sch.symbols:
-        if reference is not None and reference.lower() not in sym.reference.lower():
-            continue
-        for pin in sch.pins_of(sym):
-            if pin_name is not None and pin_name.lower() not in pin.name.lower():
-                continue
-            results.append(
-                {
-                    "symbol_reference": sym.reference,
-                    "pin_number": pin.number,
-                    "pin_name": pin.name,
-                    "position": _pos_dict(pin.position),
-                }
-            )
-    return _ok(results)
+    return {**_ok({
+        name: [f"{pin.part}:{pin.number}" for pin in circuit.nets[name]]
+        for name in sorted(circuit.nets) if net.lower() in name.lower()
+    }), **note}
 
 
 @_tool
-def schematic_get_power_pins(path: str, reference: str) -> Dict[str, Any]:
-    """Get all power pins for a specific symbol.
+def schematic_find_pins(path: str, pin_name: str = "", reference: str = "", type: str = "") -> Dict[str, Any]:  # noqa: A002
+    """Find pins of a schematic by their name or type, across all its sheets.
 
     Args:
-        path:      Path to a ``.kicad_sch`` file.
-        reference: Reference designator of the target symbol.
+        path:      Absolute path of the project, its folder, the schematic or any of its sheets, or the board.
+        pin_name:  A part of the pin's name, for example ``EN``.
+        reference: Only pins of this part, or of all parts whose reference begins with it, for example ``U``.
+        type:      Only pins of this type, for example ``power_in``, ``output`` or ``open_collector``.
 
     Returns:
-        List of dicts with ``pin_number``, ``pin_name``, and ``position``.
+        A list with ``reference``, ``number``, ``name``, ``type`` and ``net`` of each pin.
     """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
-        return _err(err)
+    if not (pin_name or reference or type):
+        return _err("Give a pin_name, a reference or a type.")
     try:
-        sch = Schematic.load(current_file(path))
-    except Exception as exc:  # noqa: BLE001
+        _, circuit, note = _read_design(path)
+    except KiCadError as exc:
         return _err(str(exc))
-
-    syms = sch.find_symbols(reference=reference)
-    if not syms:
-        return _err(f"Symbol '{reference}' not found")
-
-    return _ok(
-        [
-            {"pin_number": pin.number, "pin_name": pin.name, "position": _pos_dict(pin.position)}
-            for sym in syms for pin in sch.pins_of(sym) if pin.type.startswith("power")
-        ]
-    )
-
-
-@_tool
-def schematic_search(
-    path: str, query: str
-) -> Dict[str, Any]:
-    """Fuzzy search for symbols across references, values, and properties.
-
-    Args:
-        path:  Path to a ``.kicad_sch`` file.
-        query: Search string (case-insensitive substring match).
-
-    Returns:
-        List of matching symbol dicts.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
-        return _err(err)
-    try:
-        sch = Schematic.load(current_file(path))
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    q = query.lower()
-    results = []
-    for sym in sch.symbols:
-        props = {p.key: p.value for p in sym.properties}
-        # Match if query appears in any field
-        searchable = [sym.reference, sym.value, sym.footprint, sym.lib_id] + list(
-            props.values()
-        )
-        if any(q in s.lower() for s in searchable):
-            results.append(
-                {
-                    "reference": sym.reference,
-                    "value": sym.value,
-                    "footprint": sym.footprint,
-                    "lib_id": sym.lib_id,
-                    "position": _pos_dict(sym.position),
-                    "properties": props,
-                }
-            )
-    return _ok(results)
-
-
-@_tool
-def schematic_query(
-    path: str,
-    question: str,
-) -> Dict[str, Any]:
-    """Answer a natural-language question about a schematic with one call.
-
-    A convenience tool that maps common agent questions to the appropriate
-    deeper analysis without forcing the agent to chain 4–5 tool calls.
-    Recognised question patterns (case-insensitive substring match):
-
-    * ``"summary"`` / ``"overview"`` — counts of symbols, wires, sheets,
-      labels.
-    * ``"power"`` — list of likely power nets and the symbols connected
-      to them.
-    * ``"net"`` / ``"label"`` — labelled nets present in the schematic.
-    * ``"pin"`` for ``<reference>`` — pinout for that component.
-    * ``"reference"`` / ``"list components"`` / ``"bom"`` — full BOM-like
-      list of placed components.
-    * ``"unused"`` / ``"floating"`` — symbols whose pins have no
-      connected wires.
-
-    Falls back to ``schematic_search`` semantics (substring match) when
-    none of the patterns match, so the tool is always useful.
-
-    Args:
-        path:     Path to a ``.kicad_sch`` file.
-        question: Natural-language question.
-
-    Returns:
-        Dict with ``data`` containing ``question``, ``answer_type``, and
-        the matched payload.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
-        return _err(err)
-    if not isinstance(question, str) or not question.strip():
-        return _err("question must be a non-empty string.")
-    try:
-        sch = Schematic.load(current_file(path))
-    except FileNotFoundError:
-        return _err(f"File not found: {path}")
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to load schematic: {exc}")
-
-    q = question.lower()
-    payload: Dict[str, Any] = {"question": question}
-
-    if any(k in q for k in ("summary", "overview", "stats")):
-        payload["answer_type"] = "summary"
-        payload["result"] = {
-            "component_count": len(sch.symbols),
-            "wire_count": len(sch.wires),
-            "sheet_count": len(sch.sheets),
-            "label_count": len(sch.labels) + len(sch.global_labels)
-            + len(sch.hierarchical_labels),
-            "junction_count": len(sch.junctions),
-            "no_connect_count": len(sch.no_connects),
-        }
-        return _ok(payload)
-
-    if any(k in q for k in ("bom", "list components", "all components",
-                            "all symbols", "list symbols", "every component")):
-        payload["answer_type"] = "components"
-        payload["result"] = [
-            {
-                "reference": s.reference,
-                "value": s.value,
-                "footprint": s.footprint,
-                "lib_id": s.lib_id,
-            }
-            for s in sch.symbols
-        ]
-        return _ok(payload)
-
-    if "power" in q:
-        # Heuristic: power symbols typically have lib_id starting with
-        # "power:" in KiCad's standard library.
-        power_syms = []
-        for s in sch.symbols:
-            if (s.lib_id or "").lower().startswith("power:") or \
-                    (s.value or "").upper() in (
-                        "VCC", "VDD", "GND", "+5V", "+3V3", "+12V", "-12V",
-                        "+3.3V", "VBUS", "VSS"
-                    ):
-                power_syms.append(
-                    {
-                        "reference": s.reference,
-                        "value": s.value,
-                        "lib_id": s.lib_id,
-                        "position": _pos_dict(s.position),
-                    }
-                )
-        payload["answer_type"] = "power"
-        payload["result"] = power_syms
-        return _ok(payload)
-
-    if any(k in q for k in ("net", "label")):
-        payload["answer_type"] = "nets"
-        labels = [
-            {"text": l.text, "position": _pos_dict(l.position), "id": l.uuid.value}
-            for l in sch.labels
-        ]
-        global_labels = [
-            {"text": l.text, "position": _pos_dict(l.position), "id": l.uuid.value}
-            for l in sch.global_labels
-        ]
-        payload["result"] = {
-            "local_labels": labels,
-            "global_labels": global_labels,
-        }
-        return _ok(payload)
-
-    if "pin" in q:
-        # Try to find a reference designator in the question.
-        import re as _re
-        m = _re.search(r"\b([A-Z]+\d+)\b", question)
-        if m:
-            ref = m.group(1)
-            for s in sch.symbols:
-                if s.reference.upper() == ref.upper():
-                    payload["answer_type"] = "pinout"
-                    payload["result"] = {
-                        "reference": s.reference,
-                        "value": s.value,
-                        "lib_id": s.lib_id,
-                        "footprint": s.footprint,
-                        "position": _pos_dict(s.position),
-                        "pins": [{"number": p.number, "name": p.name, "type": p.type} for p in sch.pins_of(s)],
-                    }
-                    return _ok(payload)
-            return _err(f"No symbol with reference {ref!r} found.")
-
-    # Fallback — substring match across reference/value/footprint/lib_id.
-    needle = q.strip()
-    matches = []
-    for s in sch.symbols:
-        haystack = " ".join(
-            x for x in (s.reference, s.value, s.footprint, s.lib_id) if x
-        ).lower()
-        if needle in haystack:
-            matches.append(
-                {
-                    "reference": s.reference,
-                    "value": s.value,
-                    "lib_id": s.lib_id,
-                    "footprint": s.footprint,
-                }
-            )
-    payload["answer_type"] = "search_fallback"
-    payload["result"] = matches
-    return _ok(payload)
+    parts = [part for part in circuit.parts.values() if part.reference.lower().startswith(reference.lower())]
+    if exact := [part for part in parts if part.reference.lower() == reference.lower()]:
+        parts = exact  # U1 is not U10
+    return {**_ok([
+        {"reference": pin.part, "number": pin.number, "name": pin.name, "type": pin.kind, "net": pin.net}
+        for part in parts for pin in part.pins
+        if pin_name.lower() in pin.name.lower() and (not type or pin.kind == type.strip().lower().replace(" ", "_"))
+    ]), **note}
 
 
 # ===========================================================================
@@ -1337,10 +1103,12 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
     Board actions:
 
     * update_from_schematic: [delete_extra].  Brings in new parts and nets. Must be the only change of its draft.
-    * move_footprint: reference, [x, y, rotation, side (front, back)].  Tracks do not follow.
+    * move_footprint: reference, near or x and y, [rotation, side (front, back)].  ``near`` is a pad (``"U3.7"``), a part
+      or a point ``"x,y"``: it goes to the closest free place, turned so that its pad on the net of that pad is closest.
+      Parts placed one after the other in a draft keep clear of each other.  Tracks do not follow.
     * add_track: points (each [x, y] or a pad), [layer, net, width]
     * add_via: net, x, y, [diameter, drill]
-    * add_footprint: lib_id, x, y, [rotation, side, reference].  For things like test points; parts come from the schematic.
+    * add_footprint: lib_id, near or x and y, [rotation, side, reference].  For things like test points; parts come from the schematic.
     * add_outline: width, height, [x, y] or points; [corner_radius, replace]
     * fit_enclosure: width, height, [corner_radius, x, y, cutouts, screws, keepouts, replace].  An outline for an
       enclosure.  x and y are the middle of the board, the rest is measured from it.  ``cutouts``: objects with x, y,
@@ -1584,47 +1352,65 @@ def kicad_get_project_info(project_path: str) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _file_of(path: str, suffix: str) -> Path:
+    """Return the root schematic or the board of the design at *path*, whichever of its files is named.
+
+    Raises:
+        KiCadError: There is none.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
+        raise KiCadError(err)
+    try:
+        design = find_design(path)
+        return (design if design.root.suffix == suffix else design.partner()).root
+    except KiCadError:
+        if Path(path).suffix == suffix and Path(path).is_file():
+            return Path(path)
+        raise
+
+
 @_tool
 def schematic_lint(path: str) -> Dict[str, Any]:
-    """Run pure-Python sanity checks on a schematic file.
+    """Look for slips on every sheet of a schematic without KiCad.
 
-    Always available (no external tools required).  Call this after every
-    schematic mutation to catch the cheap-to-detect mistakes LLMs commonly
-    make: parse failures, duplicate references, placeholder references
-    (``R?``, ``U?``), missing values, missing footprints.
+    Finds references that are used twice or not given yet, and missing values
+    and footprints.  ``schematic_run_erc`` finds more; use this one only when
+    KiCad is not installed.
 
-    Use :func:`schematic_run_erc` for the authoritative KiCad ERC.
-
-    Returns a structured :class:`~kiassist_utils.validation.ValidationReport`
-    dict with ``success``, ``error_count``, ``warning_count`` and a list of
-    ``issues``.  ``success=False`` indicates the agent should attempt to fix
-    the reported errors before reporting completion to the user.
+    Args:
+        path: Absolute path of the project, its folder, the schematic or any of its sheets.
     """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
-        return _err(err)
-    from .validation import schematic_lint as _lint
+    from .validation import ValidationReport, schematic_lint as _lint
 
     try:
-        return _ok(_lint(current_file(path)).to_dict())
-    except Exception as exc:  # noqa: BLE001
+        root = _file_of(path, ".kicad_sch")
+        report = ValidationReport(tool="schematic_lint")
+        seen = set()
+        for name, file, _ in sheets_of(Design(root)):
+            if file in seen:
+                continue  # a sheet that is used more than once
+            seen.add(file)
+            for issue in _lint(file).issues:
+                place = issue.location or ""
+                report.add(issue.severity, issue.code, issue.message, place if name == "/" else f"sheet {name} {place}".strip())
+    except (KiCadError, OSError, ValueError) as exc:
         return _err(f"schematic_lint failed: {exc}")
+    return _ok(report.to_dict())
 
 
 @_tool
 def schematic_run_erc(path: str) -> Dict[str, Any]:
-    """Run KiCad's authoritative ERC via ``kicad-cli sch erc``.
+    """Run KiCad's electrical rules check on a schematic with all its sheets.
 
-    Requires KiCad 7+ to be installed and ``kicad-cli`` on PATH (override
-    via the ``KICAD_CLI`` env var).  When the tool is not available the
-    returned report has ``available=False``; callers should fall back to
-    :func:`schematic_lint`.
+    ``available`` is false when KiCad is not installed.
+
+    Args:
+        path: Absolute path of the project, its folder, the schematic or any of its sheets.
     """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
-        return _err(err)
     from .validation import run_sch_erc
 
     try:
-        return _ok(run_sch_erc(current_file(path)).to_dict())
+        return _ok(run_sch_erc(current_file(_file_of(path, ".kicad_sch"))).to_dict())
     except Exception as exc:  # noqa: BLE001
         return _err(f"schematic_run_erc failed: {exc}")
 
@@ -1637,13 +1423,14 @@ def pcb_run_drc(path: str) -> Dict[str, Any]:
     board differs from the schematic next to it: missing or extra parts, wrong
     footprints, nets that do not agree.  ``available`` is false when KiCad is
     not installed.
+
+    Args:
+        path: Absolute path of the board, its project or the project folder.
     """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pcb"})):
-        return _err(err)
     from .validation import run_pcb_drc
 
     try:
-        return _ok(run_pcb_drc(current_board(path)).to_dict())
+        return _ok(run_pcb_drc(current_board(_file_of(path, ".kicad_pcb"))).to_dict())
     except Exception as exc:  # noqa: BLE001
         return _err(f"pcb_run_drc failed: {exc}")
 
@@ -1655,12 +1442,10 @@ def pcb_run_drc(path: str) -> Dict[str, Any]:
 
 def _load_board(path: str) -> PCBBoard | Dict[str, Any]:
     """Return the board at *path*, or the error to answer with."""
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pcb"})):
-        return _err(err)
     try:
-        return PCBBoard.load(current_file(path))
-    except FileNotFoundError:
-        return _err(f"File not found: {path}")
+        return PCBBoard.load(current_file(_file_of(path, ".kicad_pcb")))
+    except KiCadError as exc:
+        return _err(str(exc))
     except Exception as exc:  # noqa: BLE001
         return _err(f"Failed to read the board: {exc}")
 
@@ -1673,6 +1458,11 @@ def _footprint_dict(footprint: PCBFootprint) -> Dict[str, Any]:
         "layer": footprint.layer,
         "position": _pos_dict(footprint.position),
     }
+
+
+def _sized_footprint(footprint: PCBFootprint) -> Dict[str, Any]:
+    width, height = footprint.size()
+    return {**_footprint_dict(footprint), "size": {"width": width, "height": height}}
 
 
 @_tool
@@ -1704,13 +1494,17 @@ def pcb_open(path: str) -> Dict[str, Any]:
 
 @_tool
 def pcb_get_layer_stackup(path: str) -> Dict[str, Any]:
-    """List the copper layers of a board from front to back.
+    """Read what a board is made of from front to back: thickness, epsilon_r, and the nets with copper areas on each layer.
 
     Args:
         path: Path to a ``.kicad_pcb`` file.
+
+    Returns:
+        Dict with ``layers`` and ``between_copper``: how far each copper layer is from the next, which is the ``height``
+        for ``calculate`` impedance.
     """
     board = _load_board(path)
-    return board if isinstance(board, dict) else _ok({"layers": board.layers})
+    return board if isinstance(board, dict) else _ok(stackup_of(board))
 
 
 @_tool
@@ -1726,13 +1520,15 @@ def pcb_list_nets(path: str) -> Dict[str, Any]:
 
 @_tool
 def pcb_list_footprints(path: str) -> Dict[str, Any]:
-    """List every part on a board with its value, footprint, side and position.
+    """List every part on a board with its value, footprint, side, position, and its size before it is turned.
+
+    For what is close to a part or a pin use ``pcb_nearby``.
 
     Args:
         path: Path to a ``.kicad_pcb`` file.
     """
     board = _load_board(path)
-    return board if isinstance(board, dict) else _ok([_footprint_dict(fp) for fp in board.footprints])
+    return board if isinstance(board, dict) else _ok([_sized_footprint(fp) for fp in board.footprints])
 
 
 @_tool
@@ -1744,7 +1540,8 @@ def pcb_get_footprint(path: str, reference: str) -> Dict[str, Any]:
         reference: Reference designator (e.g. ``"R1"``).
 
     Returns:
-        The part with ``pads``: number, type, shape, position on the board, size and net.
+        The part with its size before it is turned, and ``pads``: number, type, shape, position on the board, size and
+        net.
     """
     board = _load_board(path)
     if isinstance(board, dict):
@@ -1753,7 +1550,7 @@ def pcb_get_footprint(path: str, reference: str) -> Dict[str, Any]:
     if footprint is None:
         return _err(f"Footprint '{reference}' not found")
     return _ok({
-        **_footprint_dict(footprint),
+        **_sized_footprint(footprint),
         "pad_count": len(footprint.pads),
         "pads": [
             {
@@ -1763,6 +1560,63 @@ def pcb_get_footprint(path: str, reference: str) -> Dict[str, Any]:
             for pad in footprint.pads
         ],
     })
+
+
+@_tool
+def pcb_nearby(path: str, place: str, radius: float = 5.0) -> Dict[str, Any]:
+    """Find what is close to a part, a pin or a point on a board, with real distances.
+
+    Use it instead of working out distances from positions, for example to see which capacitors serve a supply pin.
+
+    Args:
+        path:   Path to a ``.kicad_pcb`` file.
+        place:  A part (``"U3"``), a pad (``"U3.7"``) or a point in mm (``"120.5,83"``).
+        radius: How far to look, in mm.
+
+    Returns:
+        ``parts``, the closest first: ``gap_mm`` from edge to edge (0 when they overlap or are on both sides of the
+        board), ``centre_mm`` from middle to middle, ``connected`` with the distance between pads on the same net. For
+        a pad also ``same_net``: the closest pads on its net, however far.
+    """
+    board = _load_board(path)
+    if isinstance(board, dict):
+        return board
+    try:
+        return _ok(nearby(board, place, radius))
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def pcb_free_space(
+    path: str, near: str, part: str = "", width: float = 0, height: float = 0, side: Literal["", "front", "back"] = "",
+) -> Dict[str, Any]:
+    """Find where a part fits on a board, as close as possible to another part, a pin or a point.
+
+    It keeps clear of the courtyards, keepouts, through holes and the edge. The ``x``, ``y`` and ``rotation`` that it
+    returns are what move_footprint and add_footprint in ``kicad_draft`` take. To just place a part at the closest
+    place, give them ``near`` instead: it does the same.
+
+    Args:
+        path:   Path to a ``.kicad_pcb`` file.
+        near:   A part (``"U3"``), a pad (``"U3.7"``) or a point in mm (``"120.5,83"``). With a pad the part is turned so
+                that its own pad on that net is closest.
+        part:   What to place: a part of the board (``"C12"``) or a footprint (``"Capacitor_SMD:C_0402_1005Metric"``).
+        width:  Without a part, the size of the box in mm.
+        height: See width.
+        side:   ``front`` or ``back``; empty for the side of what it is near to.
+
+    Returns:
+        ``places`` with ``mm``, the distance. ``on_top_of`` names the nets of tracks and vias that are there now.
+    """
+    board = _load_board(path)
+    if isinstance(board, dict):
+        return board
+    try:
+        folder = Path(_file_of(path, ".kicad_pcb")).parent
+        return _ok(free_space(board, near, part, width, height, side, folder))
+    except KiCadError as exc:
+        return _err(str(exc))
 
 
 @_tool
@@ -2186,7 +2040,7 @@ def project_get_context(project_path: str) -> Dict[str, Any]:
                       directory.
 
     Returns:
-        Dict with lists of schematic symbols, symbol/footprint library paths,
+        Dict with the parts of the design, symbol/footprint library paths,
         design-rule files, and whether a KIASSIST.md memory file exists.
     """
     if err := _validate_path(project_path):
@@ -2199,23 +2053,21 @@ def project_get_context(project_path: str) -> Dict[str, Any]:
     else:
         return _err(f"Path not found: {project_path}")
 
-    schematics = list(project_dir.rglob("*.kicad_sch"))
+    schematics = [
+        path for path in sorted(project_dir.rglob("*.kicad_sch"))
+        if not any(part.startswith(".") for part in path.relative_to(project_dir).parts)
+    ]
 
-    bom: List[Dict[str, Any]] = []
-    for sch_path in schematics:
-        try:
-            sch = Schematic.load(current_file(sch_path))
-            for sym in sch.symbols:
-                bom.append(
-                    {
-                        "reference": sym.reference,
-                        "value": sym.value,
-                        "footprint": sym.footprint,
-                        "schematic": str(sch_path),
-                    }
-                )
-        except Exception:  # noqa: BLE001
-            pass
+    try:
+        circuits = [_read_design(project_path)[1]]
+    except KiCadError:  # no project, or several: read what is there
+        circuits = []
+        for sch_path in schematics:
+            try:
+                circuits.append(rough_circuit(Design(sch_path)))
+            except (KiCadError, OSError, ValueError):
+                pass
+    bom = [_part_row(part) for circuit in circuits for part in circuit.parts.values()]
 
     # Collect design-rule files (.kicad_dru) in the project directory
     design_rule_files = [str(p) for p in project_dir.rglob("*.kicad_dru")]
@@ -2406,9 +2258,8 @@ def design_pinout(path: str, reference: str) -> Dict[str, Any]:
     """
     try:
         circuit = read_circuit(path)
-        if reference not in circuit.parts:
-            return _err(f"There is no part {reference}.")
-        return _ok({"reference": reference, "pins": pinout(circuit.parts[reference], circuit)})
+        part = _part_named(circuit, reference)
+        return _ok({"reference": part.reference, "pins": pinout(part, circuit)})
     except KiCadError as exc:
         return _err(str(exc))
 
@@ -2745,6 +2596,8 @@ def calculate(kind: str, inputs: Dict[str, Any]) -> Dict[str, Any]:
 
     * divider: vin and vout, or vref and vout for a feedback divider; and one of total, current, r_top, r_bottom
       [ratio, load, tolerance, vref_tolerance, vin_tolerance]
+    * lm317: vout [r_top (output to ADJ), r_bottom (ADJ to ground), vref, adjust_current]. For LM317, LM1117, AMS1117-ADJ
+      and all others with the reference between output and ADJ; divider gives wrong values for them
     * rc_filter: frequency, or r and c [at, c_series, c_tolerance]
     * lc_filter: frequency with one of l, c, impedance; or l and c [c_series, c_tolerance]
     * led_resistor: supply, vf, current [leds, vf_min, vf_max]; or resistance instead of current
@@ -2753,6 +2606,11 @@ def calculate(kind: str, inputs: Dict[str, Any]) -> Dict[str, Any]:
     * parallel, series: value [existing], or values
     * nearest: value [series]
     * trace_width: current or width [temperature_rise, thickness, layer, length, ambient]
+    * impedance: height (from the track to the next plane, see pcb_get_layer_stackup) with target or width; for a pair
+      also gap, or width and pair [epsilon_r, thickness, coplanar_gap, second_height (inner layer), mask]
+    * heat: vin, vout, current of a regulator, or power [theta, ambient, limit, efficiency, quiescent]
+    * buck, boost: vin (highest for buck, lowest for boost), vout, current, frequency [inductance, ripple, output_ripple,
+      efficiency, series]
 
     Args:
         kind:   One of the kinds above.
@@ -2771,28 +2629,44 @@ def calculate(kind: str, inputs: Dict[str, Any]) -> Dict[str, Any]:
 
 @_tool
 def web_search(query: str) -> Dict[str, Any]:
-    """Search the web for technical information.
+    """Search the web for facts about parts, standards and design that the project, the libraries and the datasheets do not have.
 
-    Use this tool when the user asks about specific electronic components,
-    datasheets, PCB design techniques, product comparisons, or any other
-    technical topic that requires up-to-date information from the internet.
+    To find a part by what it has to do use ``part_search``, and for the numbers of a part its datasheet.
 
     Args:
-        query: Search query.  Be specific and include relevant technical
-               terms (e.g. ``"TXS0108E 8-channel level shifter datasheet"``).
+        query: One question, as precise as possible, with full part numbers: ``"minimum on-time of TPS62933"``.
 
     Returns:
-        Dict with a ``data`` list of result entries (``title``, ``url``,
-        ``snippet``).
+        ``answer`` and its ``sources``, or ``results`` with title, address and an excerpt.
     """
     if not query or not query.strip():
-        return _err("Empty search query.")
+        return _err("Say what to search for.")
     try:
-        from .web_search import web_search as _web_search
-        results = _web_search(query)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Web search failed: {exc}")
-    return _ok(results)
+        return _ok({"results": _duckduckgo(query.strip())})
+    except WebSearchError as exc:
+        return _err(
+            f"The web search did not work. {exc} The model in use has no search of its own. Say so, and go on with "
+            "datasheet_read for addresses that you know, or ask the user for the page."
+        )
+
+
+@_tool
+def web_read(address: str, unknown_site: bool = False) -> Dict[str, Any]:
+    """Read a web page as plain text, for example a design guide or an application note that a search found.
+
+    For a PDF use ``datasheet_read``.
+
+    Args:
+        address: The address of the page.
+        unknown_site: Load it although the site is neither a maker's nor a distributor's. The user is asked each time.
+
+    Returns:
+        ``title``, ``text``, and the ``pdfs`` that the page links to.
+    """
+    try:
+        return _ok(web_page.read(address, unknown_site))
+    except KiCadError as exc:
+        return _err(str(exc))
 
 
 # ===========================================================================
@@ -2890,10 +2764,10 @@ def serve_other_agents() -> FastMCP:
     """Return the server as agents outside KiAssist get it.
 
     Their permission prompt shows a call's arguments and nothing else, so
-    placing a draft has to name its changes there.  They search the web
-    themselves, and get pictures as pictures.
+    placing a draft has to name its changes there.  They search and read the
+    web themselves, and get pictures as pictures.
     """
-    for name in ("web_search", "kicad_place", "kicad_picture", "datasheet_read"):
+    for name in ("web_search", "web_read", "kicad_place", "kicad_picture", "datasheet_read"):
         mcp.remove_tool(name)
     mcp.add_tool(_place_as_shown, name="kicad_place", annotations=ToolAnnotations(**annotations("kicad_place")))
     for tool in (kicad_picture, datasheet_read):

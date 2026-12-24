@@ -1,4 +1,7 @@
-"""Web search utilities for KiAssist.
+"""Web search for models whose provider has none, such as those on this computer.
+
+The others search with what their provider has
+(:meth:`kiassist_utils.ai.base.AIProvider.search_web`).
 
 Provides a lightweight web search function using only Python stdlib
 (``urllib.request`` and ``html.parser``) – no extra dependencies required.
@@ -9,6 +12,7 @@ fallback is attempted when the main endpoint fails or returns no results.
 
 from __future__ import annotations
 
+import http.client
 import logging
 import urllib.parse
 import urllib.request
@@ -186,6 +190,10 @@ class _DDGResultParser(HTMLParser):
 # ---------------------------------------------------------------------------
 
 
+class WebSearchError(Exception):
+    """The search did not work; the text is for the model and the user."""
+
+
 def web_search(
     query: str,
     max_results: int = _MAX_RESULTS,
@@ -201,54 +209,36 @@ def web_search(
 
     Returns:
         List of dicts, each with ``title``, ``url``, and optionally
-        ``snippet`` keys.  An empty list is returned when the search
-        fails or yields no results.
+        ``snippet`` keys.  It is empty when there is no such page.
+
+    Raises:
+        WebSearchError: DuckDuckGo cannot be reached or does not answer programs.
     """
-    results = _search_ddg_html(query, max_results)
-    if not results:
-        results = _search_ddg_lite(query, max_results)
-    return results[:max_results]
+    problem = ""
+    for url, fields in ((_DDG_HTML_URL, {"q": query, "b": "", "kl": "us-en"}), (_DDG_LITE_URL, {"q": query, "kl": "us-en"})):
+        try:
+            if results := _search(url, fields):
+                return results[:max_results]
+        except WebSearchError as exc:
+            problem = problem or str(exc)
+    if problem:
+        raise WebSearchError(problem)
+    return []
 
 
-# ---------------------------------------------------------------------------
-# Backend implementations
-# ---------------------------------------------------------------------------
-
-
-def _search_ddg_html(
-    query: str, max_results: int
-) -> List[Dict[str, str]]:
-    """Query the main DuckDuckGo HTML endpoint."""
+def _search(url: str, fields: Dict[str, str]) -> List[Dict[str, str]]:
+    request = urllib.request.Request(url, data=urllib.parse.urlencode(fields).encode(), headers=_HEADERS)
     try:
-        data = urllib.parse.urlencode({"q": query, "b": "", "kl": "us-en"}).encode()
-        req = urllib.request.Request(_DDG_HTML_URL, data=data, headers=_HEADERS)
-        with urllib.request.urlopen(req, timeout=_REQUEST_TIMEOUT) as resp:
-            html = resp.read().decode("utf-8", errors="replace")
-
-        parser = _DDGResultParser()
-        parser.feed(html)
-        return [r for r in parser.results if r.get("title")][:max_results]
-    except Exception as exc:
-        logger.debug("DDG HTML search failed: %s", exc)
-        return []
-
-
-def _search_ddg_lite(
-    query: str, max_results: int
-) -> List[Dict[str, str]]:
-    """Query the DuckDuckGo Lite HTML endpoint (simpler markup)."""
-    try:
-        data = urllib.parse.urlencode({"q": query, "kl": "us-en"}).encode()
-        req = urllib.request.Request(_DDG_LITE_URL, data=data, headers=_HEADERS)
-        with urllib.request.urlopen(req, timeout=_REQUEST_TIMEOUT) as resp:
-            html = resp.read().decode("utf-8", errors="replace")
-
-        parser = _DDGResultParser()
-        parser.feed(html)
-        return [r for r in parser.results if r.get("title")][:max_results]
-    except Exception as exc:
-        logger.debug("DDG Lite search failed: %s", exc)
-        return []
+        with urllib.request.urlopen(request, timeout=_REQUEST_TIMEOUT) as answer:
+            # 202 comes with a puzzle for people instead of results.
+            if answer.status == 202:
+                raise WebSearchError("DuckDuckGo asked for proof that a person is searching.")
+            html = answer.read().decode("utf-8", errors="replace")
+    except (OSError, http.client.HTTPException) as exc:
+        raise WebSearchError(f"DuckDuckGo could not be reached: {exc}") from exc
+    parser = _DDGResultParser()
+    parser.feed(html)
+    return [result for result in parser.results if result.get("title")]
 
 
 # ---------------------------------------------------------------------------

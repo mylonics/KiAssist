@@ -38,6 +38,8 @@ CORE_TOOLS: Tuple[str, ...] = (
     "schematic_run_erc",
     "pcb_open",
     "pcb_get_footprint",
+    "pcb_nearby",
+    "pcb_free_space",
     "pcb_run_drc",
     "library_search",
     "design_check",
@@ -67,14 +69,14 @@ GROUPS: Dict[str, ToolGroup] = {
         ("block_list", "block_draft", "block_save"),
     ),
     "schematic_details": ToolGroup(
-        "which part makes each supply and what hangs on it, the pinout of a part, list all symbols of a sheet, "
-        "find pins by name, supply pins, quick checks without KiCad",
-        ("design_power_tree", "design_pinout", "schematic_list_symbols", "schematic_find_pins",
-         "schematic_get_power_pins", "schematic_query", "schematic_lint"),
+        "which part makes each supply and what hangs on it, the pinout of a part with what is at the other end, "
+        "find pins by name or type, quick checks without KiCad",
+        ("design_power_tree", "design_pinout", "schematic_find_pins", "schematic_lint"),
     ),
     "board_details": ToolGroup(
-        "layers, nets, all parts, tracks and vias of a board, its net classes and rules, how good its parts are "
-        "placed, print it in its real size, install the router that the action route needs",
+        "layers of a board with thickness, epsilon_r and planes, its nets, all parts, tracks and vias, its net classes "
+        "and rules, how good its parts are placed, print it in its real size, install the router that the action route "
+        "needs",
         ("pcb_get_layer_stackup", "pcb_list_nets", "pcb_list_footprints", "pcb_list_tracks",
          "pcb_list_vias", "pcb_get_rules", "pcb_score_placement", "board_fit_print", "router_install"),
     ),
@@ -114,7 +116,7 @@ GROUPS: Dict[str, ToolGroup] = {
         ("project_requirement", "project_get_context", "project_read_memory", "project_write_memory",
          "project_create", "kicad_get_project_info"),
     ),
-    "web": ToolGroup("search the web", ("web_search",)),
+    "web": ToolGroup("search the web, read a web page", ("web_search", "web_read")),
 }
 
 

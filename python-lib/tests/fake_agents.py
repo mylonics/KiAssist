@@ -69,9 +69,23 @@ class Claude:
                          "supportedEffortLevels": ["low", "high", "max"]},
                     ]},
                 }})
+            elif options.get("tools") == "WebSearch":
+                self.search(message["message"]["content"])
             elif message["type"] == "user":
                 log("user", message["message"]["content"])
                 self.reply(message["message"]["content"])
+
+    def search(self, query):
+        if STATE == "signed out":
+            send({"type": "result", "subtype": "success", "is_error": True, "result": "Not logged in · Please run /login"})
+            return
+        send({"type": "user", "message": {"role": "user", "content": [{
+            "type": "tool_result", "tool_use_id": "t1",
+            "content": f'Web search results for query: "{query}"\n\nLinks: '
+                       '[{"title":"TPS62933 \\u00a0 datasheet","url":"https://www.ti.com/x"}]\n\nIt is 70 ns.',
+        }]}})
+        send({"type": "result", "subtype": "success", "is_error": False, "result": "70 ns.",
+              "usage": {"input_tokens": 4, "output_tokens": 9}})
 
     def ask_server(self, method, params):
         self.rounds += 1

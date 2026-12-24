@@ -7,18 +7,23 @@ power tree read a design from here.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
+from ..kicad_parser.schematic import Schematic
 from .changeset import sheet_key
 from .cli import MIN_API_VERSION, find_kicad_cli
-from .design import Design, Files, find_design, read_current, read_saved, write_copy
+from .design import Design, Files, current_file, find_design, read_current, read_saved, write_copy
+from .geometry import mm
 from .session import KiCadError, windowless
 from .values import is_ground, rail_voltage
+
+logger = logging.getLogger(__name__)
 
 #: What KiCad calls the kinds of pins, by their number in its API.
 _PIN_KINDS = {
@@ -55,6 +60,17 @@ class Pin:
         return f"{self.part}.{self.number}"
 
 
+@dataclass(frozen=True)
+class Place:
+    """Where one unit of a part is drawn.  Lengths are in millimetres and y points down."""
+
+    sheet: str
+    x: float
+    y: float
+    angle: int = 0
+    unit: int = 1
+
+
 @dataclass
 class Part:
     """One part with all its units."""
@@ -69,12 +85,11 @@ class Part:
     #: Other fields, by name: MPN, Tolerance, LCSC ...
     fields: Dict[str, str] = field(default_factory=dict)
     pins: List[Pin] = field(default_factory=list)
-    sheet: str = "/"
+    sheet: str = "/"  #: the sheet of its first unit
+    places: Tuple[Place, ...] = ()  #: one for each unit
     #: KiCad's id of each unit, to select it.
     ids: Tuple[str, ...] = ()
-    #: The numbers of its units that are in the schematic, and how many it has.
-    units: Tuple[int, ...] = ()
-    unit_count: int = 1
+    unit_count: int = 1  #: how many units it has, whether they are placed or not
     in_bom: bool = True
     on_board: bool = True
     dnp: bool = False
@@ -198,7 +213,10 @@ def circuit_of(schematic: Any) -> Circuit:
                 dnp=attributes.do_not_populate, unit_count=max(definition.unit_count, 1),
             )
         part.ids += (symbol.id.value,)
-        part.units += (symbol.unit,)
+        part.places += (Place(
+            symbol.path.path_human_readable or "/", mm(symbol.position.x), mm(symbol.position.y),
+            max(symbol.transform.orientation - 1, 0) * 90, symbol.unit or 1,
+        ),)
         known = {pin.number for pin in part.pins}
         part.pins += [
             Pin(reference, pin.number, pin.name.strip("~"), _PIN_KINDS.get(pin.electrical_type, "unspecified"), net)
@@ -243,3 +261,110 @@ def circuit_of_files(design: Design, files: Files) -> Circuit:
             circuit = circuit_of(kicad.get_schematic())
     _last = (design.root, files, circuit)
     return circuit
+
+
+# ------------------------------------------------------------ without KiCad
+
+
+def sheets_of(design: Design) -> Iterator[Tuple[str, Path, Schematic]]:
+    """Yield each use of a sheet with its name, such as ``/Power/``, and its file.
+
+    The references of its parts are those of this use.  A sheet whose file is
+    missing is left out.
+    """
+    root = current_file(design.root)
+    waiting: List[Tuple[str, str, Path, Tuple[Path, ...]]] = [("/", "", root, ())]
+    while waiting:
+        name, ids, path, above = waiting.pop(0)
+        try:
+            sheet = Schematic.load(path)
+        except (OSError, ValueError):
+            if not above:
+                raise
+            continue
+        ids = ids or f"/{sheet.uuid.value}"
+        yield name, path, replace(sheet, symbols=[symbol.on(ids) for symbol in sheet.symbols])
+        for child in sheet.sheets:
+            file = child.file.replace("\\", "/")
+            # Sheet files are named from the sheet they are on.
+            near = path.parent / file
+            target = near if near.is_file() else root.parent / file
+            if target not in (*above, path):
+                waiting.append((f"{name}{child.name}/", f"{ids}/{child.uuid.value}", target, (*above, path)))
+
+
+def rough_circuit(design: Design) -> Circuit:
+    """Read the parts of every sheet without KiCad.
+
+    A net that only runs through a pin of a sheet ends there, and one without a
+    name is left out.  So this is for looking at a design, never for a check.
+    """
+    if design.is_board:
+        design = design.partner()
+    parts: Dict[str, Part] = {}
+    supplies = set()
+    for name, _, sheet in sheets_of(design):
+        everywhere = {label.text for label in sheet.global_labels}
+        placed = []
+        for symbol in sheet.symbols:
+            definition = sheet.definition_of(symbol)
+            if (definition and definition.is_power) or symbol.reference.startswith("#"):
+                supplies.add(symbol.value)
+            else:
+                placed.append(symbol)
+        net_of = {
+            pin: net if net in everywhere or net in supplies else f"{name}{net}"
+            for net, pins in sheet.get_connected_nets().items() for pin in pins
+        }
+        for symbol in placed:
+            definition = sheet.definition_of(symbol)
+            fields = {entry.key: entry.value for entry in symbol.properties}
+            part = parts.setdefault(symbol.reference, Part(
+                reference=symbol.reference, value=symbol.value, lib_id=symbol.lib_id, footprint=symbol.footprint,
+                datasheet=fields.get("Datasheet", "").strip("~"), description=fields.get("Description", ""),
+                fields={key: text for key, text in fields.items() if key not in _FIXED_FIELDS and not key.startswith("ki_")},
+                sheet=name, in_bom=symbol.in_bom, on_board=symbol.on_board, dnp=symbol.dnp,
+                unit_count=definition.unit_count if definition else 1,
+            ))
+            at = symbol.position
+            part.places += (Place(name, at.x, at.y, round(at.angle), symbol.unit),)
+            known = {pin.number for pin in part.pins}
+            part.pins += [
+                Pin(part.reference, pin.number, pin.name.strip("~"), pin.type, net_of.get(f"{part.reference}:{pin.number}", ""))
+                for pin in sheet.pins_of(symbol) if pin.number not in known
+            ]
+    for part in parts.values():
+        part.pins.sort(key=lambda pin: reference_key(pin.number))
+    return Circuit(parts.values(), supplies)
+
+
+def look_at(path: str | os.PathLike) -> Tuple[Design, Circuit, str]:
+    """Return the design at *path* and its circuit for looking at, never for a check.
+
+    The text says what is missing when KiCad could not work out the nets.
+
+    Raises:
+        KiCadError: There is no such design, or it cannot be read at all.
+    """
+    try:
+        design = find_design(path)
+    except KiCadError:
+        # A sheet can be read even when its project cannot, for example one with several top-level sheets.
+        design = Design(Path(os.path.abspath(path)))
+        if design.root.suffix != ".kicad_sch" or not design.root.is_file():
+            raise
+    try:
+        return design, read_circuit(path), ""
+    except KiCadError as exc:
+        logger.warning("Reading %s without KiCad: %s", path, exc)
+        try:
+            circuit = rough_circuit(design)
+        except (OSError, ValueError) as error:
+            raise KiCadError(f"The schematic could not be read: {error}") from error
+        return design, circuit, (
+            f"KiCad did not work out the nets: {exc} Nets without a name are missing here, and those that go from "
+            "sheet to sheet through sheet pins are shown as separate nets."
+        )
+
+
+_FIXED_FIELDS = frozenset({"Reference", "Value", "Footprint", "Datasheet", "Description"})

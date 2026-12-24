@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..kicad.design import current_file
-from ..kicad.editor import read_nets
+from ..kicad.circuit import look_at
 from ..kicad.session import KiCadError
 
 logger = logging.getLogger(__name__)
@@ -112,12 +112,17 @@ def get_raw_context(project_path: str | Path) -> str:
             logger.debug("Failed to parse main schematic hierarchy: %s", exc)
             lines.append(f"\n*(Error parsing hierarchy: {exc})*")
 
-        # KiCad knows the nets across all sheets; the file reader only guesses.
+        # A sheet that is used more than once has its parts once in the file, but on the board each time.
         try:
-            if (nets := read_nets(str(main_schematic))) is not None:
-                all_nets = nets
+            _, circuit, _ = look_at(main_schematic)
+            all_symbols = [
+                {"reference": part.reference, "value": part.value, "footprint": part.footprint,
+                 "description": part.description, "sheet": part.sheet}
+                for part in circuit.parts.values()
+            ]
+            all_nets = {net: [f"{pin.part}:{pin.number}" for pin in pins] for net, pins in circuit.nets.items()}
         except KiCadError as exc:
-            logger.debug("KiCad could not list the nets: %s", exc)
+            logger.debug("The design could not be read as a whole: %s", exc)
 
         # Identify unreferenced sheets
         for sf in all_schematics:
@@ -144,8 +149,9 @@ def get_raw_context(project_path: str | Path) -> str:
     if all_symbols:
         lines.append(f"\n## Component List ({len(all_symbols)} components)")
         lines.append("")
-        lines.append("| Reference | Value | Description | Footprint |")
-        lines.append("|-----------|-------|-------------|-----------|")
+        sheets = len({sym.get("sheet", "") for sym in all_symbols}) > 1
+        lines.append(f"| Reference | Value | Description | Footprint |{' Sheet |' if sheets else ''}")
+        lines.append(f"|-----------|-------|-------------|-----------|{'-------|' if sheets else ''}")
         # Sort by reference designator
         all_symbols.sort(key=lambda s: _ref_sort_key(s.get("reference", "")))
         for sym in all_symbols:
@@ -155,7 +161,7 @@ def get_raw_context(project_path: str | Path) -> str:
             fp = sym.get("footprint", "")
             # Shorten footprint for readability
             fp_short = fp.split(":")[-1] if ":" in fp else fp
-            lines.append(f"| {ref} | {val} | {desc} | {fp_short} |")
+            lines.append(f"| {ref} | {val} | {desc} | {fp_short} |{f' {sym.get("sheet", "")} |' if sheets else ''}")
 
     # -----------------------------------------------------------------
     # 4. Netlist
