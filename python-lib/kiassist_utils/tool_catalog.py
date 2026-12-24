@@ -73,9 +73,9 @@ GROUPS: Dict[str, ToolGroup] = {
          "schematic_get_power_pins", "schematic_query", "schematic_lint"),
     ),
     "board_details": ToolGroup(
-        "layers, nets, all parts, tracks and vias of a board, its net classes and rules",
+        "layers, nets, all parts, tracks and vias of a board, its net classes and rules, print it in its real size",
         ("pcb_get_layer_stackup", "pcb_list_nets", "pcb_list_footprints", "pcb_list_tracks",
-         "pcb_list_vias", "pcb_get_rules"),
+         "pcb_list_vias", "pcb_get_rules", "board_fit_print"),
     ),
     "order": ToolGroup(
         "the parts to buy with price and stock, check a board before it is ordered, make the files for the "

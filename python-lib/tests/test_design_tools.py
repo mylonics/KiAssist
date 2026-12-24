@@ -195,6 +195,6 @@ class TestOrder:
     def test_only_kicad_files(self, tmp_path):
         for tool in (
             "design_bom", "order_check", "order_files", "design_compare", "simulate_circuit", "design_bench_plan",
-            "pcb_get_rules",
+            "pcb_get_rules", "board_fit_print",
         ):
             assert call(tool, path=str(tmp_path / "notes.txt"))["status"] == "error"

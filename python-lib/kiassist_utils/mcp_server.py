@@ -48,6 +48,7 @@ from .kicad.drafts import drafts
 from .kicad.fabrication import PackageOptions, make_package
 from .kicad.findings import Dismissals
 from .kicad.firmware_pins import firmware_check
+from .kicad.fit_print import fit_print
 from .kicad.libraries import check_library
 from .kicad.order_check import check_for_order
 from .kicad.part_check import PartChecks, compare_with_datasheet, subject_of_library, subject_of_part
@@ -1338,9 +1339,14 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
     * add_track: points (each [x, y] or a pad), [layer, net, width]
     * add_via: net, x, y, [diameter, drill]
     * add_footprint: lib_id, x, y, [rotation, side, reference].  For things like test points; parts come from the schematic.
-    * add_outline: width, height, [x, y, corner_radius, replace].  A rectangle.
+    * add_outline: width, height, [x, y] or points; [corner_radius, replace]
+    * fit_enclosure: width, height, [corner_radius, x, y, cutouts, screws, keepouts, replace].  An outline for an
+      enclosure.  x and y are the middle of the board, the rest is measured from it.  ``cutouts``: objects with x, y,
+      and diameter or width and height.  ``screws``: x, y, screw, [head].  ``keepouts``: x, y, diameter or width and
+      height, [side (front, back, both), what].
     * add_mounting_holes: [screw (M2 to M5), positions, inset].  One in each corner without positions.
     * add_zone: net, [layers, points, clearance, min_width, solid, priority].  The whole board without points.
+    * add_keepout: points, or x, y, width and height; [layers, no (tracks, vias, copper, pads, footprints), name]
     * repeat_layout: source (a sheet, e.g. ``"/Ch1/"``), [targets, dx, dy].  Other copies of that sheet get its layout.
     * set_net_class: name, [nets (or patterns like ``"/USB_*"``), clearance, track_width, via_diameter, via_drill,
       diff_pair_width, diff_pair_gap]
@@ -2479,6 +2485,21 @@ def pcb_get_rules(path: str) -> Dict[str, Any]:
     try:
         design = find_design(path)
         return _ok(rules_of(design if design.is_board else design.partner()))
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def board_fit_print(path: str) -> Dict[str, Any]:
+    """Make a PDF of the board in its real size, to print and lay the parts and the enclosure on before it is ordered.
+
+    Args:
+        path: Absolute path of the project, schematic or board.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
+        return _err(err)
+    try:
+        return _ok(fit_print(path))
     except KiCadError as exc:
         return _err(str(exc))
 

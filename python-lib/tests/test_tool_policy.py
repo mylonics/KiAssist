@@ -47,6 +47,7 @@ def test_names_that_sound_like_changes_are_not_reads():
          Access.WRITE, False, "Import C8734 into your libraries"),
         ("project_create", {"directory": "/d", "name": "psu"},
          Access.WRITE, True, "Create the project psu in /d"),
+        ("board_fit_print", {"path": "/p/a.kicad_pcb"}, Access.WRITE, False, "Make a PDF of the board in its real size"),
         ("made_up_tool", {"path": "/p/x"}, Access.DELETE, True, "Run made_up_tool"),
     ],
 )

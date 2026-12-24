@@ -98,6 +98,7 @@ RULES: Dict[str, ToolRule] = {
         Access.WRITE, "Create the project {name} in {directory}", ("directory",), new_place=True
     ),
     "order_files": _write("Make the files to order the board"),
+    "board_fit_print": _write("Make a PDF of the board in its real size"),
     "block_save": _write("Keep the circuit block {block}", "project_path"),
     "project_write_memory": _write("Replace the project notes (KIASSIST.md)", "project_path"),
     "project_requirement": _write("Change the requirements: {action} {text}{requirement_id}", "project_path"),
