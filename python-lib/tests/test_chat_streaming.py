@@ -25,6 +25,7 @@ class _Provider:
     """Scriptable fake provider."""
 
     hides_deferred_tools = False
+    fixed_tools = False
     sees = False
 
     def __init__(self, text="alpha beta gamma", delay=0.0, thinking="", tool_calls=None, gate=None):

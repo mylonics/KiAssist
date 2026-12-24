@@ -155,7 +155,7 @@ const prov = useProviders();
 const {
   selectedProvider, selectedModel, selectedSecondaryProvider, selectedSecondaryModel,
   currentProviderInfo, secondaryProviderInfo, providerReady, providerNotReadyReason,
-  anyProviderReady, notice,
+  needsSetup, readyAgents, notice,
 } = prov;
 
 const rawMode = ref(false);
@@ -560,7 +560,7 @@ const contextWindowSize = computed<number>(() => {
   if (reported) return reported;
   const id = lastUsageMessage.value?.provider ?? selectedProvider.value;
   if (id === 'gemini') return 1_000_000;
-  if (id === 'claude') return 200_000;
+  if (id === 'claude' || id === 'claude-code' || id === 'codex') return 200_000;
   if (id === 'openai') return 128_000;
   if (id === 'gemma4') return prov.gemmaServerStatus.value.n_ctx || 32_768;
   return 32_768;
@@ -591,6 +591,14 @@ function buildErrorCard(
   const model = opts.model || selectedModel.value;
   const base = { provider, model, logId: opts.logId, retryable: opts.retryable ?? true };
 
+  if (provider === 'claude-code' || provider === 'codex') {
+    if (/is not (installed|signed in)|^kiassist needs/.test(lower)) {
+      return { ...base, title: `${prov.providers.value.find(p => p.id === provider)?.name ?? provider} is not ready`, body: err, openSettingsFor: provider };
+    }
+    if (/\blimit\b/.test(lower) && !lower.includes('context')) {
+      return { ...base, title: 'Usage limit reached', body: err, openSettingsFor: provider };
+    }
+  }
   if (lower.includes('model not downloaded') || lower.includes('no gemma model downloaded')) {
     return { ...base, title: 'Local model not downloaded', body: err + '\n\nDownload a model in Settings → Models & Keys.', openSettingsFor: 'gemma4' };
   }
@@ -853,6 +861,8 @@ async function sendUserMessage(
   messages.value.push(userMsg);
   scrollToBottom();
 
+  // They may have signed in since.
+  if (!providerReady.value && currentProviderInfo.value?.agent) await prov.refreshProviderModels(selectedProvider.value);
   if (!providerReady.value) {
     messages.value.push({
       id: generateMessageId(),
@@ -1408,10 +1418,18 @@ defineExpose({ ask, insertText, startContextQA, exitContextQA, contextQAMode });
       <div v-if="messages.length === 0" class="welcome-message">
         <span class="material-icons welcome-icon">smart_toy</span>
         <p>Welcome to KiAssist!</p>
-        <template v-if="!anyProviderReady">
+        <template v-if="needsSetup">
           <p class="hint">No AI provider is ready yet. Choose how you'd like to get started:</p>
           <div class="onboarding-actions">
-            <button class="btn-primary onboarding-btn" @click="openSettings('gemma4')">
+            <button v-for="info in readyAgents" :key="info.id" class="btn-primary onboarding-btn" @click="prov.setProvider(info.id)">
+              <span class="material-icons">terminal</span>
+              Use {{ info.name }} ({{ info.agent?.account }})
+            </button>
+            <button v-if="!readyAgents.length" class="btn-secondary onboarding-btn" @click="openSettings('claude-code')">
+              <span class="material-icons">terminal</span>
+              Use a Claude or ChatGPT subscription
+            </button>
+            <button class="onboarding-btn" :class="readyAgents.length ? 'btn-secondary' : 'btn-primary'" @click="openSettings('gemma4')">
               <span class="material-icons">download</span>
               Run a model on this computer
             </button>

@@ -129,6 +129,9 @@ class DockStore {
         this.setRun(null);
         void this.loadHistory();
         break;
+      case 'providers':
+        void this.loadModel();
+        break;
       case 'session':
         this.sessionId = event.session_id;
         this.queue = [];
@@ -189,6 +192,11 @@ class DockStore {
     this.editsAllowed = result.edits_allowed ?? false;
     if (finished && this.run?.stream_id === finished.stream_id) this.setRun(null);
     this.changed();
+  }
+
+  /** Look again if Claude Code or Codex can be used.  The event `providers` tells what changed. */
+  checkProvider() {
+    if (this.provider) void backend.fetch_provider_models(this.provider.id).catch(() => null);
   }
 
   private async loadModel() {

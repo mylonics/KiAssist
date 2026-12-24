@@ -282,6 +282,7 @@ export type BackendEvent =
   | { type: 'state'; project_path: string | null; session_id: string | null; edits_allowed: boolean; run: RunState | null; review: DesignReview }
   | { type: 'disconnected' }
   | { type: 'project'; path: string }
+  | { type: 'providers' }
   | { type: 'session'; session_id: string | null }
   | { type: 'edits_allowed'; session_id: string; allowed: boolean }
   | { type: 'draft'; draft_id: string }
@@ -565,6 +566,22 @@ export interface ProviderModel {
   downloaded?: boolean;
 }
 
+/** A program that answers with the user's own sign-in: Claude Code or Codex. */
+export interface AgentInfo {
+  program: string;
+  installed: boolean;
+  /** It is being looked at; what is known comes with the event `providers`. */
+  checking: boolean;
+  version: string;
+  /** Who pays, such as "Claude Max subscription". */
+  account: string;
+  /** An API key is used, so each request costs extra. */
+  billed_by_use: boolean;
+  install_url: string;
+  /** The command that signs in. */
+  sign_in: string;
+}
+
 export interface ProviderInfo {
   id: string;
   name: string;
@@ -578,7 +595,9 @@ export interface ProviderInfo {
   ready?: boolean;
   /** Human-readable reason when not ready. */
   not_ready_reason?: string;
-  /** claude only: how hard the model works, and the levels to choose from. */
+  /** claude-code and codex only. */
+  agent?: AgentInfo;
+  /** How hard the model works, and the levels to choose from. */
   effort?: string;
   effort_levels?: string[];
   /** Base URL for local model providers (id === 'local') */
@@ -873,7 +892,7 @@ export interface BackendApi {
   set_provider: (provider: string, model: string) => Promise<ApiResult>;
   get_step_limit: () => Promise<ApiResult & { steps: number; default: number }>;
   set_step_limit: (steps: number | null) => Promise<ApiResult>;
-  set_claude_effort: (effort: string | null) => Promise<ApiResult & { effort?: string }>;
+  set_effort: (provider: string, effort: string | null) => Promise<ApiResult & { effort?: string }>;
   // Dual-model (primary / secondary) configuration
   get_model_config: () => Promise<ModelConfigResult>;
   set_secondary_model: (provider: string, model: string) => Promise<ApiResult>;

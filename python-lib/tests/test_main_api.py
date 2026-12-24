@@ -42,6 +42,8 @@ KiAssistAPI = _main_mod.KiAssistAPI
 class _FakeProvider:
     """Minimal fake that mimics AIProvider.chat() and chat_stream()."""
 
+    fixed_tools = False
+
     def __init__(self, response_text: str = "Hello from AI"):
         self._response = response_text
 
@@ -141,11 +143,11 @@ class TestGetProviders:
                 assert "name" in m
 
     def test_has_key_reflects_store(self, api):
-        # No cloud keys configured yet; local providers always have has_key=True
+        # No cloud keys configured yet; the others need none.
         result = api.get_providers()
         for p in result["providers"]:
-            if p["id"] in ("local", "gemma4"):
-                assert p["has_key"] is True  # local providers need no cloud key
+            if p["id"] in ("local", "gemma4", "claude-code", "codex"):
+                assert p["has_key"] is True
             else:
                 assert p["has_key"] is False
 

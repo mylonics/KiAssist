@@ -175,12 +175,19 @@ def build_tool_list(schemas: Sequence[ToolSchema], project_dir: Optional[Path] =
 
 
 def visible_tools(
-    tools: Sequence[ToolSchema], messages: Sequence[AIMessage] = ()
+    tools: Sequence[ToolSchema], messages: Sequence[AIMessage] = (), fixed: bool = False
 ) -> List[ToolSchema]:
     """Return the tools the model sees at this point of the conversation.
 
-    Those loaded on the way come last, in the order they were loaded.
+    Those loaded on the way come last, in the order they were loaded.  With
+    *fixed*, for a provider that cannot add tools later, they are there from
+    the start and nothing has to be loaded.
     """
+    if fixed:
+        return [
+            {key: value for key, value in tool.items() if key != "deferred"}
+            for tool in tools if tool["name"] != LOAD_TOOLS_NAME
+        ]
     deferred = {tool["name"]: tool for tool in tools if tool.get("deferred")}
     visible = [tool for tool in tools if not tool.get("deferred")]
     for message in messages:

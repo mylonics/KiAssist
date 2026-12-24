@@ -17,6 +17,7 @@ import type {
   ProviderInfo,
   ProviderModel,
 } from '../types/backend';
+import { onEvent } from '../shared/backend';
 import { getApi, normalizeError } from './useApi';
 
 export interface ProviderNotice {
@@ -74,7 +75,12 @@ const providerReady = computed(() => currentProviderInfo.value?.ready ?? false);
 const providerNotReadyReason = computed(() =>
   currentProviderInfo.value?.not_ready_reason || `${currentProviderInfo.value?.name ?? selectedProvider.value} is not ready.`,
 );
-const anyProviderReady = computed(() => providers.value.some(p => p.ready === true));
+/** Nothing works yet, so the user has to choose.  A program that was only found is theirs to choose, too. */
+const needsSetup = computed(() =>
+  !providerReady.value && !currentProviderInfo.value?.agent?.checking && !providers.value.some(p => p.ready && !p.agent),
+);
+/** Claude Code or Codex, when they could be used at once. */
+const readyAgents = computed(() => providers.value.filter(p => p.agent && p.ready));
 
 function modelName(providerId: string, modelId: string): string {
   const info = providers.value.find(p => p.id === providerId);
@@ -102,6 +108,10 @@ async function loadProviders(): Promise<void> {
     console.error('[providers] get_providers failed:', e);
   }
 }
+
+onEvent((event) => {
+  if (event.type === 'providers') void loadProviders();
+});
 
 let claudeModelsLoaded = false;
 
@@ -185,12 +195,12 @@ async function refreshProviderModels(provider: string): Promise<string | null> {
   }
 }
 
-/** Set how hard Claude works; an empty level is the model's own default. */
-async function setClaudeEffort(effort: string): Promise<void> {
+/** Set how hard a provider's models work; an empty level is their own default. */
+async function setEffort(provider: string, effort: string): Promise<void> {
   const api = getApi();
   if (!api) return;
   try {
-    applyResultNotice(await api.set_claude_effort(effort || null));
+    applyResultNotice(await api.set_effort(provider, effort || null));
     await loadProviders();
   } catch (e) {
     setNotice({ kind: 'error', text: normalizeError(e) });
@@ -412,10 +422,10 @@ export function useProviders() {
     engineStatus, engineProgress, localSettings,
     // computed
     currentProviderInfo, secondaryProviderInfo, availableModels, availableSecondaryModels,
-    gemmaHasDownloadedModel, engineInstalled, providerReady, providerNotReadyReason, anyProviderReady,
+    gemmaHasDownloadedModel, engineInstalled, providerReady, providerNotReadyReason, needsSetup, readyAgents,
     // actions
     modelName, setNotice, loadProviders, setProvider, setSecondary, saveApiKey, refreshProviderModels,
-    saveLocalBaseUrl, setClaudeEffort,
+    saveLocalBaseUrl, setEffort,
     loadGemmaModels, downloadGemmaModel, cancelGemmaDownload, deleteGemmaModel,
     startGemmaServer, stopGemmaServer, stopStrayServer, pollServerStatus,
     loadEngineStatus, installEngine, cancelEngineInstall, loadLocalSettings, saveLocalSettings,
