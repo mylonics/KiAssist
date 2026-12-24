@@ -11,9 +11,10 @@ from .tasks import Solution, Task
 
 def score_solution(task: Task, solution: Solution, starts: Starts) -> List[str]:
     """Carry out *solution* on a copy of the start project and return what the scorer says."""
-    before = after = starts.state(task.start)
+    start = (*task.start, *task.meanwhile)
+    before = after = starts.state(start)
     if solution.steps:
-        project = starts.copy(starts.project(task.start))
+        project = starts.copy(starts.project(start))
         carry_out(project, solution.steps)
         after = read_state(project)
     return task.score(Outcome(before, after, solution.reply, list(solution.questions)))

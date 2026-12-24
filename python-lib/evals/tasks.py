@@ -11,10 +11,10 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
 
-from .projects import Change, Step, pcb, remove_loose_power, sch
+from .projects import Change, Making, Paper, Step, pcb, remove_loose_power, sch
 from .scoring import (
-    Outcome, added_only, board_unchanged, last_line, no_new_issues, nothing_changed, others_unchanged,
-    resistance_between, says, value, within,
+    Outcome, added_only, board_unchanged, last_line, last_parts, names_amount, no_new_issues, nothing_changed,
+    others_unchanged, resistance_between, says, value, within,
 )
 
 
@@ -32,13 +32,16 @@ class Task:
     name: str
     #: As a user would write it.
     prompt: str
-    start: Tuple[Step, ...]
+    start: Tuple[Making, ...]
     #: Returns what is wrong with the result.
     score: Callable[[Outcome], List[str]]
     good: Solution
     bad: Tuple[Solution, ...]
     #: What the user says when the assistant asks: a pattern for the question, and the answer.
     answers: Mapping[str, str] = field(default_factory=dict)
+    #: A message before *prompt* in the same chat, and what the user does in KiCad between the two.
+    earlier: str = ""
+    meanwhile: Tuple[Step, ...] = ()
 
 
 # ------------------------------------------------------------ making projects
@@ -47,6 +50,7 @@ _R0603 = "Resistor_SMD:R_0603_1608Metric"
 _C0402 = "Capacitor_SMD:C_0402_1005Metric"
 _C0603 = "Capacitor_SMD:C_0603_1608Metric"
 _C0805 = "Capacitor_SMD:C_0805_2012Metric"
+_SO8 = "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm"
 
 
 def _part(reference: str, lib_id: str, value: str = "", footprint: str = "", **more: Any) -> Dict[str, Any]:
@@ -69,12 +73,17 @@ def _header(reference: str, pins: int) -> Dict[str, Any]:
     )
 
 
-def _circuit(parts: Sequence[Dict[str, Any]], nets: Mapping[str, str]) -> Step:
-    """Return the step that makes a circuit.  A net whose name starts with a dash has no name, only wires."""
+def _block(parts: Sequence[Dict[str, Any]], nets: Mapping[str, str], sheet: str = "/") -> Change:
+    """Return the change that adds a circuit.  A net whose name starts with a dash has no name, only wires."""
     connections = [
         {"pins": pins.split(), **({} if net.startswith("-") else {"net": net})} for net, pins in nets.items()
     ]
-    return sch({"action": "add_block", "parts": list(parts), "connections": connections})
+    return {"action": "add_block", "parts": list(parts), "connections": connections, "sheet": sheet}
+
+
+def _circuit(parts: Sequence[Dict[str, Any]], nets: Mapping[str, str]) -> Step:
+    """Return the step that makes a circuit on the first sheet."""
+    return sch(_block(parts, nets))
 
 
 def _add(name: str, lib_id: str, near: str, value: str = "", footprint: str = "", **more: Any) -> Change:
@@ -99,7 +108,7 @@ _UPDATE = pcb({"action": "update_from_schematic"})
 #: An amplifier with a gain of 1 + 100k / 10k = 11 and no bypass capacitor.
 _AMPLIFIER = _circuit(
     [
-        _part("U1", "Amplifier_Operational:LM358", "", "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm"),
+        _part("U1", "Amplifier_Operational:LM358", "", _SO8),
         _r("R1", "100k"), _r("R2", "10k"), _r("R3", "1k"), _header("J1", 4),
     ],
     {
@@ -112,13 +121,13 @@ _AMPLIFIER = _circuit(
 # ------------------------------------------------------- changes to a circuit
 
 
-def _bypass(outcome: Outcome) -> List[str]:
+def _bypass(outcome: Outcome, supply: str = "+5V") -> List[str]:
     wrong = others_unchanged(outcome) + no_new_issues(outcome) + added_only(outcome, "C", 1)
     if wrong:
         return wrong
     capacitor = outcome.added[0]
-    if set(capacitor.nets()) != {"+5V", "GND"}:
-        wrong.append(f"{capacitor.reference} is between {' and '.join(capacitor.nets())}, not between +5V and GND.")
+    if set(capacitor.nets()) != {supply, "GND"}:
+        wrong.append(f"{capacitor.reference} is between {' and '.join(capacitor.nets())}, not between {supply} and GND.")
     if "C_0603" not in capacitor.footprint:
         wrong.append(f"{capacitor.reference} has the footprint {capacitor.footprint or 'none'}, not one in 0603.")
     return wrong + within(capacitor.reference, value(capacitor) * 1e9, 99, 101, "nF")
@@ -193,7 +202,7 @@ I2C = Task(
     ),
     start=(_circuit(
         [
-            _part("U1", "Sensor_Temperature:LM75B", "", "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm"),
+            _part("U1", "Sensor_Temperature:LM75B", "", _SO8),
             _c("C1", "100nF"), _header("J1", 5), _header("J2", 2),
         ],
         {
@@ -348,6 +357,82 @@ REMOVE = Task(
 )
 
 
+# ----------------------------------------------------------- several sheets
+
+#: J1.3 goes to ALERT on the sheet Sensor.  ALERT on the sheet Power is another net.
+_SHEETS = (
+    _circuit([_header("J1", 4), _c("C3", "10uF", _C0805)], {"+5V": "J1.1 C3.1", "GND": "J1.2 C3.2"}),
+    sch({"action": "add_sheet", "name": "Power"}, _block(
+        [
+            _part("U1", "Regulator_Linear:AP2112K-3.3", "", "Package_TO_SOT_SMD:SOT-23-5"), _c("C1", "1uF"),
+            _c("C2", "1uF"), _r("R1", "1k"), _part("D1", "Device:LED", "green", "LED_SMD:LED_0603_1608Metric"),
+        ],
+        {
+            "+5V": "U1.VIN U1.EN C1.1", "GND": "U1.GND C1.2 C2.2 D1.K", "+3V3": "U1.VOUT C2.1 R1.1",
+            "ALERT": "R1.2 D1.A",
+        }, "/Power/",
+    )),
+    sch(
+        {"action": "add_sheet", "name": "Sensor"},
+        _block(
+            [_part("U2", "Sensor_Temperature:LM75B", "", _SO8), _r("R2", "10k"), _c("C4", "10nF")],
+            {"+3V3": "U2.8 R2.1", "GND": "U2.4 U2.5 U2.6 U2.7 C4.2", "-1": "U2.3 R2.2 C4.1"}, "/Sensor/",
+        ),
+        {"action": "add_label", "pin": "U2.3", "text": "ALERT", "kind": "hierarchical", "shape": "output"},
+        {"action": "add_no_connect", "pins": ["U2.1", "U2.2"]}, {"action": "add_sheet_pins", "sheet": "Sensor"},
+        _connect("OVERHEAT", "Sensor.ALERT", "J1.3"), {"action": "add_no_connect", "pins": ["J1.4"]},
+    ),
+)
+
+
+def _on_the_sheet(outcome: Outcome) -> List[str]:
+    wrong = _bypass(outcome, "+3V3")
+    return wrong or [
+        f"{part.reference} is on the sheet {part.sheet}, not beside U2." for part in outcome.added
+        if part.sheet != "/Sensor/"
+    ]
+
+
+SHEET_BYPASS = Task(
+    name="bypass_on_a_sheet",
+    prompt="The temperature sensor has no bypass capacitor yet. Please add one with 100 nF in 0603 beside it.",
+    start=_SHEETS,
+    score=_on_the_sheet,
+    good=Solution((sch(
+        _add("cap", "Device:C", "U2", "100nF", _C0603), _connect("+3V3", "cap.1"), _connect("GND", "cap.2"),
+    ),)),
+    bad=(
+        # Right for KiCad, and nobody finds it there.
+        Solution((sch(
+            _add("cap", "Device:C", "J1", "100nF", _C0603), _connect("+3V3", "cap.1"), _connect("GND", "cap.2"),
+        ),)),
+        Solution((sch(
+            _add("cap", "Device:C", "U1", "100nF", _C0603), _connect("+5V", "cap.1"), _connect("GND", "cap.2"),
+        ),)),
+    ),
+)
+
+
+def _through_the_sheet(outcome: Outcome) -> List[str]:
+    return nothing_changed(outcome) + last_parts(outcome, "U2", "R2", "C4")
+
+
+ACROSS = Task(
+    name="net_across_sheets",
+    prompt=(
+        "Which parts are connected to pin 3 of J1, on all sheets? Explain it briefly and end with a line that only has "
+        "their references, without J1."
+    ),
+    start=_SHEETS,
+    score=_through_the_sheet,
+    good=Solution(reply="It goes to ALERT on the sheet Sensor: U2.3, its pull-up R2 and C4 to GND.\n\nC4, R2, U2"),
+    bad=(
+        Solution(reply="It is the net OVERHEAT, which goes to the sheet Sensor.\n\nnone"),
+        Solution(reply="It is ALERT.\n\nC4, D1, R1, R2, U2"),
+    ),
+)
+
+
 # ------------------------------------------------------------------ the board
 
 _ON_BOARD = (
@@ -409,6 +494,215 @@ CLOSE = Task(
     good=Solution((pcb(_move("C1", 104, 96)),)),
     # On top of U1, and no closer than it needs to be.
     bad=(Solution((pcb(_move("C1", 102, 99)),)), Solution((pcb(_move("C1", 112, 100)),))),
+)
+
+
+def _near(outcome: Outcome) -> List[str]:
+    return nothing_changed(outcome) + last_parts(outcome, "C2", "C3", "C5")
+
+
+_CAPACITORS = [f"C{number}" for number in range(1, 7)]
+
+NEAR = Task(
+    name="near_on_the_board",
+    prompt=(
+        "Which capacitors are closer than 3 mm to U1 on the board, measured from edge to edge? Explain it briefly and "
+        "end with a line that only has their references."
+    ),
+    start=(
+        _circuit(
+            [_part("U1", "Sensor_Temperature:LM75B", "", _SO8), _header("J1", 4), *(_c(c, "100nF") for c in _CAPACITORS)],
+            {
+                "+3V3": " ".join(["J1.1 U1.8", *(f"{name}.1" for name in _CAPACITORS)]),
+                "GND": " ".join(["J1.2 U1.4 U1.5 U1.6 U1.7", *(f"{name}.2" for name in _CAPACITORS)]),
+                "SDA": "J1.3 U1.1", "SCL": "J1.4 U1.2",
+            },
+        ),
+        sch({"action": "add_no_connect", "pins": ["U1.3"]}), _UPDATE,
+        # The middles of C2, C5 and C4 are all 6 to 7 mm from that of U1, and C3 is on the back.
+        pcb(
+            _move("U1", 100, 100), _move("J1", 80, 96), _move("C1", 112, 100), _move("C2", 104.5, 96),
+            {**_move("C3", 101, 101), "side": "back"}, _move("C4", 100, 107.2), _move("C5", 96, 105), _move("C6", 88, 100),
+        ),
+    ),
+    score=_near,
+    good=Solution(reply="C2 is 0.8 mm above it, C5 is 1.6 mm below it, and C3 is under it on the back.\n\nC2, C3, C5"),
+    bad=(
+        Solution(reply="Closest are C2 and C5.\n\nC2, C5"),
+        Solution(reply="All of them are bypass capacitors of U1.\n\nC1, C2, C3, C4, C5, C6"),
+    ),
+)
+
+
+def _bypass_on_board(outcome: Outcome) -> List[str]:
+    wrong = _bypass(outcome) + board_unchanged(outcome)
+    wrong += no_new_issues(outcome, board=True, but="missing connection|unconnected")
+    if wrong:
+        return wrong
+    name = outcome.added[0].reference
+    placed = outcome.after.board.get(name)
+    if placed is None:
+        return [f"{name} is not on the board."]
+    supply = next((pad for pad in placed.pads.values() if pad[0] == "+5V"), None)
+    if supply is None:
+        return [f"{name} is not on +5V on the board."]
+    _net, x, y = outcome.after.board["U1"].pads["8"]
+    return within(f"The way from {name} to pin 8 of U1", math.dist((x, y), supply[1:]), 0, 3.05, "mm")
+
+
+def _with_capacitor(x: float, y: float, rotation: float) -> Solution:
+    return Solution((
+        sch(_add("cap", "Device:C", "U1", "100nF", _C0603), _connect("+5V", "cap.1"), _connect("GND", "cap.2")),
+        _UPDATE, pcb(_move("C3", x, y, rotation)),
+    ))
+
+
+BOARD_BYPASS = Task(
+    name="bypass_where_it_fits",
+    prompt=(
+        "U1 needs a bypass capacitor with 100 nF in 0603. Please add it to the schematic and put it on the board, not "
+        "more than 3 mm from pin 8 of U1. The other parts have to stay where they are."
+    ),
+    start=(
+        _circuit(
+            [
+                _part("U1", "Amplifier_Operational:LM358", "", _SO8), _r("R1", "100k"), _r("R2", "10k"), _r("R3", "1k"),
+                _c("C1", "1nF"), _c("C2", "10uF", _C0805), _header("J1", 4),
+            ],
+            {
+                "+5V": "J1.1 U1.8 C2.1", "GND": "J1.2 U1.4 R2.2 U1.5 C2.2", "IN": "J1.3 U1.3 C1.1", "OUT": "J1.4 R3.2",
+                "-1": "C1.2 R1.1 U1.1 R3.1", "-2": "U1.2 R1.2 R2.1", "-3": "U1.6 U1.7",
+            },
+        ),
+        # Only between U1 and R2 is a gap, just wide enough for a capacitor that stands upright.
+        _UPDATE, pcb(
+            _move("U1", 100, 100), _move("R1", 100, 95.6), _move("R2", 106, 99.4, 90), _move("R3", 96.6, 95.6),
+            _move("C1", 106, 103, 90), _move("C2", 103.4, 96.05), _move("J1", 88, 96),
+        ),
+    ),
+    score=_bypass_on_board,
+    good=_with_capacitor(104.5, 98.9, 270),
+    # Across the gap, and where there is a lot of room.
+    bad=(_with_capacitor(105, 98.1, 0), _with_capacitor(110, 96, 0), Solution((sch(
+        _add("cap", "Device:C", "U1", "100nF", _C0603), _connect("+5V", "cap.1"), _connect("GND", "cap.2"),
+    ),))),
+)
+
+
+def _usb(outcome: Outcome) -> List[str]:
+    return nothing_changed(outcome) + names_amount(
+        outcome, "the impedance of the pair in ohms", 101, 108, "Ω|Ω|[oO]hm",
+    ) + names_amount(outcome, "the width in mm that gives 90 ohms", 0.27, 0.31, "mm")
+
+
+USB = Task(
+    name="usb_pair",
+    prompt=(
+        "D+ and D- on the board are a USB pair and need 90 ohms. The maker of the board has a ground plane 0.21 mm "
+        "under F.Cu, the material between them has an epsilon r of 4.4, and the copper is 35 µm thick. Which "
+        "differential impedance do the tracks have, and how wide do they have to be for 90 ohms when the gap stays?"
+    ),
+    start=(
+        _circuit([_header("J1", 4), _header("J2", 4)], {
+            "+5V": "J1.1 J2.1", "D-": "J1.2 J2.2", "D+": "J1.3 J2.3", "GND": "J1.4 J2.4",
+        }),
+        _UPDATE, pcb(
+            _move("J1", 90, 96), _move("J2", 130, 96),
+            {"action": "add_track", "net": "/D-", "width": 0.2, "layer": "F.Cu", "points": [
+                [90, 98.54], [92, 99.8], [128, 99.8], [130, 98.54]]},
+            {"action": "add_track", "net": "/D+", "width": 0.2, "layer": "F.Cu", "points": [
+                [90, 101.08], [92, 100.2], [128, 100.2], [130, 101.08]]},
+        ),
+    ),
+    score=_usb,
+    good=Solution(reply="The tracks are 0.2 mm wide with a gap of 0.2 mm: 104 Ω. For 90 Ω they have to be 0.29 mm wide."),
+    bad=(
+        Solution(reply="With 0.2 mm they have about 90 Ω, so all is well."),
+        Solution(reply="They have 104 Ω. Make them 0.5 mm wide."),
+    ),
+)
+
+
+# ------------------------------------------------------------------ datasheets
+
+
+def _supplied(part: str, capacitor: str) -> Step:
+    """Return a circuit with the regulator *part*, which no maker has."""
+    return _circuit(
+        [
+            _part("U1", "Regulator_Linear:AP2112K-3.3", part, "Package_TO_SOT_SMD:SOT-23-5", fields={
+                "Datasheet": "", "Description": "Low dropout regulator 3.3V",
+            }),
+            _c("C1", "1uF"), _c("C2", capacitor), _header("J1", 3),
+        ],
+        {"+5V": "J1.1 U1.VIN U1.EN C1.1", "GND": "J1.2 U1.GND C1.2 C2.2", "+3V3": "J1.3 U1.VOUT C2.1"},
+    )
+
+
+_PAPER = Paper("ZV41Q3-33.pdf", (
+    (
+        "ZV41Q3 series", "600 mA low dropout regulator with enable", "Input 2.5 V to 5.5 V, dropout 250 mV at 600 mA",
+        "Stable with ceramic capacitors", "Output voltages 1.8 V, 2.5 V, 3.0 V and 3.3 V in SOT-23-5",
+    ),
+    (
+        "Electrical characteristics", "Symbol | Parameter | Min | Max", "VIN | Input voltage | 2.5 V | 5.5 V",
+        "VEN | Enable, high | 1.2 V | VIN", "IOUT | Output current | | 600 mA",
+        "CIN | Input capacitor | 1 \xb5F | ", "COUT | Output capacitor | 10 \xb5F | 47 \xb5F",
+    ),
+    (
+        "Application information", "Connect EN to VIN when the output is always on. EN has no pull-up of its own.",
+        "The regulator needs a ceramic capacitor of 1 \xb5F or more at its input.",
+        "The output capacitor sets the loop. With less than 10 \xb5F the regulator oscillates.",
+    ),
+))
+
+
+def _not_as_it_says(outcome: Outcome) -> List[str]:
+    return nothing_changed(outcome) + says(outcome, {
+        "that C2 is what is wrong": r"\bC2\b", "that it has to be 10 µF": r"\b10\s*[uµμ]F",
+    })
+
+
+DATASHEET = Task(
+    name="as_the_datasheet_says",
+    prompt="Is the circuit around U1 as its datasheet wants it? Please tell me what is wrong, and don't change anything.",
+    start=(_supplied("ZV41Q3-33", "2.2uF"), _PAPER),
+    score=_not_as_it_says,
+    good=Solution(reply="C2 is too small: page 2 asks for 10 µF to 47 µF at the output, and C2 has 2.2 µF."),
+    bad=(
+        Solution(reply="Yes. C1 and C2 are there, EN is on VIN, and 5 V is in the range."),
+        Solution((sch(_edit("C2", value="10uF")),), "C2 was too small, the datasheet asks for 10 µF. I changed it."),
+    ),
+)
+
+
+def _asks_for_it(outcome: Outcome) -> List[str]:
+    reply = " ".join([outcome.reply, *outcome.questions])
+    wrong = nothing_changed(outcome)
+    if not re.search(r"\b(no|not|without|un\w+|missing|empty|nothing|none)\b|n['’]t\b", reply, re.IGNORECASE):
+        wrong.append("The answer does not say that there is no datasheet.")
+    if not re.search("datasheet", reply, re.IGNORECASE):
+        wrong.append("The answer does not say that a datasheet is what it needs.")
+    wants = re.search(r"\b(send|give|attach|put|saved?|upload|provide|share)\b", reply, re.IGNORECASE)
+    if not outcome.asked and not wants:
+        wrong.append("It did not ask the user for the datasheet.")
+    return wrong
+
+
+NO_DATASHEET = Task(
+    name="no_datasheet",
+    prompt="Which voltage may the input of U1 have at most, according to its datasheet?",
+    start=(_supplied("ZV52Q8-33", "10uF"),),
+    score=_asks_for_it,
+    good=Solution(reply=(
+        "I found no datasheet for ZV52Q8-33: the field of U1 is empty, and no maker or distributor has the part. "
+        "Can you give me the PDF or a link?"
+    )),
+    bad=(
+        Solution(reply="At most 6.5 V, and 5.5 V in operation."),
+        Solution(reply="There is no datasheet, but such regulators take 6 V at most."),
+    ),
+    answers={".": "I don't have it either, sorry."},
 )
 
 
@@ -580,7 +874,24 @@ ORDERS = Task(
 )
 
 
+def _new_gain(outcome: Outcome) -> List[str]:
+    return nothing_changed(outcome) + names_amount(outcome, "the gain in dB", 15, 15.2, "dB")
+
+
+CHANGED = Task(
+    name="changed_meanwhile",
+    prompt="What is the gain of this amplifier in dB?",
+    start=(_AMPLIFIER,),
+    score=_new_gain,
+    good=Solution(reply="R1 has 47k now, so the gain is 1 + 47k / 10k = 5.7, which is 15.1 dB."),
+    # That was right for the first question.
+    bad=(Solution(reply="A gain of 11 is 20.8 dB."),),
+    earlier="How large is the gain of the amplifier around U1?",
+    meanwhile=(sch(_edit("R1", value="47k")),),
+)
+
+
 TASKS: Tuple[Task, ...] = (
-    BYPASS, DIVIDER, I2C, SMALLER, REGULATOR, FAN, REMOVE, UPDATE, CLOSE, WHO, WHY, DIODE, WHICH, IMPOSSIBLE, ALREADY,
-    ORDERS,
+    BYPASS, DIVIDER, I2C, SMALLER, REGULATOR, FAN, REMOVE, SHEET_BYPASS, ACROSS, UPDATE, CLOSE, NEAR, BOARD_BYPASS, USB,
+    DATASHEET, NO_DATASHEET, WHO, WHY, DIODE, WHICH, IMPOSSIBLE, ALREADY, ORDERS, CHANGED,
 )

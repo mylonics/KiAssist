@@ -142,7 +142,7 @@ def main(arguments: Optional[Sequence[str]] = None) -> int:
     options = _arguments(arguments)
     if options.command == "list":
         for task in TASKS:
-            print(f"{task.name}\n    {task.prompt}")
+            print(f"{task.name}\n    {task.prompt}" + (f" (after: {task.earlier})" if task.earlier else ""))
         return 0
     tasks = [task for task in TASKS if not options.task or task.name in options.task]
     try:

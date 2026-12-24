@@ -17,14 +17,14 @@ import types
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence
+from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
 from kiassist_utils.ai.agents import AGENTS
 from kiassist_utils.api_key import ApiKeyStore
 from kiassist_utils.config_keys import ConfigKeys
 from kiassist_utils.config_store import kiassist_home, load_config, update_config
 
-from .projects import Starts, read_state, sandbox
+from .projects import Starts, edit_meanwhile, read_state, sandbox
 from .scoring import Outcome
 from .tasks import Task
 
@@ -257,6 +257,25 @@ def _answer(app: Any, run: Any, task: Task, asked: List[str]) -> None:
         app.answer_question(run.stream_id, question["id"], answer)
 
 
+def _converse(app: Any, task: Task, prompt: str, asked: List[str], limit_s: float) -> Tuple[Any, bool]:
+    """Send *prompt* and wait for the reply; also says if it took too long."""
+    started = time.monotonic()
+    answer = app.start_stream_message(prompt)
+    if not answer["success"]:
+        raise CannotRun(f"The model did not start: {answer['error']}")
+    run, late = app._run, False
+    while not run.done:
+        if not late and time.monotonic() - started > limit_s:
+            late = True
+            app.cancel_stream(run.stream_id)
+        _answer(app, run, task, asked)
+        time.sleep(_POLL_S)
+    if run.error and not run.tool_history and not run.text:
+        # It will be the same with the next task.
+        raise CannotRun(f"The model gave no answer: {run.error}")
+    return run, late
+
+
 def run_task(app: Any, task: Task, starts: Starts, tally: Dict[str, int], limit_s: float) -> Result:
     """Let the assistant work on *task* and score what comes out."""
     before = starts.state(task.start)
@@ -268,22 +287,19 @@ def run_task(app: Any, task: Task, starts: Starts, tally: Dict[str, int], limit_
 
     tally.clear()
     asked: List[str] = []
+    history: List[Dict[str, Any]] = []
+    seconds = 0.0
+    if task.earlier:
+        started = time.monotonic()
+        history += _converse(app, task, task.earlier, asked, limit_s)[0].tool_history
+        seconds = time.monotonic() - started
+        edit_meanwhile(project, task.meanwhile, starts.new_folder())
+        before = read_state(project)
     started = time.monotonic()
-    answer = app.start_stream_message(task.prompt)
-    if not answer["success"]:
-        raise CannotRun(f"The model did not start: {answer['error']}")
-    run, late = app._run, False
-    while not run.done:
-        if not late and time.monotonic() - started > limit_s:
-            late = True
-            app.cancel_stream(run.stream_id)
-        _answer(app, run, task, asked)
-        time.sleep(_POLL_S)
-    seconds = time.monotonic() - started
+    run, late = _converse(app, task, task.prompt, asked, limit_s)
+    history += run.tool_history
+    seconds += time.monotonic() - started
 
-    if run.error and not run.tool_history and not run.text:
-        # It will be the same with the next task.
-        raise CannotRun(f"The model gave no answer: {run.error}")
     reasons = [f"It was not finished after {limit_s:g} seconds."] if late else []
     if run.error:
         reasons.append(f"The reply broke off: {run.error}")
@@ -291,11 +307,11 @@ def run_task(app: Any, task: Task, starts: Starts, tally: Dict[str, int], limit_
     counted = dict(tally)
     return Result(
         task=task.name, passed=not reasons, reasons=reasons, steps=counted.pop("steps", 0),
-        tool_calls=len(run.tool_history), failed_calls=sum(step["is_error"] for step in run.tool_history),
+        tool_calls=len(history), failed_calls=sum(step["is_error"] for step in history),
         tokens=counted, seconds=round(seconds, 1), reply=run.text, questions=asked,
         calls=[
             {name: step[name] for name in ("name", "arguments", "is_error", "result", "content_summary", "duration_ms")}
-            for step in run.tool_history
+            for step in history
         ],
     )
 

@@ -11,7 +11,7 @@ from evals import __main__ as command, runner
 from evals.check import check_task
 from evals.projects import Starts, sandbox
 from evals.runner import CannotRun, Model, Price, choose_model
-from evals.scoring import Outcome, last_line, says
+from evals.scoring import Outcome, last_line, last_parts, names_amount, says
 from evals.tasks import TASKS
 from kiassist_utils.ai.base import AIChunk, AIToolCall
 from kiassist_utils.config_store import update_config
@@ -23,11 +23,12 @@ def _keys(*having):
 
 def test_tasks_are_complete():
     names = [task.name for task in TASKS]
-    assert 12 <= len(names) == len(set(names)) <= 16
+    assert 12 <= len(names) == len(set(names)) <= 24
     for task in TASKS:
         assert task.bad and task.start and re.fullmatch("[a-z0-9_]+", task.name)
         # The name must not reach the model, so it is no use there either.
         assert task.name not in task.prompt
+        assert bool(task.earlier) == bool(task.meanwhile)
 
 
 # ------------------------------------------------------- choosing a model
@@ -74,6 +75,18 @@ def test_what_the_answer_says():
     assert last_line(Outcome(None, None, reply=""), "YES")
 
 
+def test_numbers_and_parts_in_the_answer():
+    outcome = Outcome(None, None, reply="R1 makes 98,5 Ω of it, not 90 ohms.\n\n**C2**, C10\n")
+    assert names_amount(outcome, "the impedance", 98, 99, "Ω|[oO]hm") == []
+    assert names_amount(outcome, "the width", 98, 99, "mm") == [
+        "The answer does not say the width, 98 to 99. Its numbers are none."
+    ]
+    assert last_parts(outcome, "C2", "C10") == []
+    assert last_parts(outcome, "C1", "C2") == [
+        "C1 is missing in the last line.", "C10 does not belong in the last line.",
+    ]
+
+
 @pytest.mark.kicad
 def test_scorers_tell_good_from_bad():
     with sandbox() as folder:
@@ -88,7 +101,8 @@ class _Scripted:
     """A model that works through a list of replies for each task.
 
     A reply is a text, or a function that gets the path of the project and the
-    last tool result and returns the next call as ``(name, arguments)``.
+    last tool result and returns the next call as ``(name, arguments)``.  What
+    the user wrote before the prompt gets the answer "Fine."
     """
 
     hides_deferred_tools = False
@@ -96,6 +110,7 @@ class _Scripted:
 
     def __init__(self, replies):
         self._replies = {_task(name).prompt: iter(given) for name, given in replies.items()}
+        self.heard = ""
 
     def get_context_window(self):
         return 1_000_000
@@ -108,7 +123,9 @@ class _Scripted:
 
     async def chat_stream(self, messages, tools=None, system_prompt=None):
         usage = {"input_tokens": 1000, "output_tokens": 10}
-        reply = next(next(self._replies[message.content] for message in messages if message.content in self._replies))
+        # KiAssist may have added what changed in the design.
+        self.heard = next(message.content for message in reversed(messages) if message.content and message.role == "user")
+        reply = next(next((given for prompt, given in self._replies.items() if prompt in self.heard), iter(["Fine."])))
         if isinstance(reply, str):
             yield AIChunk(text=reply)
             yield AIChunk(is_final=True, usage=usage)
@@ -166,6 +183,17 @@ def test_run(monkeypatch, tmp_path, capsys):
     assert not results["no_output"]["passed"] and "EN" in results["no_output"]["reasons"][0]
     assert "ok   bypass_capacitor" in printed.out and "FAIL no_output" in printed.out
     assert re.search(r"All +2/3", printed.out)
+
+
+@pytest.mark.kicad
+def test_run_with_a_change_between_two_messages(monkeypatch):
+    model = _Scripted({"changed_meanwhile": ["That is 15.1 dB."]})
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "not-a-key")
+    monkeypatch.setattr(runner._import_app().KiAssistAPI, "_create_provider", lambda self, name, wanted: model)
+    [result] = runner.run_tasks([_task("changed_meanwhile")], "claude/sonnet")
+    assert result.passed, result.reasons
+    assert result.steps == 2 and result.reply.strip() == "That is 15.1 dB."
+    assert "R1" in model.heard and "47k" in model.heard
 
 
 @pytest.mark.kicad
