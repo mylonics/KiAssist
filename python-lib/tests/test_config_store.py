@@ -100,7 +100,7 @@ class TestPromptPaths:
         (agents / "kicad-assistant.md").write_text("# base", encoding="utf-8")
         monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
         monkeypatch.setattr(prompts, "_THIS_FILE", tmp_path / "x" / "y" / "prompts.py")
-        assert prompts._find_agents_dir() == agents
+        assert prompts.find_agents_dir() == agents
         assert prompts._find_default_base_prompt() == agents / "kicad-assistant.md"
 
     def test_env_override(self, tmp_path, monkeypatch):
@@ -108,12 +108,12 @@ class TestPromptPaths:
 
         (tmp_path / "kicad-assistant.md").write_text("# base", encoding="utf-8")
         monkeypatch.setenv("KIASSIST_AGENTS_DIR", str(tmp_path))
-        assert prompts._find_agents_dir() == tmp_path
+        assert prompts.find_agents_dir() == tmp_path
 
     def test_source_checkout_finds_public_agents(self):
         from kiassist_utils.context import prompts
 
-        found = prompts._find_agents_dir()
+        found = prompts.find_agents_dir()
         assert found is not None and (found / "kicad-assistant.md").is_file()
 
 

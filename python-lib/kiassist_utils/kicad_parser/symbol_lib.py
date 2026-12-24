@@ -19,11 +19,18 @@ import re
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, List, Optional
 
-from .models import Effects, Position, Property, KiUUID
+from .models import Effects, Position, Property
 from .sexpr import QStr, SExpr, parse, parse_lenient, serialize
-from ._helpers import _find, _find_all, _parse_position, _parse_effects
+from ._helpers import (
+    _drop, _find, _find_all, _parse_position, _parse_property, _property_to_tree, _put, _replace_all,
+)
+
+#: The format KiCad 11 writes.
+SYMBOL_FORMAT = 20261130
+#: The format of new libraries, which KiCad 8 and later can read.
+NEW_LIBRARY_FORMAT = 20231120
 
 
 # ---------------------------------------------------------------------------
@@ -51,10 +58,11 @@ class Pin:
     length: float = 2.54
     name: str = ""
     number: str = ""
+    raw_tree: Optional[List[SExpr]] = field(default=None, repr=False, compare=False)
 
     @classmethod
     def from_tree(cls, tree: List[SExpr]) -> "Pin":
-        p = cls()
+        p = cls(raw_tree=tree)
         if len(tree) > 1:
             p.electrical_type = str(tree[1])
         if len(tree) > 2:
@@ -74,6 +82,18 @@ class Pin:
         return p
 
     def to_tree(self) -> List[SExpr]:
+        if self.raw_tree is not None:
+            tree, old = self.raw_tree, Pin.from_tree(self.raw_tree)
+            tree[1:3] = [self.electrical_type, self.graphic_style]
+            if self.position != old.position:
+                _put(tree, "at", *self.position)
+            if self.length != old.length:
+                _put(tree, "length", self.length)
+            for tag, text, before in (("name", self.name, old.name), ("number", self.number, old.number)):
+                if text != before:
+                    node = _find(tree, tag)
+                    _put(tree, tag, QStr(text), *(node[2:] if node else ()))
+            return tree
         return [
             "pin",
             self.electrical_type,
@@ -131,6 +151,7 @@ class SymbolUnit:
                 new_name = f"{parent_name}{expected_suffix}"
                 if old_name != new_name:
                     self.raw_tree[1] = QStr(new_name)
+            _replace_all(self.raw_tree, {"pin"}, [pin.to_tree() for pin in self.pins])
             return self.raw_tree
         unit_name = f"{parent_name}_{self.unit_number}_{self.style}" if parent_name else f"unit_{self.unit_number}_{self.style}"
         tree: List[SExpr] = ["symbol", QStr(unit_name)]
@@ -188,55 +209,59 @@ class SymbolDef:
             offset_node = _find(pin_names_node, "offset")
             if offset_node and len(offset_node) > 1:
                 sd.pin_names_offset = float(offset_node[1])
-        for prop in _find_all(tree, "property"):
-            key = str(prop[1]) if len(prop) > 1 else ""
-            value = str(prop[2]) if len(prop) > 2 else ""
-            pos: Optional[Position] = None
-            eff: Optional[Effects] = None
-            at = _find(prop, "at")
-            if at:
-                pos = _parse_position(at)
-            effects_node = _find(prop, "effects")
-            if effects_node:
-                eff = _parse_effects(effects_node)
-            sd.properties.append(Property(key=key, value=value, position=pos, effects=eff))
+        sd.properties = [_parse_property(node) for node in _find_all(tree, "property")]
         for unit_tree in _find_all(tree, "symbol"):
             sd.units.append(SymbolUnit.from_tree(unit_tree))
         return sd
 
     def to_tree(self) -> List[SExpr]:
+        properties = [_property_to_tree(prop) for prop in self.properties]
+        units = [unit.to_tree(parent_name=self.name) for unit in self.units]
         if self.raw_tree is not None:
-            # Patch the symbol name in case it was changed after parsing.
-            if len(self.raw_tree) > 1 and str(self.raw_tree[1]) != self.name:
-                self.raw_tree[1] = QStr(self.name)
-            return self.raw_tree
+            tree, old = self.raw_tree, SymbolDef.from_tree(self.raw_tree)
+            if self.name != old.name:
+                tree[1] = QStr(self.name)
+            if self.extends != old.extends:
+                _drop(tree, "extends")
+                if self.extends:
+                    tree.insert(2, ["extends", QStr(self.extends)])
+            if self.pin_numbers_hide != old.pin_numbers_hide:
+                _drop(tree, "pin_numbers")
+                if self.pin_numbers_hide:
+                    tree.insert(2, ["pin_numbers", ["hide", "yes"]])
+            if self.pin_names_offset != old.pin_names_offset:
+                if _find(tree, "pin_names") is None:
+                    tree.insert(2, ["pin_names"])
+                _put(_find(tree, "pin_names"), "offset", self.pin_names_offset)
+            _replace_all(tree, {"property"}, properties)
+            _replace_all(tree, {"symbol"}, units)
+            return tree
         tree: List[SExpr] = ["symbol", QStr(self.name)]
         if self.extends:
             tree.append(["extends", QStr(self.extends)])
         if self.pin_numbers_hide:
             tree.append(["pin_numbers", ["hide", "yes"]])
         tree.append(["pin_names", ["offset", self.pin_names_offset]])
-        for p in self.properties:
-            prop_node: List[SExpr] = ["property", QStr(p.key), QStr(p.value)]
-            if p.position:
-                prop_node.append(["at", p.position.x, p.position.y, p.position.angle])
-            if p.effects:
-                eff = p.effects
-                font_node: List[SExpr] = ["font", ["size", eff.font_size[0], eff.font_size[1]]]
-                if eff.bold:
-                    font_node.append("bold")
-                if eff.italic:
-                    font_node.append("italic")
-                effects_node: List[SExpr] = ["effects", font_node]
-                if eff.hide:
-                    effects_node.append(["hide", "yes"])
-                if eff.justify:
-                    effects_node.append(["justify"] + eff.justify.split())
-                prop_node.append(effects_node)
-            tree.append(prop_node)
-        for unit in self.units:
-            tree.append(unit.to_tree(parent_name=self.name))
-        return tree
+        return [*tree, *properties, *units]
+
+    def set_property(self, key: str, value: str) -> None:
+        """Change a property, or add it as hidden text."""
+        for prop in self.properties:
+            if prop.key == key and not prop.private:
+                prop.value = value
+                return
+        shown = key in ("Reference", "Value")
+        self.properties.append(Property(key, value, Position(0.0, 0.0), Effects(hide=not shown)))
+
+    def add_pin(self, pin: Pin) -> None:
+        """Add a pin to the first unit that has pins, or to a new one."""
+        unit = next((unit for unit in self.units if unit.pins), None)
+        if unit is None:
+            unit = next((unit for unit in self.units if unit.unit_number), None)
+        if unit is None:
+            unit = SymbolUnit(unit_number=1, style=1)
+            self.units.append(unit)
+        unit.pins.append(pin)
 
 
 # ---------------------------------------------------------------------------
@@ -258,6 +283,7 @@ class SymbolLibrary:
     generator: str = ""
     generator_version: str = ""
     symbols: List[SymbolDef] = field(default_factory=list)
+    _extra: List[List[SExpr]] = field(default_factory=list, repr=False)
 
     # ------------------------------------------------------------------
     # Load / save
@@ -367,9 +393,8 @@ class SymbolLibrary:
     def modify_symbol(self, name: str, **kwargs: Any) -> bool:
         """Update attributes of the symbol named *name*.
 
-        Keyword arguments correspond to :class:`SymbolDef` attributes.
-        When a matching symbol is modified, its *raw_tree* is cleared so the
-        updated attributes are used during serialisation.
+        Keyword arguments correspond to :class:`SymbolDef` attributes.  For
+        its properties, see :meth:`SymbolDef.set_property`.
 
         Returns:
             ``True`` if the symbol was found and updated, ``False`` otherwise.
@@ -378,8 +403,9 @@ class SymbolLibrary:
         if sym is None:
             return False
         for attr, val in kwargs.items():
+            if attr not in SymbolDef.__dataclass_fields__:
+                raise TypeError(f"A symbol has no attribute {attr!r}")
             setattr(sym, attr, val)
-        sym.raw_tree = None  # Force re-serialisation from dataclass fields
         return True
 
     def find_by_name(self, name: str) -> Optional[SymbolDef]:
@@ -409,8 +435,12 @@ class SymbolLibrary:
         gen_ver_node = _find(tree, "generator_version")
         if gen_ver_node and len(gen_ver_node) > 1:
             lib.generator_version = str(gen_ver_node[1])
-        for sym_tree in _find_all(tree, "symbol"):
-            lib.symbols.append(SymbolDef.from_tree(sym_tree))
+        known = {"version", "generator", "generator_version", "symbol"}
+        for node in tree[1:]:
+            if isinstance(node, list) and node and node[0] == "symbol":
+                lib.symbols.append(SymbolDef.from_tree(node))
+            elif isinstance(node, list) and node and node[0] not in known:
+                lib._extra.append(node)
         return lib
 
     def _to_tree(self) -> List[SExpr]:
@@ -421,7 +451,7 @@ class SymbolLibrary:
             tree.append(["generator_version", QStr(self.generator_version)])
         for sym in self.symbols:
             tree.append(sym.to_tree())
-        return tree
+        return tree + self._extra
 
     def _reassemble_fragments(self) -> None:
         """Re-attach orphaned sub-symbol units to their parent symbols.
@@ -462,9 +492,6 @@ class SymbolLibrary:
             unit.unit_number = int(m.group(2))
             unit.style = int(m.group(3))
             parent.units.append(unit)
-            # Also inject into parent's raw_tree so to_tree() round-trips
-            if parent.raw_tree is not None and sym.raw_tree is not None:
-                parent.raw_tree.append(sym.raw_tree)
             orphans_to_remove.append(sym.name)
 
         if orphans_to_remove:

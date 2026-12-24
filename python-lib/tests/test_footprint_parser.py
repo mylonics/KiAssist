@@ -266,12 +266,44 @@ class TestFootprintModifyPad:
         fp = Footprint.load(FIXTURE_MOD)
         assert fp.modify_pad("99", size=(1.0, 1.0)) is False
 
-    def test_modify_pad_clears_raw_tree(self):
-        """modify_pad() clears raw_tree so new attributes are serialised."""
-        fp = Footprint.load(FIXTURE_MOD)
-        fp.modify_pad("1", size=(2.0, 2.0))
-        pad = next(p for p in fp.pads if p.number == "1")
-        assert pad.raw_tree is None
+    def test_modified_pad_keeps_what_we_do_not_know(self, tmp_path):
+        """The change is written into the original pad, not instead of it."""
+        path = tmp_path / "x.kicad_mod"
+        path.write_text(
+            '(footprint "X" (version 20241229) (generator "pcbnew") (layer "F.Cu")'
+            ' (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (solder_mask_margin 0.07) (future yes)))'
+        )
+        fp = Footprint.load(path)
+        fp.modify_pad("1", size=(2.0, 2.5))
+        fp.save(path)
+        saved = path.read_text()
+        assert "(solder_mask_margin 0.07)" in saved and "(future yes)" in saved
+        assert Footprint.load(path).pads[0].size == (2.0, 2.5)
+
+
+class TestFormatsOfNewerKiCad:
+    CONTAINER = (
+        '(kicad_footprint_lib (version 20261031) (generator "pcbnew") (generator_version "11.0")'
+        ' (footprint "X" (layer "F.Cu")'
+        ' (pad "1" thru_hole oval (at 0 0) (size 1.6 2.4) (drill oval 0.8 1.6) (layers "*.Cu"))))'
+    )
+
+    def test_container_of_kicad_11_is_kept(self, tmp_path):
+        path = tmp_path / "x.kicad_mod"
+        path.write_text(self.CONTAINER)
+        fp = Footprint.load(path)
+        assert (fp.name, fp.in_container, len(fp.pads)) == ("X", True, 1)
+        fp.modify_pad("1", size=(2.0, 3.0))
+        fp.save(path)
+        assert path.read_text().startswith("(kicad_footprint_lib")
+        assert Footprint.load(path).pads[0].size == (2.0, 3.0)
+
+    def test_slotted_hole_survives(self, tmp_path):
+        """A slot used to stop the reader."""
+        path = tmp_path / "x.kicad_mod"
+        path.write_text(self.CONTAINER)
+        Footprint.load(path).save(path)
+        assert "(drill oval 0.8 1.6)" in " ".join(path.read_text().split())
 
 
 class TestFootprintGeneratorVersion:

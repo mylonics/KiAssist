@@ -223,12 +223,54 @@ class TestSymbolLibraryModifySymbol:
         lib = SymbolLibrary.load(FIXTURE_SYM)
         assert lib.modify_symbol("NOT_HERE", pin_numbers_hide=True) is False
 
-    def test_modify_clears_raw_tree(self):
-        """modify_symbol() clears raw_tree so new attributes are serialised."""
+    def test_modify_unknown_attribute_raises(self):
+        """It used to report success without changing anything."""
         lib = SymbolLibrary.load(FIXTURE_SYM)
-        lib.modify_symbol("R", pin_numbers_hide=True)
-        sym = lib.find_by_name("R")
-        assert sym.raw_tree is None
+        with pytest.raises(TypeError):
+            lib.modify_symbol("R", colour="red")
+
+
+class TestEditingKeepsTheRest:
+    """KiCad 11 has things in a symbol that KiAssist does not know."""
+
+    LIBRARY = """(kicad_symbol_lib (version 20261130) (generator "kicad_symbol_editor") (generator_version "11.0")
+        (symbol "REG" (power global) (in_bom yes) (on_board yes)
+          (property "Reference" "U" (at 0 5 0) (effects (font (size 1.27 1.27))))
+          (property private "Note" "keep me" (at 0 0 0) (hide yes) (effects (font (size 1.27 1.27))))
+          (pin_maps (pin_map "SOT-23" (entry "1" "[4,9]")))
+          (symbol "REG_1_1"
+            (pin power_in line (at -5.08 0 0) (length 2.54)
+              (name "IN" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27))))
+              (alternate "SENSE" input line)))))"""
+
+    @pytest.fixture
+    def path(self, tmp_path):
+        path = tmp_path / "x.kicad_sym"
+        path.write_text(self.LIBRARY)
+        return path
+
+    def _saved(self, path):
+        return " ".join(path.read_text().split())
+
+    def test_property_change(self, path):
+        lib = SymbolLibrary.load(path)
+        lib.find_by_name("REG").set_property("Value", "AMS1117")
+        lib.save(path)
+        saved = self._saved(path)
+        for kept in ('(power global)', '(property private "Note" "keep me"', '(entry "1" "[4,9]")',
+                     '(alternate "SENSE" input line)', '(hide yes)'):
+            assert kept in saved, kept
+        again = SymbolLibrary.load(path).find_by_name("REG")
+        assert {p.key: p.value for p in again.properties}["Value"] == "AMS1117"
+
+    def test_added_pin(self, path):
+        lib = SymbolLibrary.load(path)
+        lib.find_by_name("REG").add_pin(Pin(number="2", name="OUT", electrical_type="power_out"))
+        lib.save(path)
+        pins = SymbolLibrary.load(path).find_by_name("REG").units[0].pins
+        assert [(pin.number, pin.name) for pin in pins] == [("1", "IN"), ("2", "OUT")]
+        # KiCad refuses a library whose pins have an id.
+        assert "uuid" not in self._saved(path)
 
 
 class TestSymbolLibJustifyRoundTrip:

@@ -18,8 +18,9 @@ import tempfile
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from ..kicad_parser.symbol_lib import SymbolLibrary, SymbolDef
-from ..kicad_parser.footprint import Footprint
+from ..kicad.libraries import check_library
+from ..kicad_parser.symbol_lib import NEW_LIBRARY_FORMAT, SymbolLibrary, SymbolDef
+from ..kicad_parser.footprint import bare_footprint
 from ..kicad_parser.models import Position, Effects, Property
 from ..kicad_parser.sexpr import parse, serialize, QStr
 from .models import ImportedComponent, ImportResult
@@ -62,12 +63,11 @@ def _apply_fields_to_symbol(sym: SymbolDef, component: ImportedComponent) -> Non
     properties (e.g. ``Manufacturer`` with Chinese text from EasyEDA) leak
     through.
     """
-    sym.raw_tree = None  # Force re-serialisation from dataclass fields
-
     fs = component.fields
 
-    # Wipe all existing properties so only GUI-visible fields survive.
-    sym.properties = []
+    # Wipe all existing properties so only GUI-visible fields survive.  The
+    # two that show on the sheet keep the place the symbol gave them.
+    sym.properties = [prop for prop in sym.properties if prop.key in ("Reference", "Value") and not prop.private]
 
     # KiCad built-in fields (always present)
     _update_or_append(sym, "Reference", fs.reference or "U", hidden=False)
@@ -132,7 +132,7 @@ def write_symbol_to_library(
             return False, f"Failed to load target library: {exc}"
     else:
         target.parent.mkdir(parents=True, exist_ok=True)
-        lib = SymbolLibrary(version=20231120, generator="kiassist_importer")
+        lib = SymbolLibrary(version=NEW_LIBRARY_FORMAT, generator="kiassist_importer")
 
     # Determine the symbol object to use
     sym: Optional[SymbolDef] = None
@@ -192,6 +192,7 @@ def _safe_save_lib(lib: SymbolLibrary, target: Path) -> None:
     try:
         os.close(tmp_fd)
         lib.save(tmp_path)
+        check_library(tmp_path, target)
         os.replace(tmp_path, target)
     except Exception:
         try:
@@ -276,7 +277,7 @@ def write_footprint_to_library(
             copied_models.append(dst)
 
     # Prepare footprint text
-    fp_text = component.footprint_sexpr
+    fp_text = bare_footprint(component.footprint_sexpr)
 
     if fp_text:
         # Patch 3-D model references into the footprint text if we copied models
@@ -297,7 +298,13 @@ def write_footprint_to_library(
             f')\n'
         )
 
-    fp_file.write_text(fp_text, encoding="utf-8")
+    new_file = fp_file.with_suffix(".tmp")
+    try:
+        new_file.write_text(fp_text, encoding="utf-8")
+        check_library(new_file, fp_file)
+        os.replace(new_file, fp_file)
+    finally:
+        new_file.unlink(missing_ok=True)
     component.footprint_path = fp_file
 
     return True, str(fp_file), copied_models

@@ -104,7 +104,7 @@ class ToolExecutor:
                           ``on_tool_result(tool_call: AIToolCall, result: AIToolResult)``.
         context_manager:  Optional :class:`~kiassist_utils.context.tokens.ContextWindowManager`.
                           When provided, token usage is tracked after every AI
-                          response, tool results are trimmed to the configured
+                          response, tool results are shortened to the configured
                           character budget, and the conversation is automatically
                           summarised when approaching the context-window limit.
         history_store:    Optional :class:`~kiassist_utils.context.history.ConversationStore`.
@@ -188,8 +188,9 @@ class ToolExecutor:
             # Apply context-window management before calling the AI:
             # summarise old messages if we are approaching the token limit.
             if self.context_manager is not None:
-                conversation = self.context_manager.maybe_summarize(
-                    conversation, self.provider, system_prompt
+                conversation = await asyncio.to_thread(
+                    self.context_manager.maybe_summarize,
+                    conversation, self.provider,
                 )
 
             # Run the synchronous provider.chat() in a thread pool so it
@@ -225,6 +226,7 @@ class ToolExecutor:
                 role="assistant",
                 content=response.content,
                 tool_calls=response.tool_calls,
+                provider_content=response.provider_content,
             )
             conversation.append(assistant_msg)
             if self.history_store is not None and session_id is not None:
@@ -313,6 +315,8 @@ class ToolExecutor:
         content: str
 
         try:
+            if tool_call.parse_error:
+                raise ValueError(tool_call.parse_error)
             ipc = _get_in_process_call()
             result = await ipc(tool_call.name, tool_call.arguments)
             content = json.dumps(result) if not isinstance(result, str) else result
@@ -323,9 +327,9 @@ class ToolExecutor:
                 "Tool %r failed: %s", tool_call.name, exc, exc_info=True
             )
 
-        # Trim over-long tool results to stay within the context budget.
+        # Shorten over-long tool results to stay within the context budget.
         if self.context_manager is not None:
-            content = self.context_manager.trim_tool_result(content)
+            content = self.context_manager.fit_tool_result(content)
 
         tool_result = AIToolResult(
             tool_call_id=tool_call.id,

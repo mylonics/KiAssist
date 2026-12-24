@@ -1,6 +1,6 @@
 """KiCad library analyzer and fixer for symbol (.kicad_sym) and footprint (.kicad_mod) files.
 
-Performs deep structural, semantic, and KiCad-10 compatibility checks on
+Performs deep structural, semantic, and compatibility checks on
 symbol and footprint libraries.  Detected issues are classified by severity
 (``error``, ``warning``, ``info``) and many can be auto-fixed in-place.
 
@@ -19,22 +19,23 @@ Typical usage::
 
 from __future__ import annotations
 
-import copy
 import difflib
-import math
 import os
 import re
+import tempfile
 import uuid as _uuid_mod
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from ..kicad.libraries import check_library
+from ..kicad.session import KiCadError
 from .sexpr import QStr, SExpr, parse, parse_lenient, serialize
-from .models import Effects, Position, Property, KiUUID
-from .symbol_lib import Pin, SymbolDef, SymbolLibrary, SymbolUnit
-from .footprint import Footprint, Pad, FootprintGraphic
-from ._helpers import _find, _find_all, _atom, _parse_position, _parse_effects
+from .models import Effects, Position, Property
+from .symbol_lib import NEW_LIBRARY_FORMAT, SYMBOL_FORMAT, Pin, SymbolDef, SymbolLibrary
+from .footprint import FOOTPRINT_FORMAT, Footprint
+from ._helpers import _atom, _drop, _find, _find_all
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -178,15 +179,11 @@ class AnalysisReport:
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# KiCad-10 constants
+# What KiCad accepts
 # ═══════════════════════════════════════════════════════════════════════════
 
-# KiCad 10 format version identifiers
-KICAD10_SYMBOL_LIB_VERSION = 20231120
-KICAD10_FOOTPRINT_VERSION = 20240108
-
-# Generator names that KiCad 10 recognizes
-KICAD10_KNOWN_GENERATORS = {
+# Generator names that KiCad uses
+KICAD_KNOWN_GENERATORS = {
     "kicad_symbol_editor", "eeschema", "pcbnew",
     "kicad_footprint_editor", "footprint_editor",
 }
@@ -194,14 +191,14 @@ KICAD10_KNOWN_GENERATORS = {
 # Required properties for well-formed symbol definitions
 SYMBOL_REQUIRED_PROPERTIES = {"Reference", "Value", "Footprint", "Datasheet"}
 
-# Valid pin electrical types in KiCad 10
+# Valid pin electrical types
 VALID_PIN_ELECTRICAL_TYPES = {
     "input", "output", "bidirectional", "tri_state",
     "passive", "free", "unspecified", "power_in",
     "power_out", "open_collector", "open_emitter", "no_connect",
 }
 
-# Valid pin graphic styles in KiCad 10
+# Valid pin graphic styles
 VALID_PIN_GRAPHIC_STYLES = {
     "line", "inverted", "clock", "inverted_clock",
     "input_low", "clock_low", "output_low", "edge_clock_high",
@@ -214,18 +211,12 @@ VALID_PAD_TYPES = {"smd", "thru_hole", "connect", "np_thru_hole"}
 # Valid pad shapes
 VALID_PAD_SHAPES = {"circle", "rect", "roundrect", "oval", "trapezoid", "custom"}
 
-# Valid copper / technical layer names (KiCad 10)
-VALID_LAYERS = {
-    "F.Cu", "B.Cu", "In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu",
-    "In5.Cu", "In6.Cu", "In7.Cu", "In8.Cu",
-    "F.Paste", "B.Paste", "F.Mask", "B.Mask",
-    "F.SilkS", "B.SilkS", "F.Fab", "B.Fab",
-    "F.CrtYd", "B.CrtYd", "Dwgs.User", "Cmts.User",
-    "Eco1.User", "Eco2.User", "Edge.Cuts", "Margin",
-    "User.1", "User.2", "User.3", "User.4", "User.5",
-    "User.6", "User.7", "User.8", "User.9",
-    "*.Cu", "*.Mask", "*.Paste", "*.SilkS",
-}
+# Copper and technical layer names
+_LAYER_RE = re.compile(
+    r"(F|B|In([1-9]|[12]\d|30)|\*|F&B)\.Cu"
+    r"|(F|B|\*)\.(Paste|Mask|SilkS|Silkscreen|Fab|CrtYd|Courtyard|Adhes|Adhesive)"
+    r"|(Dwgs|Cmts|Eco1|Eco2)\.User|User\.([1-9]|[1-3]\d|4[0-5])|Edge\.Cuts|Margin"
+)
 
 # UUID v4 regex
 UUID_RE = re.compile(
@@ -719,12 +710,23 @@ class StructuralValidationError(Exception):
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+def _too_new(entity: str, version: int, known: int) -> Issue:
+    return Issue(
+        severity=Severity.WARNING,
+        category=IssueCategory.VERSION,
+        entity=entity,
+        message=f"Format {version} is newer than KiCad 11's ({known}), so some findings may be wrong",
+        fixable=False,
+        details={"current": version, "known": known},
+    )
+
+
 class _SymbolChecks:
     """Collection of check methods for symbol libraries."""
 
     @staticmethod
     def check_version(lib: SymbolLibrary, report: AnalysisReport) -> None:
-        """Check format version is compatible with KiCad 10."""
+        """Check the format version.  KiCad reads every older one."""
         if lib.version == 0:
             report.issues.append(Issue(
                 severity=Severity.ERROR,
@@ -733,28 +735,19 @@ class _SymbolChecks:
                 message="Missing version field",
                 fixable=True,
                 fix_action="set_version",
-                details={"expected": KICAD10_SYMBOL_LIB_VERSION},
+                details={"expected": NEW_LIBRARY_FORMAT},
             ))
-        elif lib.version < 20211014:
+        elif lib.version < NEW_LIBRARY_FORMAT:
             report.issues.append(Issue(
-                severity=Severity.ERROR,
+                severity=Severity.INFO,
                 category=IssueCategory.VERSION,
                 entity="<library>",
-                message=f"Version {lib.version} is too old for KiCad 10 (minimum 20211014)",
-                fixable=True,
-                fix_action="upgrade_version",
-                details={"current": lib.version, "target": KICAD10_SYMBOL_LIB_VERSION},
+                message=f"Written in an older format ({lib.version}). KiCad updates it the next time it saves the library",
+                fixable=False,
+                details={"current": lib.version},
             ))
-        elif lib.version < KICAD10_SYMBOL_LIB_VERSION:
-            report.issues.append(Issue(
-                severity=Severity.WARNING,
-                category=IssueCategory.VERSION,
-                entity="<library>",
-                message=f"Version {lib.version} is older than current KiCad 10 format ({KICAD10_SYMBOL_LIB_VERSION})",
-                fixable=True,
-                fix_action="upgrade_version",
-                details={"current": lib.version, "target": KICAD10_SYMBOL_LIB_VERSION},
-            ))
+        elif lib.version > SYMBOL_FORMAT:
+            report.issues.append(_too_new("<library>", lib.version, SYMBOL_FORMAT))
 
     @staticmethod
     def check_generator(lib: SymbolLibrary, report: AnalysisReport) -> None:
@@ -863,7 +856,7 @@ class _SymbolChecks:
                 fixable=False,
             ))
             return
-        # KiCad 10 forbids certain chars in symbol names
+        # KiCad forbids certain chars in symbol names
         forbidden = set(':*?"<>|')
         bad = forbidden & set(sym.name)
         if bad:
@@ -1001,7 +994,7 @@ class _SymbolChecks:
             for num, count in numbers.items():
                 if count > 1:
                     report.issues.append(Issue(
-                        severity=Severity.ERROR,
+                        severity=Severity.WARNING,
                         category=IssueCategory.PIN,
                         entity=sym.name,
                         message=f"Duplicate pin number '{num}' in unit {unit.unit_number} (x{count})",
@@ -1061,8 +1054,8 @@ class _SymbolChecks:
 
     @staticmethod
     def check_symbol_has_units(sym: SymbolDef, report: AnalysisReport) -> None:
-        """Ensure at least one unit exists."""
-        if not sym.units:
+        """Ensure at least one unit exists, unless the symbol takes them from another."""
+        if not sym.units and not sym.extends:
             report.issues.append(Issue(
                 severity=Severity.WARNING,
                 category=IssueCategory.UNIT,
@@ -1073,55 +1066,26 @@ class _SymbolChecks:
 
     @staticmethod
     def check_symbol_uuids(sym: SymbolDef, report: AnalysisReport) -> None:
-        """Detect missing or invalid UUIDs on pins (KiCad 8+ requires them)."""
-        if sym.raw_tree is None:
-            return
-        uuids_seen: Set[str] = set()
-        for sub in _find_all(sym.raw_tree, "symbol"):
-            for pin_tree in _find_all(sub, "pin"):
-                uuid_node = _find(pin_tree, "uuid")
-                if uuid_node is None or len(uuid_node) < 2:
-                    # No uuid — older format; fixable
-                    pin_num_node = _find(pin_tree, "number")
-                    pin_num = str(pin_num_node[1]) if pin_num_node and len(pin_num_node) > 1 else "?"
-                    report.issues.append(Issue(
-                        severity=Severity.INFO,
-                        category=IssueCategory.UUID,
-                        entity=sym.name,
-                        message=f"Pin '{pin_num}' is missing a UUID (older format)",
-                        fixable=True,
-                        fix_action="add_pin_uuid",
-                        details={"pin": pin_num},
-                    ))
-                else:
-                    uid = str(uuid_node[1])
-                    if not UUID_RE.match(uid):
-                        report.issues.append(Issue(
-                            severity=Severity.ERROR,
-                            category=IssueCategory.UUID,
-                            entity=sym.name,
-                            message=f"Pin UUID '{uid}' is malformed",
-                            fixable=True,
-                            fix_action="regenerate_uuid",
-                            details={"uuid": uid},
-                        ))
-                    elif uid in uuids_seen:
-                        report.issues.append(Issue(
-                            severity=Severity.ERROR,
-                            category=IssueCategory.UUID,
-                            entity=sym.name,
-                            message=f"Duplicate UUID '{uid}' on pin",
-                            fixable=True,
-                            fix_action="regenerate_uuid",
-                            details={"uuid": uid},
-                        ))
-                    else:
-                        uuids_seen.add(uid)
+        """Find pins with a UUID.  KiCad cannot load a library that has them.
+
+        Earlier versions of this analyzer added them.
+        """
+        for pin in sym.pins():
+            if pin.raw_tree and _find(pin.raw_tree, "uuid"):
+                report.issues.append(Issue(
+                    severity=Severity.ERROR,
+                    category=IssueCategory.UUID,
+                    entity=sym.name,
+                    message=f"Pin '{pin.number}' has a UUID, so KiCad cannot load the library",
+                    fixable=True,
+                    fix_action="remove_pin_uuid",
+                    details={"pin": pin.number},
+                ))
 
     @staticmethod
     def check_exclude_from_sim(sym: SymbolDef, report: AnalysisReport) -> None:
-        """KiCad 8+ expects (exclude_from_sim yes/no) at symbol level."""
-        if sym.raw_tree is None:
+        """KiCad 8+ writes (exclude_from_sim yes/no) at symbol level."""
+        if sym.raw_tree is None or sym.extends:
             return
         node = _find(sym.raw_tree, "exclude_from_sim")
         if node is None:
@@ -1129,7 +1093,7 @@ class _SymbolChecks:
                 severity=Severity.INFO,
                 category=IssueCategory.DEPRECATED,
                 entity=sym.name,
-                message="Missing (exclude_from_sim) field — KiCad 10 expects it explicitly",
+                message="Missing (exclude_from_sim) field",
                 fixable=True,
                 fix_action="add_exclude_from_sim",
             ))
@@ -1137,7 +1101,7 @@ class _SymbolChecks:
     @staticmethod
     def check_in_bom_on_board(sym: SymbolDef, report: AnalysisReport) -> None:
         """Verify (in_bom) and (on_board) fields are present."""
-        if sym.raw_tree is None:
+        if sym.raw_tree is None or sym.extends:
             return
         for tag in ("in_bom", "on_board"):
             node = _find(sym.raw_tree, tag)
@@ -1163,16 +1127,8 @@ class _FootprintChecks:
     @staticmethod
     def check_version(fp: Footprint, report: AnalysisReport) -> None:
         """Check footprint version metadata."""
-        if fp.version and fp.version < 20171130:
-            report.issues.append(Issue(
-                severity=Severity.ERROR,
-                category=IssueCategory.VERSION,
-                entity=fp.name,
-                message=f"Footprint version {fp.version} is too old for KiCad 10",
-                fixable=True,
-                fix_action="upgrade_fp_version",
-                details={"current": fp.version},
-            ))
+        if fp.version > FOOTPRINT_FORMAT:
+            report.issues.append(_too_new(fp.name, fp.version, FOOTPRINT_FORMAT))
 
     @staticmethod
     def check_name(fp: Footprint, report: AnalysisReport) -> None:
@@ -1238,7 +1194,7 @@ class _FootprintChecks:
 
     @staticmethod
     def check_duplicate_pads(fp: Footprint, report: AnalysisReport) -> None:
-        """Detect duplicate pad numbers (except '' for non-numbered pads)."""
+        """Tell which pads share a number.  KiCad puts them on one net."""
         numbers: Dict[str, int] = {}
         for pad in fp.pads:
             if pad.number:  # empty number = mounting pad / fiducial
@@ -1246,10 +1202,10 @@ class _FootprintChecks:
         for num, count in numbers.items():
             if count > 1:
                 report.issues.append(Issue(
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=IssueCategory.PAD,
                     entity=fp.name,
-                    message=f"Duplicate pad number '{num}' (x{count})",
+                    message=f"{count} pads share the number '{num}'",
                     fixable=False,
                     details={"pad": num, "count": count},
                 ))
@@ -1309,7 +1265,7 @@ class _FootprintChecks:
                     details={"pad": pad.number, "type": pad.type},
                 ))
             for layer in pad.layers:
-                if layer not in VALID_LAYERS:
+                if not _LAYER_RE.fullmatch(layer):
                     report.issues.append(Issue(
                         severity=Severity.WARNING,
                         category=IssueCategory.LAYER,
@@ -1421,49 +1377,32 @@ class _FootprintChecks:
 
     @staticmethod
     def check_pad_uuids(fp: Footprint, report: AnalysisReport) -> None:
-        """Verify all pads have unique UUIDs (KiCad 8+ requirement)."""
+        """Find malformed and repeated UUIDs.  Pads without one are fine."""
         uuids_seen: Set[str] = set()
         for pad in fp.pads:
-            if pad.raw_tree:
-                uuid_node = _find(pad.raw_tree, "uuid")
-                if uuid_node is None or len(uuid_node) < 2:
-                    report.issues.append(Issue(
-                        severity=Severity.INFO,
-                        category=IssueCategory.UUID,
-                        entity=fp.name,
-                        message=f"Pad '{pad.number}' is missing a UUID",
-                        fixable=True,
-                        fix_action="add_pad_uuid",
-                        details={"pad": pad.number},
-                    ))
-                else:
-                    uid = str(uuid_node[1])
-                    if not UUID_RE.match(uid):
-                        report.issues.append(Issue(
-                            severity=Severity.ERROR,
-                            category=IssueCategory.UUID,
-                            entity=fp.name,
-                            message=f"Pad '{pad.number}' has malformed UUID '{uid}'",
-                            fixable=True,
-                            fix_action="regenerate_pad_uuid",
-                        ))
-                    elif uid in uuids_seen:
-                        report.issues.append(Issue(
-                            severity=Severity.ERROR,
-                            category=IssueCategory.UUID,
-                            entity=fp.name,
-                            message=f"Pad '{pad.number}' has duplicate UUID '{uid}'",
-                            fixable=True,
-                            fix_action="regenerate_pad_uuid",
-                        ))
-                    else:
-                        uuids_seen.add(uid)
+            uid = str(_atom(pad.raw_tree or [], "uuid", ""))
+            if uid and (not UUID_RE.match(uid) or uid in uuids_seen):
+                report.issues.append(Issue(
+                    severity=Severity.ERROR,
+                    category=IssueCategory.UUID,
+                    entity=fp.name,
+                    message=f"Pad '{pad.number}' has {'duplicate' if uid in uuids_seen else 'malformed'} UUID '{uid}'",
+                    fixable=True,
+                    fix_action="regenerate_pad_uuid",
+                ))
+            uuids_seen.add(uid)
 
     @staticmethod
     def check_overlapping_pads(fp: Footprint, report: AnalysisReport) -> None:
-        """Detect pads that occupy the exact same position with same size."""
-        for i, a in enumerate(fp.pads):
-            for b in fp.pads[i + 1:]:
+        """Detect numbered pads in the same place on the same copper layer."""
+        copper = [
+            (pad, {layer for layer in pad.layers if layer.endswith(".Cu")})
+            for pad in fp.pads if pad.number
+        ]
+        for i, (a, layers) in enumerate(copper):
+            for b, others in copper[i + 1:]:
+                if not (layers & others or (layers and others and "*.Cu" in layers | others)):
+                    continue
                 if (abs(a.position.x - b.position.x) < 0.001
                         and abs(a.position.y - b.position.y) < 0.001
                         and a.number != b.number):
@@ -1548,9 +1487,12 @@ class _SymbolFixer:
     """Apply fixes to a symbol library based on detected issues."""
 
     @staticmethod
-    def fix_version(lib: SymbolLibrary, target: int = KICAD10_SYMBOL_LIB_VERSION) -> None:
-        """Upgrade the library version to *target*."""
-        lib.version = target
+    def fix_version(lib: SymbolLibrary) -> None:
+        """Set a missing version.
+
+        An older version stays: it tells KiCad how to read the rest.
+        """
+        lib.version = lib.version or NEW_LIBRARY_FORMAT
 
     @staticmethod
     def fix_generator(lib: SymbolLibrary) -> None:
@@ -1577,7 +1519,6 @@ class _SymbolFixer:
                     position=Position(0, 0),
                     effects=Effects(hide=(key in ("Footprint", "Datasheet"))),
                 ))
-                sym.raw_tree = None
                 count += 1
         return count
 
@@ -1588,7 +1529,6 @@ class _SymbolFixer:
         new_name = "".join(c for c in sym.name if c not in forbidden)
         if new_name != sym.name:
             sym.name = new_name
-            sym.raw_tree = None
             return True
         return False
 
@@ -1618,7 +1558,6 @@ class _SymbolFixer:
                 deduped.append(p)
         if removed:
             sym.properties = deduped
-            sym.raw_tree = None
         return removed
 
     @staticmethod
@@ -1627,12 +1566,10 @@ class _SymbolFixer:
         if sym.raw_tree is None:
             return 0
         count = 0
-        for i, child in enumerate(sym.raw_tree):
-            if isinstance(child, list) and child and child[0] == "property":
-                new_child = [item for item in child if not (isinstance(item, list) and item and item[0] == "id")]
-                if len(new_child) != len(child):
-                    sym.raw_tree[i] = new_child
-                    count += 1
+        for child in _find_all(sym.raw_tree, "property"):
+            if _find(child, "id"):
+                _drop(child, "id")
+                count += 1
         return count
 
     @staticmethod
@@ -1654,7 +1591,7 @@ class _SymbolFixer:
     @staticmethod
     def add_exclude_from_sim(sym: SymbolDef) -> bool:
         """Add (exclude_from_sim no) to the raw tree."""
-        if sym.raw_tree is None:
+        if sym.raw_tree is None or sym.extends:
             return False
         if _find(sym.raw_tree, "exclude_from_sim") is not None:
             return False
@@ -1669,7 +1606,7 @@ class _SymbolFixer:
     @staticmethod
     def add_in_bom(sym: SymbolDef) -> bool:
         """Add (in_bom yes) if missing."""
-        if sym.raw_tree is None:
+        if sym.raw_tree is None or sym.extends:
             return False
         if _find(sym.raw_tree, "in_bom") is not None:
             return False
@@ -1683,7 +1620,7 @@ class _SymbolFixer:
     @staticmethod
     def add_on_board(sym: SymbolDef) -> bool:
         """Add (on_board yes) if missing."""
-        if sym.raw_tree is None:
+        if sym.raw_tree is None or sym.extends:
             return False
         if _find(sym.raw_tree, "on_board") is not None:
             return False
@@ -1695,36 +1632,13 @@ class _SymbolFixer:
         return True
 
     @staticmethod
-    def add_pin_uuids(sym: SymbolDef) -> int:
-        """Add UUIDs to pins that lack them. Returns count added."""
-        if sym.raw_tree is None:
-            return 0
+    def remove_pin_uuids(sym: SymbolDef) -> int:
+        """Remove the UUIDs that keep KiCad from loading the library. Returns count removed."""
         count = 0
-        for sub in _find_all(sym.raw_tree, "symbol"):
-            for pin_tree in _find_all(sub, "pin"):
-                uuid_node = _find(pin_tree, "uuid")
-                if uuid_node is None:
-                    pin_tree.append(["uuid", QStr(str(_uuid_mod.uuid4()))])
-                    count += 1
-        return count
-
-    @staticmethod
-    def regenerate_duplicate_uuids(sym: SymbolDef) -> int:
-        """Re-generate duplicate or malformed UUIDs. Returns count regenerated."""
-        if sym.raw_tree is None:
-            return 0
-        seen: Set[str] = set()
-        count = 0
-        for sub in _find_all(sym.raw_tree, "symbol"):
-            for pin_tree in _find_all(sub, "pin"):
-                uuid_node = _find(pin_tree, "uuid")
-                if uuid_node and len(uuid_node) >= 2:
-                    uid = str(uuid_node[1])
-                    if not UUID_RE.match(uid) or uid in seen:
-                        uuid_node[1] = QStr(str(_uuid_mod.uuid4()))
-                        count += 1
-                    else:
-                        seen.add(uid)
+        for pin in sym.pins():
+            if pin.raw_tree and _find(pin.raw_tree, "uuid"):
+                _drop(pin.raw_tree, "uuid")
+                count += 1
         return count
 
     @staticmethod
@@ -1733,7 +1647,6 @@ class _SymbolFixer:
         for p in sym.properties:
             if p.key == "Reference" and not p.value.strip():
                 p.value = "U"
-                sym.raw_tree = None
                 return True
         return False
 
@@ -1758,7 +1671,6 @@ class _FootprintFixer:
         for pad in fp.pads:
             if pad.type == "smd" and pad.drill > 0:
                 pad.drill = 0.0
-                pad.raw_tree = None
                 count += 1
         return count
 
@@ -1772,7 +1684,6 @@ class _FootprintFixer:
                     pad.layers = ["*.Cu", "*.Mask"]
                 else:
                     pad.layers = ["F.Cu", "F.Paste", "F.Mask"]
-                pad.raw_tree = None
                 count += 1
         return count
 
@@ -1791,18 +1702,6 @@ class _FootprintFixer:
             fp.attributes.append("through_hole")
             return True
         return False
-
-    @staticmethod
-    def add_pad_uuids(fp: Footprint) -> int:
-        """Add UUIDs to pads that lack them. Returns count added."""
-        count = 0
-        for pad in fp.pads:
-            if pad.raw_tree:
-                uuid_node = _find(pad.raw_tree, "uuid")
-                if uuid_node is None:
-                    pad.raw_tree.append(["uuid", QStr(str(_uuid_mod.uuid4()))])
-                    count += 1
-        return count
 
     @staticmethod
     def regenerate_pad_uuids(fp: Footprint) -> int:
@@ -1825,6 +1724,20 @@ class _FootprintFixer:
 # ═══════════════════════════════════════════════════════════════════════════
 # Main analyzer class
 # ═══════════════════════════════════════════════════════════════════════════
+
+
+def _write_checked(path: str | os.PathLike, text: str) -> None:
+    """Write a repaired library, unless KiCad cannot load it."""
+    target = Path(path)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, suffix=".tmp", delete=False) as file:
+        file.write(text)
+    try:
+        check_library(file.name, target)
+        os.replace(file.name, target)
+    except KiCadError as exc:
+        raise StructuralValidationError(str(exc)) from exc
+    finally:
+        Path(file.name).unlink(missing_ok=True)
 
 
 class LibraryAnalyzer:
@@ -2073,7 +1986,7 @@ class LibraryAnalyzer:
                 raise StructuralValidationError(
                     f"Post-fix validation failed — refusing to save: {msg}"
                 )
-            Path(output_path).write_text(output_text + "\n", encoding="utf-8")
+            _write_checked(output_path, output_text + "\n")
 
         return total_fixed
 
@@ -2086,7 +1999,7 @@ class LibraryAnalyzer:
         fixed = 0
 
         # Library-level fixes
-        if lib.version < KICAD10_SYMBOL_LIB_VERSION:
+        if not lib.version:
             _SymbolFixer.fix_version(lib)
             fixed += 1
 
@@ -2110,16 +2023,13 @@ class LibraryAnalyzer:
                 for pin in unit.pins:
                     if pin.electrical_type not in VALID_PIN_ELECTRICAL_TYPES:
                         _SymbolFixer.fix_pin_type(pin)
-                        unit.raw_tree = None
                         fixed += 1
                     if pin.graphic_style not in VALID_PIN_GRAPHIC_STYLES:
                         _SymbolFixer.fix_pin_style(pin)
-                        unit.raw_tree = None
                         fixed += 1
 
             # UUID fixes
-            fixed += _SymbolFixer.add_pin_uuids(sym)
-            fixed += _SymbolFixer.regenerate_duplicate_uuids(sym)
+            fixed += _SymbolFixer.remove_pin_uuids(sym)
 
             # Metadata fields
             if _SymbolFixer.add_exclude_from_sim(sym):
@@ -2280,7 +2190,7 @@ class LibraryAnalyzer:
                 raise StructuralValidationError(
                     f"Post-fix validation failed — refusing to save: {msg}"
                 )
-            Path(output_path).write_text(output_text + "\n", encoding="utf-8")
+            _write_checked(output_path, output_text + "\n")
 
         return total_fixed
 
@@ -2325,7 +2235,6 @@ class LibraryAnalyzer:
 
         fixed += _FootprintFixer.remove_smd_drill(fp)
         fixed += _FootprintFixer.fix_pad_layers(fp)
-        fixed += _FootprintFixer.add_pad_uuids(fp)
         fixed += _FootprintFixer.regenerate_pad_uuids(fp)
 
         # Attribute consistency
@@ -2411,7 +2320,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     parser = argparse.ArgumentParser(
         prog="kicad-library-analyzer",
-        description="Analyze and fix KiCad symbol/footprint libraries for KiCad 10 compatibility.",
+        description="Analyze and fix KiCad symbol/footprint libraries.",
     )
     parser.add_argument("files", nargs="+", help="Paths to .kicad_sym or .kicad_mod files, or .pretty directories")
     parser.add_argument("--fix", action="store_true", help="Apply auto-fixes to all fixable issues")

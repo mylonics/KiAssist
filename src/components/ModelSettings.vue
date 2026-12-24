@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
-import type { ProviderInfo } from '../types/pywebview';
+import type { ProviderInfo } from '../types/backend';
 import { useProviders } from '../composables/useProviders';
 
 const props = defineProps<{
@@ -21,6 +21,10 @@ const apiKeyError = ref('');
 const apiKeySuccess = ref('');
 const refreshingModels = ref(false);
 const refreshError = ref('');
+
+const EFFORT_LABELS: Record<string, string> = {
+  low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Maximum',
+};
 
 function validateKey(key: string, info: ProviderInfo): string | null {
   if (key.length < info.key_min_length) {
@@ -266,7 +270,20 @@ onMounted(async () => {
         </div>
         <div v-if="apiKeyError" class="error-banner"><span class="material-icons error-icon">warning</span>{{ apiKeyError }}</div>
         <div v-else-if="apiKeySuccess" class="success-banner banner">{{ apiKeySuccess }}</div>
-        <div v-if="configuringInfo.has_key && configuring !== 'claude'" class="inline-row">
+        <div v-if="configuringInfo.effort_levels?.length" class="inline-row">
+          <label class="modal-label inline-label" for="effort-select">Effort</label>
+          <select
+            id="effort-select"
+            class="model-select"
+            :value="configuringInfo.effort ?? ''"
+            @change="p.setClaudeEffort(($event.target as HTMLSelectElement).value)"
+          >
+            <option value="">Model default</option>
+            <option v-for="level in configuringInfo.effort_levels" :key="level" :value="level">{{ EFFORT_LABELS[level] ?? level }}</option>
+          </select>
+          <span class="settings-hint">Higher levels think longer and cost more.</span>
+        </div>
+        <div v-if="configuringInfo.has_key" class="inline-row">
           <button class="btn-secondary btn-sm" :disabled="refreshingModels" @click="refreshModels(configuring)">
             <span class="material-icons btn-icon" :class="{ spinning: refreshingModels }">refresh</span>
             {{ refreshingModels ? 'Loading…' : 'Load available models' }}

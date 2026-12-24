@@ -13,15 +13,17 @@ import tempfile
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 import webview
 
 from .api_key import ApiKeyStore
-from .ai.base import AIProvider, AIMessage
+from .ai.base import EFFORT_LEVELS, AIMessage, AIProvider, AIToolCall, AIToolResult
 from .local_llm import LocalModelManager
-from .kicad_ipc import detect_kicad_instances, get_open_project_paths
+from .kicad.design import current_file
+from .kicad import selection as kicad_selection, setup as kicad_setup
+from .kicad.drafts import drafts
+from .kicad.session import KiCadError, running_editors
 from .recent_projects import RecentProjectsStore, validate_kicad_project_path, find_file_in_dir
 from .requirements_wizard import (
     get_default_questions,
@@ -34,15 +36,30 @@ from .requirements_wizard import (
     parse_synthesized_docs,
     INITIAL_QUESTIONS_COUNT,
 )
-from .kicad_schematic import inject_test_note, is_schematic_api_available
 from .context.history import ConversationStore
 from .context.prompts import SystemPromptBuilder
 from .context.requirements import RequirementsManager, ContextState
+from .context.project_files import project_dir as project_folder, project_signature
 from .context.tokens import ContextWindowManager, usage_to_tokens
+from .context.tool_results import PAGE_TOOL_NAME
 from .ai.llm_logger import llm_logger
 from .config_keys import ConfigKeys
 from .config_store import kiassist_home, load_config, update_config
+from .events import EventHub
 from .llama_engine import EngineManager
+from . import tool_texts
+from .runs import Run
+from .server import DEFAULT_PORT, LocalServer, server_key
+from .tool_catalog import (
+    CHAT_TOOLS,
+    LOAD_SKILL_NAME,
+    LOAD_TOOLS_NAME,
+    answer_chat_tool,
+    build_tool_list,
+    visible_tools,
+)
+from .tool_policy import Access, CallReview, path_problem, review
+from .tool_runner import ToolRunner
 
 logger = logging.getLogger(__name__)
 
@@ -68,12 +85,14 @@ _PROVIDER_REGISTRY: List[Dict[str, Any]] = [
         "id": "claude",
         "name": "Anthropic Claude",
         "models": [
-            {"id": "sonnet", "name": "Claude Sonnet"},
-            {"id": "haiku", "name": "Claude Haiku"},
-            {"id": "opus", "name": "Claude Opus"},
+            # Shortcuts that always mean the current model of each line; the
+            # full list comes from the Models API (fetch_provider_models).
+            {"id": "sonnet", "name": "Claude Sonnet 5.5"},
+            {"id": "haiku", "name": "Claude Haiku 5.5"},
+            {"id": "opus", "name": "Claude Opus 5.5"},
         ],
         "default_model": "sonnet",
-        "key_url": "https://console.anthropic.com/",
+        "key_url": "https://platform.claude.com/settings/keys",
         "key_prefix": "sk-ant-",
         "key_min_length": 30,
     },
@@ -207,39 +226,12 @@ async def _iterate_with_cancel(agen: Any, cancel: threading.Event, poll: float =
             await it.aclose()
 
 
-@dataclass
-class _StreamState:
-    """Everything the UI observes about one streaming response.
-
-    A fresh instance is created per stream, so a stream that is still
-    winding down after a steer/cancel can never write into the buffers of
-    the stream that replaced it.  All fields are guarded by
-    ``KiAssistAPI._stream_lock``.
-    """
-
-    stream_id: str
-    session_id: str
-    provider: str
-    model: str
-    cancel: threading.Event = field(default_factory=threading.Event)
-    buffer: str = ""
-    thinking: str = ""
-    in_thinking: bool = False
-    done: bool = False
-    cancelled: bool = False
-    error: Optional[str] = None
-    tool_activity: Optional[str] = None
-    tool_history: List[Dict[str, Any]] = field(default_factory=list)
-    log_id: Optional[str] = None
-    usage: Dict[str, int] = field(default_factory=dict)
-    context_window: int = 0
-    user_entry_id: Optional[str] = None
-    assistant_entry_id: Optional[str] = None
-    thread: Optional[threading.Thread] = None
-
-
 class KiAssistAPI:
-    """Backend API exposed to the frontend via pywebview."""
+    """The backend.  Windows call its public methods through :mod:`.server`."""
+
+    #: Set by :func:`main`.  Without it there is no dock.
+    server: Optional[LocalServer] = None
+    _dev_url = ""
 
     # Config keys — centralised in config_keys.py, aliased here for brevity.
     _CFG_LAST_GEMMA_MODEL = ConfigKeys.LAST_GEMMA_MODEL
@@ -286,15 +278,8 @@ class KiAssistAPI:
         self._current_project_path: Optional[str] = None
         # System prompt builder for injecting project/PCB context
         self._prompt_builder = SystemPromptBuilder()
-        # Currently focused agent persona (e.g. "schematic-agent").
-        # Drives both the system-prompt layer 2 file and the MCP tool
-        # filter applied to the model.  None = general assistant with
-        # all tools available.
-        self._focused_agent: Optional[str] = None
-        # Cached MCP tool schemas (populated lazily on first chat call).
-        # Keyed by focused-agent name; a single ``__all__`` entry holds
-        # the full unfiltered list.
-        self._mcp_tool_schemas_cache: Dict[str, List[Dict[str, Any]]] = {}
+        # Every tool the model can use, read from the MCP server once.
+        self._tool_list: Optional[List[Dict[str, Any]]] = None
         # ContextWindowManager is provider-specific; cache one per
         # provider name so we don't pay for re-instantiation each turn.
         self._ctx_managers: Dict[str, "ContextWindowManager"] = {}
@@ -303,15 +288,20 @@ class KiAssistAPI:
         self._synthesized_context_cache: Optional[str] = None
         # Tiny "always-on" project header (small enough to inject every turn)
         self._project_header_cache: Optional[str] = None
+        # State of the project's files when the caches above were built
+        self._project_signature: Optional[str] = None
         # Context lifecycle state (RequirementsManager-backed)
         self._requirements_manager: Optional[RequirementsManager] = None
         self._context_lifecycle: Dict[str, Any] = self._default_lifecycle_state()
-        # Streaming state.  ``_stream`` is the most recent stream (running
-        # or finished); each stream gets its own _StreamState so a stream
-        # being cancelled can never touch its successor's buffers.  Guarded
-        # by ``_stream_lock``.
-        self._stream_lock = threading.Lock()
-        self._stream: Optional[_StreamState] = None
+        #: Tells the windows what happens.
+        self.events = EventHub()
+        # The latest reply, running or finished.  A reply that is being
+        # stopped keeps its own Run, so it cannot touch the next one.
+        # Guarded by ``events.lock``.
+        self._run: Optional[Run] = None
+        self._tool_runner = ToolRunner()
+        # Chat sessions in which the user allowed edits without asking.
+        self._edits_allowed: set[str] = set()
         # Part import progress (polled by frontend)
         self._import_progress = ""
         # Persistent event loop for async streaming (avoids closing the loop
@@ -397,7 +387,7 @@ class KiAssistAPI:
             return None
         if self._requirements_manager is None or str(
             self._requirements_manager.project_dir
-        ) != str(Path(self._current_project_path).parent if Path(self._current_project_path).is_file() else Path(self._current_project_path)):
+        ) != self._project_dir:
             self._requirements_manager = RequirementsManager(self._current_project_path)
         return self._requirements_manager
 
@@ -539,6 +529,9 @@ class KiAssistAPI:
         # Models discovered through fetch_provider_models().
         valid.update(m["id"] for m in self._fetched_models.get(provider_id, []) if m.get("id"))
         if model and model in valid:
+            return model
+        # A Claude model picked from the fetched list in an earlier session.
+        if provider_id == "claude" and model and model.startswith("claude-"):
             return model
         if provider_id == "gemma4":
             try:
@@ -745,9 +738,14 @@ class KiAssistAPI:
         stamp, value = self._kicad_cache
         if max_age > 0 and time.monotonic() - stamp < max_age:
             return value
-        value = detect_kicad_instances()
+        value = [editor.to_dict() for editor in running_editors()]
         self._kicad_cache = (time.monotonic(), value)
         return value
+
+    @property
+    def _project_dir(self) -> Optional[str]:
+        """The folder of the current project, whether a file or the folder was chosen."""
+        return str(project_folder(self._current_project_path)) if self._current_project_path else None
 
     @staticmethod
     def _normalize_project_path(path: str) -> str:
@@ -799,6 +797,9 @@ class KiAssistAPI:
                 entry["models"] = self._gemma_model_choices()
             else:
                 entry["has_key"] = self.api_key_store.has_api_key(info["id"])
+            if info["id"] == "claude":
+                entry["effort"] = self._claude_effort() or ""
+                entry["effort_levels"] = list(EFFORT_LEVELS)
             # Merge models discovered via fetch_provider_models().
             known = {m["id"] for m in entry["models"]}
             entry["models"] += [
@@ -991,7 +992,7 @@ class KiAssistAPI:
                     "The 'anthropic' package is required for Claude. "
                     "Install with: pip install kiassist-utils[ai]"
                 ) from exc
-            return ClaudeProvider(api_key, model)
+            return ClaudeProvider(api_key, model, effort=self._claude_effort())
 
         if provider_name == "openai":
             try:
@@ -1004,6 +1005,28 @@ class KiAssistAPI:
             return OpenAIProvider(api_key, model)
 
         return None
+
+    def _claude_effort(self) -> Optional[str]:
+        """Return the saved effort level, or ``None`` for the model's default."""
+        value = self._get_config().get(ConfigKeys.CLAUDE_EFFORT)
+        return value if value in EFFORT_LEVELS else None
+
+    def set_claude_effort(self, effort: Optional[str] = None) -> Dict[str, Any]:
+        """Set how much work Claude puts into each reply.
+
+        Args:
+            effort: ``"low"``, ``"medium"``, ``"high"``, ``"xhigh"`` or
+                ``"max"``; empty or ``None`` for the model's default.
+        """
+        if effort and effort not in EFFORT_LEVELS:
+            return {"success": False, "error": f"Unknown effort level: {effort}"}
+        update_config({ConfigKeys.CLAUDE_EFFORT: effort or None})
+        # Providers carry the setting; make the next request build new ones.
+        if self.current_provider_name == "claude":
+            self.current_provider = None
+        if self.secondary_provider_name == "claude":
+            self.secondary_provider = None
+        return {"success": True, "effort": effort or ""}
 
     def _get_local_base_url(self) -> str:
         """Return the configured local model server base URL.
@@ -1141,6 +1164,7 @@ class KiAssistAPI:
             System prompt string, or ``None`` when no project context
             is available.
         """
+        self._refresh_project_context()
         dynamic_parts: List[str] = []
 
         # Add KiCad instance info if available (cached: probing KiCad over
@@ -1204,57 +1228,10 @@ class KiAssistAPI:
         return self._prompt_builder.build(
             project_path=self._current_project_path,
             dynamic_context=dynamic_context,
-            focused_agent=self._focused_agent,
         ) or None
 
     # ------------------------------------------------------------------
-    # Focused-agent management (drives both system prompt + tool filter)
-    # ------------------------------------------------------------------
-
-    # Tool-name prefixes allowed for each focused agent.  When set, only
-    # tools whose names start with one of these prefixes are forwarded to
-    # the model.  ``None`` (or unknown agent) means "expose every tool".
-    _AGENT_TOOL_PREFIXES: Dict[str, tuple] = {
-        "schematic-agent": ("schematic_", "project_", "kicad_", "library_", "web_search"),
-        "symbol-library-agent": ("symbol_lib_", "library_", "web_search"),
-        "footprint-agent": ("footprint_", "library_", "web_search"),
-        "pcb-agent": ("pcb_", "project_", "kicad_", "library_", "web_search"),
-        "requirements-agent": ("project_", "schematic_", "web_search"),
-    }
-
-    def set_focused_agent(self, agent: Optional[str]) -> Dict[str, Any]:
-        """Select a focused agent persona for the chat.
-
-        The choice affects two things:
-
-        1. Which agent Markdown file is appended as Layer 2 of the system
-           prompt (see :class:`SystemPromptBuilder`).
-        2. Which subset of MCP tools is forwarded to the model.  Smaller
-           tool sets greatly improve tool-selection accuracy, especially on
-           local / quantised models.
-
-        Args:
-            agent: One of ``"schematic-agent"``, ``"symbol-library-agent"``,
-                   ``"footprint-agent"``, ``"pcb-agent"``,
-                   ``"requirements-agent"``, or ``None`` to clear the
-                   selection (general assistant with all tools).
-
-        Returns:
-            ``{"success": True, "focused_agent": <name or None>}``.
-        """
-        if agent is not None and not isinstance(agent, str):
-            return {"success": False, "error": "agent must be a string or None."}
-        if agent is not None and not agent:
-            agent = None
-        self._focused_agent = agent
-        return {"success": True, "focused_agent": agent}
-
-    def get_focused_agent(self) -> Dict[str, Any]:
-        """Return the currently selected focused agent (or ``None``)."""
-        return {"success": True, "focused_agent": self._focused_agent}
-
-    # ------------------------------------------------------------------
-    # MCP tool schema cache & filter
+    # Tool list
     # ------------------------------------------------------------------
 
     async def _fetch_mcp_tool_schemas_async(self) -> List[Dict[str, Any]]:
@@ -1270,36 +1247,23 @@ class KiAssistAPI:
             })
         return schemas
 
-    def _get_mcp_tool_schemas(self, focused_agent: Optional[str]) -> List[Dict[str, Any]]:
-        """Return the cached MCP tool schemas filtered by *focused_agent*.
+    def _get_tool_list(self) -> List[Dict[str, Any]]:
+        """Return every tool of the chat (see :mod:`kiassist_utils.tool_catalog`).
 
-        Schemas are fetched from the MCP server on first call (blocking via
-        the persistent async loop so synchronous callers work too) and
-        cached per focused-agent key for the lifetime of the API instance.
+        Empty when the MCP server could not be loaded; the next message tries
+        again.
         """
-        cache_key = focused_agent or "__all__"
-        if cache_key in self._mcp_tool_schemas_cache:
-            return self._mcp_tool_schemas_cache[cache_key]
-
-        # Ensure the unfiltered list is populated first (one MCP round-trip).
-        if "__all__" not in self._mcp_tool_schemas_cache:
+        if self._tool_list is None:
             try:
-                future = asyncio.run_coroutine_threadsafe(
+                # Loads modules, which can take a while when much else goes on.
+                schemas = asyncio.run_coroutine_threadsafe(
                     self._fetch_mcp_tool_schemas_async(), self._async_loop
-                )
-                self._mcp_tool_schemas_cache["__all__"] = future.result(timeout=10)
-            except Exception as exc:
-                logger.warning("Failed to fetch MCP tool schemas: %s", exc)
-                self._mcp_tool_schemas_cache["__all__"] = []
-
-        all_schemas = self._mcp_tool_schemas_cache["__all__"]
-        prefixes = self._AGENT_TOOL_PREFIXES.get(focused_agent or "")
-        if prefixes is None:
-            filtered = list(all_schemas)
-        else:
-            filtered = [s for s in all_schemas if s["name"].startswith(prefixes)]
-        self._mcp_tool_schemas_cache[cache_key] = filtered
-        return filtered
+                ).result(timeout=120)
+            except Exception:  # noqa: BLE001 - the chat works without tools
+                logger.exception("Could not read the tool list")
+                return []
+            self._tool_list = build_tool_list(schemas)
+        return self._tool_list
 
     def _get_context_window_manager(
         self, provider: AIProvider
@@ -1309,7 +1273,7 @@ class KiAssistAPI:
         Falls back to ``None`` if the provider doesn't expose a context
         window (very old providers or stubbed test fakes).  In that case
         the caller skips token-aware trimming and relies on the simple
-        ``MAX_HISTORY_TURNS`` fallback in ``_build_conversation_messages``.
+        ``_MAX_HISTORY_TURNS`` limit in ``_build_conversation_messages``.
         """
         try:
             window = provider.get_context_window()
@@ -1346,13 +1310,10 @@ class KiAssistAPI:
           — are dropped until the history fits the context budget, which is
           the provider window times ``summarize_threshold`` minus
           *reserve_tokens* (system prompt + tool schemas).
-        * A hard cap of ``MAX_HISTORY_TURNS`` messages always applies, and
-          the history always starts at a user message.
+        * At most ``_MAX_HISTORY_TURNS`` user turns are sent, and the
+          history always starts at a user message.
         """
         history: List[AIMessage] = []
-        # Token cost per message (by identity): the larger of the persisted
-        # provider count and a size estimate.
-        cost: Dict[int, int] = {}
         try:
             from .context.history import _entry_to_message  # type: ignore
             for entry in store.load_session_entries(session_id):
@@ -1364,12 +1325,12 @@ class KiAssistAPI:
                 if msg.role == "tool" and not msg.tool_results:
                     continue
                 history.append(msg)
-                cost[id(msg)] = max(int(entry.get("token_count", 0) or 0), _estimate_tokens(msg))
         except Exception as exc:
             logger.debug("Failed to load session history: %s", exc)
 
-        def _cost(m: AIMessage) -> int:
-            return cost.get(id(m)) or _estimate_tokens(m)
+        # The saved token count of a reply is that of its whole request, so
+        # it says nothing about the size of the message itself.
+        _cost = _estimate_tokens
 
         history = _sanitize_tool_pairs(history)
         if not history:
@@ -1398,9 +1359,9 @@ class KiAssistAPI:
                     dropped = [history.pop(0)]
                 total -= sum(_cost(m) for m in dropped)
 
-        MAX_HISTORY_TURNS = 40
-        if len(history) > MAX_HISTORY_TURNS:
-            history = history[-MAX_HISTORY_TURNS:]
+        user_turns = [i for i, m in enumerate(history) if m.role == "user"]
+        if len(user_turns) > self._MAX_HISTORY_TURNS:
+            history = history[user_turns[-self._MAX_HISTORY_TURNS]:]
         # Start on a clean boundary: providers expect the first message to
         # come from the user.
         while history and history[0].role != "user":
@@ -1990,67 +1951,14 @@ class KiAssistAPI:
     # reasoning models can emit unbounded chain-of-thought; we keep the
     # most recent ~64 KiB and prepend a truncation marker so the UI
     # still has context without blowing memory or RPC payload size.
-    _STREAM_THINKING_MAX_CHARS = 64 * 1024
+
 
     # User-friendly labels for the streaming "tool activity" indicator.
     # Falls back to "Running <name>…" for tools not listed here.
-    _TOOL_ACTIVITY_LABELS: Dict[str, str] = {
-        "web_search": "Searching the web\u2026",
-        "schematic_open": "Reading schematic\u2026",
-        "schematic_list_symbols": "Listing components\u2026",
-        "schematic_get_symbol": "Inspecting component\u2026",
-        "schematic_add_symbol": "Adding component\u2026",
-        "schematic_remove_symbol": "Removing component\u2026",
-        "schematic_modify_symbol": "Modifying component\u2026",
-        "schematic_add_wire": "Routing wire\u2026",
-        "schematic_connect_pins": "Connecting pins\u2026",
-        "schematic_add_label": "Adding label\u2026",
-        "schematic_add_junction": "Adding junction\u2026",
-        "schematic_add_no_connect": "Adding no-connect\u2026",
-        "schematic_get_nets": "Reading nets\u2026",
-        "schematic_find_pins": "Finding pins\u2026",
-        "schematic_create": "Creating schematic\u2026",
-        "schematic_save": "Saving schematic\u2026",
-        "schematic_query": "Analysing schematic\u2026",
-        "project_create": "Scaffolding project\u2026",
-        "project_get_context": "Loading project context\u2026",
-        "library_search": "Searching libraries\u2026",
-        "kicad_save_schematic": "Saving in KiCad\u2026",
-        "kicad_reload_schematic": "Reloading KiCad\u2026",
-        "kicad_list_instances": "Detecting KiCad\u2026",
-    }
-
-    # Tools that mutate a ``.kicad_sch`` file.  When dispatched, they are
-    # wrapped in :class:`SchematicEditPipeline` so KiCad is asked to save
-    # before the edit and reload after it.  Only schematic-side tools are
-    # routed through the pipeline today; PCB tools have separate handling.
-    _MUTATING_SCHEMATIC_TOOLS: frozenset = frozenset({
-        "schematic_add_symbol",
-        "schematic_remove_symbol",
-        "schematic_modify_symbol",
-        "schematic_add_wire",
-        "schematic_remove_wire",
-        "schematic_connect_pins",
-        "schematic_add_label",
-        "schematic_add_global_label",
-        "schematic_add_hierarchical_label",
-        "schematic_add_junction",
-        "schematic_add_no_connect",
-        "schematic_add_text",
-        "schematic_remove_text",
-        "schematic_set_property",
-        "schematic_save",
-    })
-
     async def _execute_mcp_tool(
         self, name: str, arguments: Dict[str, Any]
     ) -> tuple[str, bool]:
         """Dispatch a tool call to the in-process MCP server.
-
-        Schematic-mutating tools are wrapped in
-        :class:`~kiassist_utils.ipc_workflow.SchematicEditPipeline` so the
-        KiCad GUI is asked to save before the edit and reload after it.
-        Non-mutating and PCB tools dispatch directly via ``in_process_call``.
 
         Args:
             name: Tool name as registered with FastMCP.
@@ -2062,20 +1970,8 @@ class KiAssistAPI:
             sees a stable, machine-parseable payload.
         """
         try:
-            # Mutating-schematic tools route through the live KiCad
-            # save/edit/reload pipeline when a file path is supplied.
-            file_path = arguments.get("path") if isinstance(arguments, dict) else None
-            if (
-                name in self._MUTATING_SCHEMATIC_TOOLS
-                and isinstance(file_path, str)
-                and file_path.endswith(".kicad_sch")
-            ):
-                from .ipc_workflow import SchematicEditPipeline
-                pipeline = SchematicEditPipeline(file_path)
-                result = await pipeline.run(name, arguments)
-            else:
-                from .mcp_server import in_process_call
-                result = await in_process_call(name, arguments)
+            from .mcp_server import in_process_call
+            result = await in_process_call(name, arguments)
         except Exception as exc:  # noqa: BLE001
             logger.warning("MCP tool %r failed: %s", name, exc, exc_info=True)
             return f"Tool execution error: {exc}", True
@@ -2093,9 +1989,8 @@ class KiAssistAPI:
         except (TypeError, ValueError):
             return str(result), is_error
 
-    # Cap on persisted/streamed reasoning text (append-only; see
-    # _append_thinking).
     _MAX_TOOL_ROUNDS = 20
+    _MAX_HISTORY_TURNS = 40
 
     def start_stream_message(
         self,
@@ -2103,12 +1998,13 @@ class KiAssistAPI:
         model: Optional[str] = None,
         raw_mode: bool = False,
         replace_from_id: Optional[str] = None,
+        selection: Optional[Dict[str, Any]] = None,
     ) -> dict:
         """Start streaming a response in the background.
 
         Returns quickly: the provider is prepared (including starting a
         local model server), the prompt is built and the model is streamed
-        on a worker thread.  Poll :meth:`poll_stream` for progress.
+        on a worker thread.  :attr:`events` tells how it goes.
 
         Only one stream runs at a time; a second call while a stream is
         active returns ``code="busy"`` (use :meth:`steer_stream` to
@@ -2123,6 +2019,8 @@ class KiAssistAPI:
                 that entry and everything after it are deleted.  Used by
                 regenerate / edit / retry so the model never sees the
                 superseded turns.
+            selection: What is selected in KiCad, as in the ``kicad`` event.
+                The model gets it with the message.
 
         Returns:
             ``{"success", "stream_id", "session_id", "user_message_id",
@@ -2150,59 +2048,58 @@ class KiAssistAPI:
         except Exception as exc:
             return {"success": False, "error": f"Stream error: {exc}", **base}
 
-        state = _StreamState(
-            stream_id=uuid.uuid4().hex,
-            session_id="",
-            provider=provider_name,
-            model=effective_model,
-        )
-        with self._stream_lock:
-            active = self._stream
-            if active is not None and not active.done:
+        run = Run(self.events, provider_name, effective_model, user_text=message)
+        run.replaces = replace_from_id
+        meta: Optional[Dict[str, Any]] = None
+        if selection and selection.get("items"):
+            run.selection = kicad_selection.label(selection)
+            meta = {"display_text": message, "selection": run.selection}
+            message = f"{message}\n\n{kicad_selection.note(selection)}"
+        with self.events.lock:
+            if self._run is not None and not self._run.done:
                 return {
                     "success": False,
                     "code": "busy",
                     "error": "A response is already being generated. Stop it first.",
                     **base,
                 }
-            self._stream = state
+            self._run = run
 
         try:
             store = self._get_session_store()
             if not self.current_session_id:
                 self.current_session_id = store.new_session()
-            state.session_id = self.current_session_id
+            run.session_id = self.current_session_id
             if replace_from_id:
-                store.truncate_from(state.session_id, replace_from_id)
-            state.user_entry_id = store.append(
-                state.session_id, AIMessage(role="user", content=message),
+                store.truncate_from(run.session_id, replace_from_id)
+            run.user_entry_id = store.append(
+                run.session_id, AIMessage(role="user", content=message), meta=meta,
             )
         except Exception as exc:
-            with self._stream_lock:
-                state.error = f"Could not save the message: {exc}"
-                state.done = True
-            return {"success": False, "error": state.error, **base}
+            run.error = f"Could not save the message: {exc}"
+            run.finish()
+            return {"success": False, "error": run.error, **base}
 
+        run.started()
         thread = threading.Thread(
             target=self._stream_worker,
-            args=(state, message, raw_mode, provider, store),
+            args=(run, message, raw_mode, provider, store),
             daemon=True,
             name="chat-stream",
         )
-        state.thread = thread
+        run.thread = thread
         thread.start()
         return {
             "success": True,
-            "stream_id": state.stream_id,
-            "session_id": state.session_id,
-            "user_message_id": state.user_entry_id,
-            "log_id": None,
+            "stream_id": run.stream_id,
+            "session_id": run.session_id,
+            "user_message_id": run.user_entry_id,
             **base,
         }
 
     def _stream_worker(
         self,
-        state: _StreamState,
+        run: Run,
         message: str,
         raw_mode: bool,
         provider: Optional[AIProvider],
@@ -2214,23 +2111,21 @@ class KiAssistAPI:
         log_id: Optional[str] = None
         try:
             if provider is None:
-                if state.provider == "gemma4":
+                if run.provider == "gemma4":
                     status = self._local_model_manager.get_server_status()
-                    if not (status.get("running") and status.get("model_id") == state.model):
-                        with self._stream_lock:
-                            state.tool_activity = "Loading local model\u2026"
-                provider = self._get_or_create_provider(state.model if state.model != self.current_model else None)
+                    if not (status.get("running") and status.get("model_id") == run.model):
+                        run.set_activity("Loading the local model")
+                provider = self._get_or_create_provider(run.model if run.model != self.current_model else None)
                 if provider is None:
                     raise RuntimeError("No AI provider configured.")
-                with self._stream_lock:
-                    state.tool_activity = None
-            if state.cancel.is_set():
+                run.set_activity(None)
+            if run.cancel.is_set():
                 return
 
             try:
-                state.context_window = int(provider.get_context_window() or 0)
+                run.context_window = int(provider.get_context_window() or 0)
             except Exception:
-                state.context_window = 0
+                run.context_window = 0
 
             if raw_mode:
                 msgs = [AIMessage(role="user", content=message)]
@@ -2243,16 +2138,17 @@ class KiAssistAPI:
                     use_tools = bool(provider.supports_tool_calling())
                 except Exception:
                     use_tools = False
-                tool_schemas = self._get_mcp_tool_schemas(self._focused_agent) if use_tools else None
-                if not tool_schemas:
-                    use_tools, tool_schemas = False, None
+                tool_schemas = (self._get_tool_list() if use_tools else None) or None
+                use_tools = tool_schemas is not None
 
                 # Budget check: the system prompt + tool schemas must leave
                 # room for the conversation.  Tools are dropped (with a
                 # visible notice) before giving up.
                 overhead_sys = len(system_prompt or "") // 4
-                overhead_tools = sum(len(json.dumps(t)) for t in (tool_schemas or [])) // 4
-                window = state.context_window
+                overhead_tools = sum(
+                    len(json.dumps(t)) for t in visible_tools(tool_schemas or [])
+                ) // 4
+                window = run.context_window
                 if window:
                     if overhead_sys > int(window * 0.85):
                         raise RuntimeError(
@@ -2261,59 +2157,51 @@ class KiAssistAPI:
                             "size in Settings \u2192 Local models, or use a larger model."
                         )
                     if use_tools and overhead_sys + overhead_tools > int(window * 0.6):
+                        needed = overhead_sys + overhead_tools
                         use_tools, tool_schemas, overhead_tools = False, None, 0
-                        with self._stream_lock:
-                            state.tool_history.append({
-                                "name": "tools_disabled",
-                                "label": "Tools disabled for this message",
-                                "arguments": {},
-                                "duration_ms": 0,
-                                "is_error": True,
-                                "content_summary": (
-                                    f"The tool list (~{overhead_sys + overhead_tools:,} tokens with "
-                                    f"the system prompt) does not fit the {window:,}-token context. "
-                                    "Increase the context size in Settings, focus an agent to "
-                                    "narrow the tools, or use a larger model."
-                                ),
-                            })
+                        reason = (
+                            f"The tool list (~{needed:,} tokens with the system prompt) does not fit the "
+                            f"{window:,}-token context. Increase the context size in Settings, or use a "
+                            "larger model."
+                        )
+                        step = run.start_tool("tools_disabled", "Tools are off for this message", {})
+                        run.finish_tool(step, reason, reason, is_error=True)
 
                 ctx_mgr_for_history = self._get_context_window_manager(provider)
                 msgs = self._build_conversation_messages(
-                    store, state.session_id, ctx_mgr=ctx_mgr_for_history,
+                    store, run.session_id, ctx_mgr=ctx_mgr_for_history,
                     reserve_tokens=overhead_sys + overhead_tools,
                 )
 
             log_id = llm_logger.start(
-                provider=state.provider,
-                model=state.model,
+                provider=run.provider,
+                model=run.model,
                 messages=msgs,
                 system_prompt=system_prompt,
                 is_stream=True,
             )
-            with self._stream_lock:
-                state.log_id = log_id
+            run.set_log_id(log_id)
 
             # Cache what the model actually saw for the "context sent" view.
             self._last_system_prompt = system_prompt or ""
-            self._last_tool_names = [t.get("name", "") for t in (tool_schemas or [])]
+            self._last_tool_names = [t["name"] for t in visible_tools(tool_schemas or [], msgs)]
 
             future = asyncio.run_coroutine_threadsafe(
                 self._stream_async(
-                    state, provider, msgs, system_prompt, tool_schemas, use_tools, store,
+                    run, provider, msgs, system_prompt, tool_schemas, use_tools, store,
                 ),
                 self._async_loop,
             )
             final_round_text, last_usage = future.result()
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             logger.warning("Stream failed: %s", exc, exc_info=True)
-            with self._stream_lock:
-                state.error = str(exc)
+            run.error = str(exc)
         finally:
-            self._finalize_stream(state, store, final_round_text, last_usage, log_id)
+            self._finalize_stream(run, store, final_round_text, last_usage, log_id)
 
     async def _stream_async(
         self,
-        state: _StreamState,
+        run: Run,
         provider: AIProvider,
         msgs: List[AIMessage],
         system_prompt: Optional[str],
@@ -2325,9 +2213,9 @@ class KiAssistAPI:
 
         Returns ``(final_round_text, last_usage)``.
         """
-        from .ai.base import AIToolResult
-
         ctx_mgr = self._get_context_window_manager(provider)
+        if ctx_mgr is not None:
+            ctx_mgr.reset()  # sizes from another chat do not apply
         last_usage: Dict[str, int] = {}
         tool_round = 0
         text_this_round = ""
@@ -2335,104 +2223,77 @@ class KiAssistAPI:
             accumulated_tool_calls: List[Any] = []
             text_this_round = ""
             saw_thinking = False
+            stop_reason = ""
+            provider_content: Any = None
             if tool_round:
                 # Keep earlier rounds visible; separate the next round.
-                with self._stream_lock:
-                    if state.buffer and not state.buffer.endswith("\n\n"):
-                        state.buffer += "\n\n"
-            stream = provider.chat_stream(msgs, tools=tool_schemas, system_prompt=system_prompt)
-            async for chunk in _iterate_with_cancel(stream, state.cancel):
+                run.separate_text()
+            tools = tool_schemas
+            if tools and not provider.hides_deferred_tools:
+                tools = visible_tools(tools, msgs)
+            stream = provider.chat_stream(msgs, tools=tools, system_prompt=system_prompt)
+            async for chunk in _iterate_with_cancel(stream, run.cancel):
                 if getattr(chunk, "thinking", ""):
                     saw_thinking = True
-                    with self._stream_lock:
-                        self._append_thinking(state, chunk.thinking)
+                    run.add_thinking(chunk.thinking)
                 if chunk.text:
                     text_this_round += chunk.text
-                    with self._stream_lock:
-                        self._process_stream_chunk(state, chunk.text)
+                    run.add_text(chunk.text)
                 if chunk.tool_calls:
                     accumulated_tool_calls = chunk.tool_calls
+                stop_reason = chunk.stop_reason or stop_reason
+                provider_content = chunk.provider_content or provider_content
                 if chunk.usage:
                     last_usage = chunk.usage
-                    with self._stream_lock:
-                        state.usage = dict(last_usage)
+                    run.set_usage(last_usage)
 
-            if state.cancel.is_set():
+            if run.cancel.is_set():
                 break
 
             if not text_this_round and not accumulated_tool_calls and not saw_thinking:
                 if tool_round == 0:
                     # The provider closed the stream without producing
                     # anything; explain why instead of an empty bubble.
-                    raise RuntimeError(self._diagnose_empty_stream(state.provider))
+                    raise RuntimeError(self._diagnose_empty_stream(run.provider))
                 break  # model finished after tool calls without more text
 
             if not accumulated_tool_calls or not use_tools:
+                if stop_reason in ("max_tokens", "model_context_window_exceeded"):
+                        run.add_text(
+                            "\n\n_The reply reached the model's length limit and is "
+                            "incomplete. Ask me to continue._"
+                        )
                 break
 
             tool_round += 1
             if tool_round > self._MAX_TOOL_ROUNDS:
                 logger.warning("Exceeded max tool rounds (%d); stopping.", self._MAX_TOOL_ROUNDS)
-                with self._stream_lock:
-                    state.buffer += (
-                        f"\n\n_Stopped after {self._MAX_TOOL_ROUNDS} tool rounds. "
-                        "Ask me to continue if the task is not finished._"
-                    )
+                run.add_text(
+                    f"\n\n_Stopped after {self._MAX_TOOL_ROUNDS} tool rounds. "
+                    "Ask me to continue if the task is not finished._"
+                )
                 break
 
             assistant_msg = AIMessage(
                 role="assistant", content=text_this_round, tool_calls=accumulated_tool_calls,
+                provider_content=provider_content,
             )
             msgs.append(assistant_msg)
             try:
-                store.append(state.session_id, assistant_msg)
+                store.append(run.session_id, assistant_msg)
             except Exception as persist_exc:
                 logger.debug("Failed to persist assistant tool-call turn: %s", persist_exc)
 
-            tool_results = []
-            for tc in accumulated_tool_calls:
-                if state.cancel.is_set():
-                    # Answer every call so the history stays well-formed.
-                    tool_results.append(AIToolResult(
-                        tool_call_id=tc.id, content="Cancelled by the user.", is_error=True,
-                    ))
-                    continue
-                activity_label = self._TOOL_ACTIVITY_LABELS.get(tc.name, f"Running {tc.name}\u2026")
-                with self._stream_lock:
-                    state.tool_activity = activity_label
-                logger.info("Dispatching MCP tool: %s(%s)", tc.name, tc.arguments)
-                tool_started = time.time()
-                content, is_error = await self._execute_mcp_tool(tc.name, tc.arguments)
-                tool_duration_ms = int((time.time() - tool_started) * 1000)
-                # Large tool results (e.g. a full schematic dump) are
-                # clipped so they don't blow the context window.
-                if ctx_mgr is not None:
-                    content = ctx_mgr.trim_tool_result(content)
-                tool_results.append(AIToolResult(tool_call_id=tc.id, content=content, is_error=is_error))
-                summary = content if isinstance(content, str) else str(content)
-                if len(summary) > 200:
-                    summary = summary[:200] + "\u2026"
-                with self._stream_lock:
-                    state.tool_history.append({
-                        "name": tc.name,
-                        "label": activity_label,
-                        "arguments": tc.arguments,
-                        "duration_ms": tool_duration_ms,
-                        "is_error": bool(is_error),
-                        "content_summary": summary,
-                    })
-
-            with self._stream_lock:
-                state.tool_activity = None
+            tool_results = await self._run_tool_calls(run, accumulated_tool_calls, ctx_mgr)
 
             tool_msg = AIMessage(role="tool", tool_results=tool_results)
             msgs.append(tool_msg)
             try:
-                store.append(state.session_id, tool_msg)
+                store.append(run.session_id, tool_msg)
             except Exception as persist_exc:
                 logger.debug("Failed to persist tool-result turn: %s", persist_exc)
 
-            if state.cancel.is_set():
+            if run.cancel.is_set():
                 break
 
             # Record token usage and summarise older history when the
@@ -2442,16 +2303,269 @@ class KiAssistAPI:
                     ctx_mgr.track_usage(last_usage)
                 if ctx_mgr.is_near_limit():
                     try:
-                        msgs = ctx_mgr.maybe_summarize(msgs, provider, system_prompt)
-                        msgs = _sanitize_tool_pairs(msgs)
+                        run.set_activity("Summarising earlier messages")
+                        # Waits for the model, so it must not hold up the loop.
+                        msgs = _sanitize_tool_pairs(
+                            await asyncio.to_thread(ctx_mgr.maybe_summarize, msgs, provider)
+                        )
                     except Exception as sum_exc:
-                        logger.debug("Auto-summarise failed: %s", sum_exc)
+                        logger.warning("Auto-summarise failed: %s", sum_exc)
+                    finally:
+                        run.set_activity(None)
 
         return text_this_round, last_usage
 
+    # ------------------------------------------------------------------
+    # Tool calls: checks, approval and execution
+    # ------------------------------------------------------------------
+
+    async def _run_tool_calls(
+        self,
+        run: Run,
+        calls: List[AIToolCall],
+        ctx_mgr: Optional["ContextWindowManager"],
+    ) -> List[AIToolResult]:
+        """Check, approve and run one round of tool calls.
+
+        Every call gets exactly one result, whatever happens, so that the
+        history stays well-formed.
+        """
+        refused = await self._check_tool_calls(run, calls)
+        results: List[AIToolResult] = []
+        for tc in calls:
+            label = tool_texts.running(tc.name)
+            step = run.start_tool(tc.name, label, tc.arguments)
+            started = time.monotonic()
+            loaded: List[str] = []
+            if tc.id in refused:
+                content, is_error = refused[tc.id], True
+            elif run.cancel.is_set():
+                content, is_error = "Cancelled by the user.", True
+            else:
+                run.set_activity(label)
+                logger.info("Dispatching tool: %s", tc.name)
+                if tc.name in (LOAD_TOOLS_NAME, LOAD_SKILL_NAME):
+                    content, is_error, loaded = answer_chat_tool(tc.name, tc.arguments)
+                else:
+                    content, is_error = await self._run_tool(tc, run.cancel, ctx_mgr)
+            results.append(AIToolResult(
+                tool_call_id=tc.id, content=content, is_error=is_error, tool_names=loaded,
+            ))
+            run.finish_tool(
+                step, content, tool_texts.outcome(tc.name, content, is_error), is_error,
+                int((time.monotonic() - started) * 1000),
+            )
+        run.set_activity(None)
+        return results
+
+    async def _run_tool(
+        self,
+        call: AIToolCall,
+        cancel: threading.Event,
+        ctx_mgr: Optional["ContextWindowManager"],
+    ) -> tuple[str, bool]:
+        """Run one approved call; returns text that fits the context."""
+        if call.name == PAGE_TOOL_NAME:
+            if ctx_mgr is None:
+                return "There are no further pages.", True
+            try:
+                page = ctx_mgr.pager.page(
+                    str(call.arguments.get("result_id", "")),
+                    str(call.arguments.get("path", "")),
+                    int(call.arguments.get("offset") or 0),
+                )
+            except (TypeError, ValueError) as exc:
+                return f"Invalid page request: {exc}", True
+            return json.dumps(page, ensure_ascii=False, default=str), page["status"] == "error"
+        access = review(call.name, call.arguments).access
+        content, is_error = await self._tool_runner.run(
+            self._execute_mcp_tool, call.name, call.arguments, access, cancel,
+        )
+        if ctx_mgr is not None:
+            content = ctx_mgr.fit_tool_result(content)
+        return content, is_error
+
+    def _write_roots(self) -> List[Path]:
+        """Folders and files that tools may change."""
+        roots: List[Path] = []
+        if self._current_project_path:
+            roots.append(project_folder(self._current_project_path))
+        # Libraries the user picked in the importer, by path or by nickname.
+        config = self._get_config()
+        for key, lib_type in (
+            (self._CFG_LAST_SYM_LIB, "sym"),
+            (self._CFG_LAST_FP_LIB, "fp"),
+            (self._CFG_LAST_MODELS_DIR, ""),
+        ):
+            value = config.get(key)
+            if not isinstance(value, str) or not value:
+                continue
+            if lib_type and not Path(value).is_absolute():
+                value = self.importer_resolve_library_path(value, lib_type).get("path") or ""
+            if value and Path(value).is_absolute():
+                roots.append(Path(value))
+        return roots
+
+    async def _check_tool_calls(
+        self, run: Run, calls: List[AIToolCall]
+    ) -> Dict[str, str]:
+        """Return the calls that must not run, with the reason for the model.
+
+        Asks the user once for all changes of the round.
+        """
+        refused: Dict[str, str] = {}
+        to_ask: List[tuple[AIToolCall, CallReview]] = []
+        roots = self._write_roots()
+        for tc in calls:
+            if tc.parse_error:
+                refused[tc.id] = tc.parse_error
+                continue
+            if tc.name in CHAT_TOOLS:
+                continue
+            call = review(tc.name, tc.arguments)
+            if problem := path_problem(call, roots):
+                refused[tc.id] = problem
+            elif call.access is not Access.READ and (
+                call.always_ask or run.session_id not in self._edits_allowed
+            ):
+                to_ask.append((tc, call))
+        if to_ask and not run.cancel.is_set():
+            decision = await self._ask_for_approval(run, to_ask)
+            if decision == "deny" and not run.cancel.is_set():
+                for tc, _call in to_ask:
+                    refused[tc.id] = tool_texts.DECLINED
+        return refused
+
+    async def _ask_for_approval(
+        self, run: Run, calls: List[tuple[AIToolCall, CallReview]]
+    ) -> str:
+        """Show the changes in the chat and wait for the user's answer."""
+        approval = {
+            "id": uuid.uuid4().hex,
+            "changes": [
+                {
+                    "tool": tc.name,
+                    "summary": call.summary,
+                    "access": call.access.value,
+                    "paths": list(call.paths),
+                    "arguments": tc.arguments,
+                    # The pictures come from get_draft(), once.
+                    "draft": call.draft.to_dict() if call.draft else None,
+                }
+                for tc, call in calls
+            ],
+            # "Allow edits for this chat" is no use for changes that always ask.
+            "can_allow_edits": any(not call.always_ask for _tc, call in calls),
+        }
+        run.set_activity(None)
+        run.ask(approval)
+        while not run.cancel.is_set():
+            if decision := await asyncio.to_thread(run.wait_for_answer, 0.2):
+                return decision
+        return "deny"
+
+    def respond_to_approval(
+        self, stream_id: str, approval_id: str, decision: str
+    ) -> Dict[str, Any]:
+        """Answer the changes that a run waits for.
+
+        Args:
+            stream_id:   The stream that asked.
+            approval_id: ``id`` of the approval.
+            decision:    ``"allow"`` for these changes, ``"allow_edits"`` to
+                         also allow later edits in this chat without asking
+                         (deleting still asks), or ``"deny"``.
+        """
+        if decision not in ("allow", "allow_edits", "deny"):
+            return {"success": False, "error": f"Unknown decision: {decision}"}
+        with self.events.lock:
+            run = self._run
+            approval = run.approval if run is not None and run.stream_id == stream_id else None
+            if approval is None or approval["id"] != approval_id:
+                return {"success": False, "error": "This request is no longer waiting for an answer."}
+            if decision != "deny":
+                try:
+                    for change in approval["changes"]:
+                        if change["draft"] and change["draft"]["draft_id"] != change["arguments"]["draft_id"]:
+                            drafts.replace(change["arguments"]["draft_id"], change["draft"]["draft_id"])
+                except KiCadError as exc:
+                    return {"success": False, "error": str(exc)}
+            run.answer(approval_id, decision)
+            if decision == "allow_edits":
+                self._allow_edits(run.session_id, True)
+        return {"success": True}
+
+    def skip_changes(
+        self, stream_id: str, approval_id: str, draft_id: str, skip: List[int]
+    ) -> Dict[str, Any]:
+        """Leave single changes out of a draft that waits for approval.
+
+        The draft is worked out again without them, and the question then shows
+        that one.
+
+        Args:
+            stream_id, approval_id: The question.
+            draft_id: The draft as the assistant made it (``arguments``).
+            skip:     Numbers of the changes to leave out, from 0; ``[]`` for none.
+        """
+        run = self._run
+        approval = run.approval if run is not None and run.stream_id == stream_id else None
+        gone = {"success": False, "error": "This request is no longer waiting for an answer."}
+        if approval is None or approval["id"] != approval_id:
+            return gone
+        try:
+            original = drafts.get(draft_id)
+            chosen = drafts.without(draft_id, skip) if skip else original
+        except KiCadError as exc:
+            return {"success": False, "error": str(exc)}
+        changes = [
+            {**change, "draft": chosen.to_dict(), "all_changes": original.sentences, "skipped": sorted(set(skip))}
+            if change["draft"] and change["arguments"].get("draft_id") == draft_id else change
+            for change in approval["changes"]
+        ]
+        return {"success": True} if run.update_approval({**approval, "changes": changes}) else gone
+
+    def get_draft_before(self, draft_id: str) -> Dict[str, Any]:
+        """Return pictures of the design without the changes of a draft."""
+        try:
+            return {"success": True, "pictures": [picture.to_dict() for picture in drafts.before_pictures(draft_id)]}
+        except KiCadError as exc:
+            return {"success": False, "error": str(exc)}
+
+    def get_draft(self, draft_id: str) -> Dict[str, Any]:
+        """Return a draft, with pictures that have its changes marked."""
+        try:
+            return {"success": True, "draft": drafts.get(draft_id).to_dict(pictures=True)}
+        except KiCadError as exc:
+            return {"success": False, "error": str(exc)}
+
+    def undo_draft(self, draft_id: str) -> Dict[str, Any]:
+        """Take a change back that the user allowed before."""
+        try:
+            result = drafts.undo(draft_id)
+            self.events.publish("draft", draft_id=draft_id)
+            return {"success": True, **result}
+        except KiCadError as exc:
+            return {"success": False, "error": str(exc)}
+
+    def set_edits_allowed(self, allowed: bool) -> Dict[str, Any]:
+        """Allow or stop allowing edits without asking in the current chat."""
+        session = self.current_session_id
+        if session:
+            self._allow_edits(session, allowed)
+        return {"success": True, "edits_allowed": session in self._edits_allowed}
+
+    def _allow_edits(self, session_id: str, allowed: bool) -> None:
+        with self.events.lock:
+            if allowed:
+                self._edits_allowed.add(session_id)
+            else:
+                self._edits_allowed.discard(session_id)
+            self.events.publish("edits_allowed", session_id=session_id, allowed=allowed)
+
     def _finalize_stream(
         self,
-        state: _StreamState,
+        run: Run,
         store: "ConversationStore",
         final_round_text: str,
         last_usage: Dict[str, int],
@@ -2462,26 +2576,22 @@ class KiAssistAPI:
         This is the *only* place a stream's reply is saved, so cancelling
         or steering can never store it twice.
         """
-        with self._stream_lock:
-            state.tool_activity = None
-            display_text = state.buffer
-            thinking = state.thinking
-            tool_history = list(state.tool_history)
-            error = state.error
-            cancelled = state.cancel.is_set()
-            usage = dict(state.usage)
+        display_text = run.text
+        error = run.error
+        cancelled = run.cancel.is_set()
 
         meta: Dict[str, Any] = {
-            "provider": state.provider,
-            "model": state.model,
+            "provider": run.provider,
+            "model": run.model,
             "log_id": log_id,
         }
-        if usage:
-            meta["usage"] = usage
-        if thinking:
-            meta["thinking"] = thinking
-        if tool_history:
-            meta["tool_history"] = tool_history
+        if run.usage:
+            meta["usage"] = run.usage
+        if run.thinking:
+            meta["thinking"] = run.thinking
+        if run.tool_history:
+            meta["tool_history"] = run.tool_history
+            meta["parts"] = run.parts
         if display_text.strip() != (final_round_text or "").strip():
             meta["display_text"] = display_text
         if cancelled:
@@ -2491,28 +2601,25 @@ class KiAssistAPI:
 
         entry_id: Optional[str] = None
         try:
-            if (final_round_text or display_text).strip() or tool_history:
+            if (final_round_text or display_text).strip() or run.tool_history:
                 content = final_round_text if final_round_text.strip() else ""
-                if not content and not tool_history:
+                if not content and not run.tool_history:
                     content = display_text
                 entry_id = store.append(
-                    state.session_id,
+                    run.session_id,
                     AIMessage(role="assistant", content=content),
                     token_count=usage_to_tokens(last_usage) if last_usage else 0,
                     meta=meta,
                 )
             elif error:
                 entry_id = store.append(
-                    state.session_id, AIMessage(role="assistant", content=""),
+                    run.session_id, AIMessage(role="assistant", content=""),
                     meta=meta, ui_only=True,
                 )
         except Exception as persist_exc:
             logger.warning("Failed to persist assistant response: %s", persist_exc)
 
-        with self._stream_lock:
-            state.assistant_entry_id = entry_id
-            state.cancelled = cancelled
-            state.done = True  # written last: pollers see a complete snapshot
+        run.finish(entry_id)
 
         if log_id:
             llm_logger.finish(
@@ -2536,8 +2643,8 @@ class KiAssistAPI:
         except Exception:
             tail = ""
         hint = (
-            "\n\nTry a larger context size in Settings \u2192 Local models, focus an "
-            "agent to reduce the tool list, or turn off tools for local models."
+            "\n\nTry a larger context size in Settings \u2192 Local models, or turn "
+            "off tools for local models."
         )
         if "exceed" in tail and "context" in tail:
             return (
@@ -2548,112 +2655,13 @@ class KiAssistAPI:
             return base + hint + "\n\nServer log (tail):\n" + tail
         return base + hint
 
-    def _append_thinking(self, state: _StreamState, text: str) -> None:
-        """Append reasoning text, append-only, capped at the max size.
-
-        Must be called while holding ``_stream_lock``.
-        """
-        limit = self._STREAM_THINKING_MAX_CHARS
-        if len(state.thinking) >= limit:
-            return
-        room = limit - len(state.thinking)
-        if len(text) > room:
-            state.thinking += text[:room] + "\n[\u2026reasoning truncated\u2026]"
-        else:
-            state.thinking += text
-
-    def _process_stream_chunk(self, state: _StreamState, text: str) -> None:
-        """Route stream text into the answer or the reasoning buffer.
-
-        Content between ``<think>`` / ``</think>`` tags (emitted inline by
-        some local models) goes to the reasoning buffer.  Must be called
-        while holding ``_stream_lock``.
-        """
-        remaining = text
-        while remaining:
-            if state.in_thinking:
-                end_idx = remaining.find("</think>")
-                if end_idx == -1:
-                    self._append_thinking(state, remaining)
-                    remaining = ""
-                else:
-                    self._append_thinking(state, remaining[:end_idx])
-                    state.in_thinking = False
-                    remaining = remaining[end_idx + len("</think>"):]
-            else:
-                start_idx = remaining.find("<think>")
-                if start_idx == -1:
-                    state.buffer += remaining
-                    remaining = ""
-                else:
-                    if start_idx > 0:
-                        state.buffer += remaining[:start_idx]
-                    state.in_thinking = True
-                    remaining = remaining[start_idx + len("<think>"):]
-
-    def poll_stream(
-        self,
-        stream_id: Optional[str] = None,
-        text_from: int = 0,
-        thinking_from: int = 0,
-    ) -> dict:
-        """Return a snapshot of the latest stream (or *stream_id*).
-
-        Text and reasoning buffers are append-only, so callers may pass the
-        lengths they already hold (*text_from*, *thinking_from*) and receive
-        only the new part; ``text_len`` / ``thinking_len`` give the totals.
-
-        Keys: ``stream_id``, ``text``, ``thinking``, ``text_len``,
-        ``thinking_len``, ``done``, ``cancelled``, ``error``,
-        ``tool_activity``, ``tool_history``, ``log_id``, ``provider``,
-        ``model``, ``usage``, ``context_window``, ``user_message_id`` and
-        ``assistant_message_id``.
-        """
-        with self._stream_lock:
-            st = self._stream
-            if st is None or (stream_id and st.stream_id != stream_id):
-                return {
-                    "success": st is None or not stream_id,
-                    "error": "Unknown stream." if stream_id else None,
-                    "stream_id": None, "text": "", "thinking": "", "text_len": 0,
-                    "thinking_len": 0, "done": True, "cancelled": False,
-                    "tool_history": [], "usage": {},
-                }
-            text_from = max(0, min(int(text_from or 0), len(st.buffer)))
-            thinking_from = max(0, min(int(thinking_from or 0), len(st.thinking)))
-            result: Dict[str, Any] = {
-                "success": True,
-                "stream_id": st.stream_id,
-                "text": st.buffer[text_from:],
-                "text_from": text_from,
-                "text_len": len(st.buffer),
-                "thinking": st.thinking[thinking_from:],
-                "thinking_from": thinking_from,
-                "thinking_len": len(st.thinking),
-                "done": st.done,
-                "cancelled": st.cancelled,
-                "error": st.error,
-                "tool_history": list(st.tool_history),
-                "log_id": st.log_id,
-                "provider": st.provider,
-                "model": st.model,
-                "usage": dict(st.usage),
-                "context_window": st.context_window,
-                "session_id": st.session_id,
-                "user_message_id": st.user_entry_id,
-                "assistant_message_id": st.assistant_entry_id,
-            }
-            if st.tool_activity:
-                result["tool_activity"] = st.tool_activity
-            return result
-
     def cancel_stream(self, stream_id: Optional[str] = None) -> dict:
         """Stop the active stream; its partial reply is kept."""
-        with self._stream_lock:
-            st = self._stream
-            if st is None or st.done or (stream_id and st.stream_id != stream_id):
+        with self.events.lock:
+            run = self._run
+            if run is None or run.done or (stream_id and run.stream_id != stream_id):
                 return {"success": True, "message": "No active stream."}
-            st.cancel.set()
+            run.cancel.set()
         return {"success": True}
 
     # ------------------------------------------------------------------
@@ -2763,8 +2771,7 @@ class KiAssistAPI:
 
         # Tool schemas that would be exposed.
         try:
-            schemas = self._get_mcp_tool_schemas(self._focused_agent)
-            tool_names = [s.get("name", "") for s in schemas]
+            tool_names = [tool["name"] for tool in visible_tools(self._get_tool_list())]
         except Exception:
             tool_names = []
 
@@ -2790,8 +2797,7 @@ class KiAssistAPI:
         * ``openai``  — uses the OpenAI HTTP API (``GET /v1/models``).
         * ``local``   — delegates to :meth:`get_local_models`.
         * ``gemma4``  — returns the locally downloaded variants.
-        * ``claude``  — Anthropic does not expose a list endpoint;
-          returns the static registry with a note.
+        * ``claude``  — uses the Anthropic Models API.
 
         Returns:
             Dict with ``models`` (list of ``{id, name}``) or an ``error``
@@ -2875,21 +2881,22 @@ class KiAssistAPI:
                 self._fetched_models["openai"] = openai_models
                 return {"success": True, "models": openai_models}
             if provider == "claude":
-                # Anthropic exposes no public list endpoint as of writing.
-                info = next(p for p in _PROVIDER_REGISTRY if p["id"] == "claude")
-                return {
-                    "success": True,
-                    "models": list(info.get("models", [])),
-                    "warning": (
-                        "Anthropic does not provide a public model list "
-                        "endpoint; showing the built-in registry."
-                    ),
-                }
+                api_key = self.api_key_store.get_api_key("claude")
+                if not api_key:
+                    return {"success": False, "error": "No API key configured for Claude."}
+                from .ai.claude import list_models, resolve_model
+                registry = next(p for p in _PROVIDER_REGISTRY if p["id"] == "claude")
+                shortcuts = {resolve_model(m["id"]) for m in registry["models"]}
+                fetched = [m for m in list_models(api_key) if m["id"] not in shortcuts]
+                self._fetched_models["claude"] = fetched
+                return {"success": True, "models": [*registry["models"], *fetched]}
             return {"success": False, "error": f"Unsupported provider: {provider}"}
         except Exception as exc:
             return {"success": False, "error": str(exc)}
 
-    def steer_stream(self, message: str, model: Optional[str] = None) -> dict:
+    def steer_stream(
+        self, message: str, model: Optional[str] = None, selection: Optional[Dict[str, Any]] = None,
+    ) -> dict:
         """Interrupt the active stream and continue with an extra user message.
 
         The running stream is cancelled and joined; it saves its own partial
@@ -2899,33 +2906,27 @@ class KiAssistAPI:
             The :meth:`start_stream_message` result, or an error dict.
         """
         try:
-            with self._stream_lock:
-                st = self._stream
-            if st is not None and not st.done:
-                st.cancel.set()
-                if st.thread is not None:
-                    st.thread.join(timeout=20)
-                with self._stream_lock:
-                    still_running = not st.done
-                if still_running:
+            run = self._run
+            if run is not None and not run.done:
+                run.cancel.set()
+                if run.thread is not None:
+                    run.thread.join(timeout=20)
+                if not run.done:
                     return {
                         "success": False,
                         "error": "The current response is still stopping; try again in a moment.",
                     }
-            return self.start_stream_message(message, model)
+            return self.start_stream_message(message, model, selection=selection)
         except Exception as exc:
             return {"success": False, "error": f"Steer error: {exc}"}
 
     def new_chat_session(self) -> dict:
-        """Start a new chat session, discarding the current session ID.
-
-        The next ``send_message`` / ``start_stream_message`` call will
-        automatically create a fresh session in the conversation store.
+        """Start an empty chat.  The previous one stays in the history.
 
         Returns:
             Dictionary with ``success`` status and the new session ID.
         """
-        self.current_session_id = None
+        self._show_session(self._get_session_store().new_session())
         # Clear the prompt cache so the next message rebuilds context.  The
         # project context caches stay: they describe the project, not the
         # conversation, and nothing would rebuild them automatically.
@@ -2973,29 +2974,13 @@ class KiAssistAPI:
             self._requirements_manager = None
             # Start a new session for the new project
             self.current_session_id = None
+            self.events.publish("project", path=new_path)
             # Rebuild library index with new project dir
-            project_dir = str(Path(new_path).parent) if new_path else None
-            self._library_index.set_project_dir(project_dir)
+            self._library_index.set_project_dir(self._project_dir)
             self._start_library_index(rebuild=True)
 
-            # Phase 4 — auto-build the tiny project header *and* lazily
-            # warm the raw-context cache (with disk persistence keyed by
-            # file mtimes).  The header is cheap (~milliseconds) so we
-            # build it synchronously; the heavier raw-context build runs
-            # in the background.
-            try:
-                self._project_header_cache = self._build_project_header(new_path)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("Failed to build project header: %s", exc)
-
-            try:
-                threading.Thread(
-                    target=self._warm_raw_context_cache,
-                    args=(new_path,),
-                    daemon=True,
-                ).start()
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("Failed to warm raw context cache: %s", exc)
+            self._project_signature = None
+            self._refresh_project_context()
             return {"success": True, "changed": True}
         except Exception as exc:
             return {"success": False, "error": str(exc)}
@@ -3003,6 +2988,30 @@ class KiAssistAPI:
     # ------------------------------------------------------------------
     # Project context helpers (Phase 4 — two-tier strategy)
     # ------------------------------------------------------------------
+
+    def _refresh_project_context(self) -> None:
+        """Rebuild the project context if the project's files have changed.
+
+        Covers changes made by KiAssist and by the user in KiCad alike.  The
+        header is cheap, so it is built at once; the raw context is rebuilt in
+        the background and kept on disk.
+        """
+        project_path = self._current_project_path
+        if not project_path:
+            return
+        try:
+            signature = project_signature(project_path)
+            if signature == self._project_signature:
+                return
+            self._project_signature = signature
+            self._raw_context_cache = None
+            self._synthesized_context_cache = None
+            self._project_header_cache = self._build_project_header(project_path)
+            threading.Thread(
+                target=self._warm_raw_context_cache, args=(project_path,), daemon=True,
+            ).start()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not refresh the project context: %s", exc)
 
     @staticmethod
     def _build_project_header(project_path: str) -> str:
@@ -3035,7 +3044,7 @@ class KiAssistAPI:
             for sch_path in schematics:
                 try:
                     from .kicad_parser.schematic import Schematic
-                    sch = Schematic.load(sch_path)
+                    sch = Schematic.load(current_file(sch_path))
                     bom_size += len(sch.symbols)
                 except Exception:  # noqa: BLE001
                     pass
@@ -3068,28 +3077,6 @@ class KiAssistAPI:
 
         return "\n".join(lines)
 
-    @staticmethod
-    def _project_mtime_signature(project_path: str) -> str:
-        """Return a deterministic signature of all project file mtimes.
-
-        Used as the cache key for the on-disk raw-context cache so the
-        cache is invalidated whenever any tracked file changes.
-        """
-        p = Path(project_path)
-        project_dir = p.parent if p.is_file() else p
-        parts: List[str] = []
-        for pattern in ("*.kicad_pro", "*.kicad_sch", "*.kicad_pcb",
-                        "*.kicad_dru"):
-            for f in sorted(project_dir.rglob(pattern)):
-                try:
-                    parts.append(f"{f.relative_to(project_dir)}:{f.stat().st_mtime_ns}")
-                except (OSError, ValueError):
-                    continue
-        import hashlib as _hashlib
-        return _hashlib.sha256(
-            "\n".join(parts).encode("utf-8")
-        ).hexdigest()
-
     def _warm_raw_context_cache(self, project_path: str) -> None:
         """Background helper: build (or load) the raw project context.
 
@@ -3103,7 +3090,7 @@ class KiAssistAPI:
             project_dir = p.parent if p.is_file() else p
             cache_dir = project_dir / ".kiassist"
             cache_file = cache_dir / "context.json"
-            sig = self._project_mtime_signature(project_path)
+            sig = project_signature(project_path)
 
             # Load disk cache when signature matches.
             if cache_file.is_file():
@@ -3330,14 +3317,6 @@ class KiAssistAPI:
         except Exception as e:
             return {"success": False, "error": str(e)}
     
-    def get_open_project_paths(self) -> List[str]:
-        """Get list of project paths from currently open KiCad instances.
-        
-        Returns:
-            List of project paths that are currently open in KiCad
-        """
-        return get_open_project_paths()
-    
     def get_projects_list(self) -> Dict[str, Any]:
         """Get combined list of open and recent projects.
         
@@ -3428,11 +3407,7 @@ class KiAssistAPI:
             self._context_lifecycle["raw_context"] = raw_ctx
 
             # 2. Check for existing requirements.md
-            project_dir = (
-                Path(self._current_project_path).parent
-                if Path(self._current_project_path).is_file()
-                else Path(self._current_project_path)
-            )
+            project_dir = project_folder(self._current_project_path)
             req_path = project_dir / "requirements.md"
             existing_req = ""
             if req_path.is_file():
@@ -3540,11 +3515,7 @@ class KiAssistAPI:
                     "error": "No AI provider configured.",
                 }
 
-            project_dir = (
-                Path(self._current_project_path).parent
-                if Path(self._current_project_path).is_file()
-                else Path(self._current_project_path)
-            )
+            project_dir = project_folder(self._current_project_path)
             existing_req = ""
             req_path = project_dir / "requirements.md"
             if req_path.is_file():
@@ -3744,11 +3715,7 @@ class KiAssistAPI:
                 # Refinement failed or returned nothing — fall through to
                 # full LLM question generation with raw context.
                 logger.info("[ContextLifecycle] No refined questions — falling back to full generation")
-                project_dir = (
-                    Path(self._current_project_path).parent
-                    if Path(self._current_project_path).is_file()
-                    else Path(self._current_project_path)
-                )
+                project_dir = project_folder(self._current_project_path)
                 existing_req = ""
                 req_path = project_dir / "requirements.md"
                 if req_path.is_file():
@@ -3865,11 +3832,7 @@ class KiAssistAPI:
 
         # Persist requirements.md if generated
         if lc["requirements"]:
-            project_dir = (
-                Path(self._current_project_path).parent
-                if Path(self._current_project_path).is_file()
-                else Path(self._current_project_path)
-            )
+            project_dir = project_folder(self._current_project_path)
             try:
                 save_requirements_file(str(project_dir), lc["requirements"])
             except Exception as exc:
@@ -4110,36 +4073,6 @@ class KiAssistAPI:
         except Exception as exc:
             logger.error("web_search_components failed: %s", exc, exc_info=True)
             return {"success": False, "error": str(exc)}
-
-    # Schematic API methods
-
-    def inject_schematic_test_note(self, project_path: str) -> Dict[str, Any]:
-        """Inject a test note into the schematic for a KiCad project.
-        
-        If a schematic exists, it will be loaded, modified, and saved.
-        If no schematic exists, a new one will be created with the project name.
-        
-        Args:
-            project_path: Path to the .kicad_pro project file
-            
-        Returns:
-            Dictionary with success status and details
-        """
-        if not project_path:
-            return {
-                "success": False,
-                "error": "No project is open. Please open a KiCad project first."
-            }
-        
-        return inject_test_note(project_path)
-    
-    def is_schematic_api_available(self) -> bool:
-        """Check if the KiCad schematic API is available.
-
-        Returns:
-            True if the schematic API is available, False otherwise.
-        """
-        return is_schematic_api_available()
 
     # ------------------------------------------------------------------
     # Symbol / Footprint Importer
@@ -4427,6 +4360,7 @@ class KiAssistAPI:
         """
         try:
             import re, base64
+            from .kicad_parser.footprint import bare_footprint
             from .kicad_parser.library import _default_env
             disc = self._library_index.get_discovery()
             lib_path = disc.resolve_footprint_library(library_name)
@@ -4435,7 +4369,7 @@ class KiAssistAPI:
             mod_file = Path(lib_path) / f"{footprint_name}.kicad_mod"
             if not mod_file.exists():
                 return {"success": False, "error": f"Footprint '{footprint_name}' not found in '{library_name}'"}
-            sexpr = mod_file.read_text(encoding="utf-8")
+            sexpr = bare_footprint(mod_file.read_text(encoding="utf-8"))
 
             # --- Resolve 3-D model (STEP file) if referenced ---
             step_data = None
@@ -4445,8 +4379,8 @@ class KiAssistAPI:
                 model_path_raw = model_match.group(1)
                 # Expand ${VAR} using KiCad env variables
                 env = _default_env()
-                if self._current_project_path:
-                    env = {**env, "KIPRJMOD": str(Path(self._current_project_path).parent)}
+                if self._project_dir:
+                    env = {**env, "KIPRJMOD": self._project_dir}
                 resolved = model_path_raw
                 for var, val in env.items():
                     resolved = resolved.replace(f"${{{var}}}", val)
@@ -4661,9 +4595,7 @@ class KiAssistAPI:
         """
         try:
             from .importer import import_from_symbol_lib, commit_import
-            project_dir = None
-            if self._current_project_path:
-                project_dir = str(Path(self._current_project_path).parent)
+            project_dir = self._project_dir
             result = import_from_symbol_lib(symbol_name, library_name, project_dir=project_dir)
             if not result.success:
                 return {"success": False, "error": result.error, "warnings": []}
@@ -4708,9 +4640,7 @@ class KiAssistAPI:
         """
         try:
             from .importer.kicad_lib_importer import add_variant
-            project_dir = None
-            if self._current_project_path:
-                project_dir = str(Path(self._current_project_path).parent)
+            project_dir = self._project_dir
             return add_variant(
                 template_library=template_library,
                 template_symbol=template_symbol,
@@ -4747,9 +4677,7 @@ class KiAssistAPI:
         try:
             from .importer.variant_importer import quick_variant_import
 
-            project_dir = None
-            if self._current_project_path:
-                project_dir = str(Path(self._current_project_path).parent)
+            project_dir = self._project_dir
 
             def _push(msg: str) -> None:
                 self._import_progress = msg
@@ -4812,9 +4740,7 @@ class KiAssistAPI:
         try:
             from .importer.variant_importer import variant_import_by_part
 
-            project_dir = None
-            if self._current_project_path:
-                project_dir = str(Path(self._current_project_path).parent)
+            project_dir = self._project_dir
 
             def _push(msg: str) -> None:
                 self._import_progress = msg
@@ -5592,7 +5518,7 @@ class KiAssistAPI:
                 entries = disc.list_symbol_libraries()
             for entry in entries:
                 if entry.nickname == nickname:
-                    project_dir = str(Path(self._current_project_path).parent) if self._current_project_path else None
+                    project_dir = self._project_dir
                     env = {"KIPRJMOD": project_dir} if project_dir else None
                     resolved = entry.resolved_path(env=env)
                     return {
@@ -5643,9 +5569,7 @@ class KiAssistAPI:
             from .kicad_parser.symbol_lib import SymbolLibrary
             from .importer.library_writer import _safe_sym_name
 
-            project_dir = None
-            if self._current_project_path:
-                project_dir = str(Path(self._current_project_path).parent)
+            project_dir = self._project_dir
             disc = self._library_index.get_discovery()
             env = {"KIPRJMOD": project_dir} if project_dir else None
 
@@ -5729,6 +5653,7 @@ class KiAssistAPI:
         skip_footprint: bool = False,
         skip_model: bool = False,
         save_as_default: bool = True,
+        allow_pin_mismatch: bool = False,
     ) -> Dict[str, Any]:
         """Save an imported component to symbol and footprint libraries.
 
@@ -5752,11 +5677,15 @@ class KiAssistAPI:
             skip_footprint: If True, do not write the footprint at all (ignore).
             skip_model: If True, do not copy the 3D model at all (ignore).
             save_as_default: Persist these library selections for next time.
+            allow_pin_mismatch: Save even though the symbol has pins that the
+                footprint has no pad for.
 
         Returns:
             Dict with ``success``, ``warnings``, ``symbol_name``,
             ``symbol_path``, ``footprint_path``, ``model_paths``,
-            ``footprint_ref`` (lib:name for linking).
+            ``footprint_ref`` (lib:name for linking).  Nothing is written when
+            the symbol and footprint do not match; the result then has
+            ``code="pin_mismatch"``.
         """
         try:
             from .importer.models import ImportedComponent, FieldSet, ImportMethod
@@ -5769,9 +5698,7 @@ class KiAssistAPI:
             warnings: list[str] = []
 
             # Resolve library paths from nicknames
-            project_dir = None
-            if self._current_project_path:
-                project_dir = str(Path(self._current_project_path).parent)
+            project_dir = self._project_dir
 
             disc = self._library_index.get_discovery()
             env = {"KIPRJMOD": project_dir} if project_dir else None
@@ -5839,6 +5766,29 @@ class KiAssistAPI:
                 source_info=cd.get("source_info", ""),
             )
 
+            # A symbol wired to another part's footprint gives a board that is
+            # wrong without any check noticing, so compare them before writing.
+            footprint_text = "" if skip_footprint else comp.footprint_sexpr
+            if not footprint_text and ":" in comp.fields.footprint:
+                lib_name, fp_name = comp.fields.footprint.split(":", 1)
+                existing = self.importer_get_footprint_sexpr(lib_name, fp_name)
+                footprint_text = existing.get("sexpr", "")
+            if comp.symbol_sexpr and footprint_text and not skip_symbol:
+                from .importer.pin_pads import check_pins_and_pads
+                match = check_pins_and_pads(comp.symbol_sexpr, footprint_text)
+                if match is not None:
+                    if not match.matches and not allow_pin_mismatch:
+                        return {
+                            "success": False,
+                            "code": "pin_mismatch",
+                            "error": match.error(),
+                            "pins_without_pad": list(match.pins_without_pad),
+                            "pads_without_pin": list(match.pads_without_pin),
+                            "warnings": [],
+                        }
+                    if note := match.error() or match.warning():
+                        warnings.append(note)
+
             # Handle 3D model files from step_data
             import tempfile
             model_tmp_dir = None
@@ -5892,9 +5842,14 @@ class KiAssistAPI:
                         # Update the component fields to link footprint
                         comp.fields.footprint = fp_ref
                     else:
-                        warnings.append(f"Footprint write failed: {fp_file_path}")
+                        raise RuntimeError(fp_file_path)
                 except Exception as exc:
-                    warnings.append(f"Footprint write error: {exc}")
+                    # Without its footprint the symbol would point nowhere.
+                    return {
+                        "success": False,
+                        "error": f"The footprint could not be saved, so the symbol was not saved either: {exc}",
+                        "warnings": warnings,
+                    }
 
             # Write symbol (with updated footprint link)
             eff_overwrite_sym = overwrite or overwrite_symbol
@@ -5907,9 +5862,14 @@ class KiAssistAPI:
                         result_data["symbol_name"] = sym_name
                         result_data["symbol_path"] = resolved_sym_path
                     else:
-                        warnings.append(f"Symbol write failed: {sym_name}")
+                        raise RuntimeError(sym_name)
                 except Exception as exc:
-                    warnings.append(f"Symbol write error: {exc}")
+                    saved = " The footprint was saved." if result_data["footprint_path"] else ""
+                    return {
+                        **result_data,
+                        "success": False,
+                        "error": f"The symbol could not be saved: {exc}.{saved}",
+                    }
 
             result_data["warnings"] = warnings
 
@@ -6071,10 +6031,34 @@ class KiAssistAPI:
                 m for m in (self._entry_for_ui(e) for e in store.load_session_entries(session_id))
                 if m is not None
             ]
-            self.current_session_id = session_id
-            return {"success": True, "session_id": session_id, "messages": messages}
+            self._show_session(session_id)
+            return {
+                "success": True,
+                "session_id": session_id,
+                "messages": messages,
+                "edits_allowed": session_id in self._edits_allowed,
+            }
         except Exception as exc:
             return {"success": False, "error": str(exc)}
+
+    def _show_session(self, session_id: Optional[str]) -> None:
+        """Make *session_id* the chat that every window shows."""
+        with self.events.lock:
+            if session_id != self.current_session_id:
+                self.current_session_id = session_id
+                self.events.publish("session", session_id=session_id)
+
+    def window_state(self) -> Dict[str, Any]:
+        """What a window needs to know before it follows :attr:`events`."""
+        with self.events.lock:
+            run = self._run
+            return {
+                "type": "state",
+                "project_path": self._current_project_path,
+                "session_id": self.current_session_id,
+                "edits_allowed": self.current_session_id in self._edits_allowed,
+                "run": run.snapshot() if run is not None and run.session_id == self.current_session_id else None,
+            }
 
     def get_active_session(self) -> Dict[str, Any]:
         """Return the session the chat should display.
@@ -6178,6 +6162,65 @@ class KiAssistAPI:
         except Exception as exc:
             return {"success": False, "error": str(exc)}
 
+    # ------------------------------------------------------------------
+    # Dock
+    # ------------------------------------------------------------------
+
+    def get_kicad_setup(self) -> Dict[str, Any]:
+        """Say what is missing before KiAssist works inside KiCad."""
+        try:
+            address = self.server.panel_address if self.server else ""
+            return {"success": True, **kicad_setup.status(address)}
+        except Exception as exc:  # noqa: BLE001 - reported to the UI
+            logger.exception("Could not check KiCad's settings")
+            return {"success": False, "error": str(exc)}
+
+    def set_up_kicad(self) -> Dict[str, Any]:
+        """Turn on KiCad's API and add the dock to its Schematic Editor."""
+        if self.server is None:
+            return {"success": False, "error": "KiAssist's local server is not running."}
+        try:
+            kicad_setup.apply(self.server.panel_address)
+        except (KiCadError, OSError) as exc:
+            return {"success": False, "error": str(exc)}
+        return self.get_kicad_setup()
+
+    def open_dock(self) -> Dict[str, Any]:
+        """Show the dock in a small window that stays above KiCad."""
+        if self.server is None or not webview.windows:
+            return {"success": False, "error": "KiAssist's window is not open."}
+        self._open_window(_DOCK_TITLE, "window", width=400, height=820, min_size=(300, 400), on_top=True)
+        return {"success": True}
+
+    def open_review(self) -> Dict[str, Any]:
+        """Show the changes that wait for an answer in a large window."""
+        if self.server is None or not webview.windows:
+            return {"success": False, "error": "KiAssist's window is not open."}
+        self._open_window(_REVIEW_TITLE, "review", width=1360, height=860, min_size=(820, 520))
+        return {"success": True}
+
+    def close_review(self) -> Dict[str, Any]:
+        """Close the window that :meth:`open_review` opened."""
+        for window in [w for w in webview.windows if w.title == _REVIEW_TITLE]:
+            window.destroy()
+        return {"success": True}
+
+    def _open_window(self, title: str, place: str, **options: Any) -> None:
+        for window in webview.windows:
+            if window.title == title:
+                window.restore()
+                window.show()
+                return
+        webview.create_window(title, self.server.page("dock.html", self._dev_url, place=place), **options)
+
+    def open_main_window(self) -> Dict[str, Any]:
+        """Bring the main window to the front."""
+        if not webview.windows:
+            return {"success": False, "error": "KiAssist's window is not open."}
+        webview.windows[0].restore()
+        webview.windows[0].show()
+        return {"success": True}
+
     def shutdown(self) -> None:
         """Release everything the API owns: cancel the active stream, stop
         the local llama-server and stop the background asyncio loop.
@@ -6189,13 +6232,14 @@ class KiAssistAPI:
             return
         self._shutdown_done = True
         self._index_timer.cancel()
-        # Stop any running chat stream first so it can save its reply.
-        with self._stream_lock:
-            st = self._stream
-        if st is not None and not st.done:
-            st.cancel.set()
-            if st.thread is not None:
-                st.thread.join(timeout=5)
+        # Stop any running reply first so it can be saved.
+        run = self._run
+        if run is not None and not run.done:
+            run.cancel.set()
+            if run.thread is not None:
+                run.thread.join(timeout=5)
+        if self.server is not None:
+            self.server.stop()
         # Stop the local model server so it doesn't outlive the app.
         try:
             self._local_model_manager.stop_server()
@@ -6240,9 +6284,7 @@ class KiAssistAPI:
                 r"^\$\{KICAD\d*_(SYMBOL|FOOTPRINT|3DMODEL)_DIR\}"
             )
 
-            project_dir = None
-            if self._current_project_path:
-                project_dir = str(Path(self._current_project_path).parent)
+            project_dir = self._project_dir
             disc = self._library_index.get_discovery()
             env = {"KIPRJMOD": project_dir} if project_dir else None
 
@@ -6575,7 +6617,7 @@ def get_frontend_path() -> Optional[Path]:
         # python-lib/kiassist_utils/main.py -> repository root
         dist_path = Path(__file__).resolve().parent.parent.parent / "dist"
     logger.debug("Frontend dist: %s (exists=%s)", dist_path, dist_path.exists())
-    return dist_path if dist_path.exists() else None
+    return dist_path if (dist_path / "index.html").exists() else None
 
 
 _MISSING_FRONTEND_HTML = """<!DOCTYPE html>
@@ -6589,16 +6631,23 @@ npm run build</pre>
 </body></html>"""
 
 
-def create_window(api: KiAssistAPI, dev_mode: bool = False, dev_url: str = "http://localhost:1420"):
-    """Create the main application window."""
-    common = dict(js_api=api, width=1100, height=750, min_size=(800, 500))
-    if dev_mode:
-        logger.info("Dev mode: loading the Vite dev server at %s", dev_url)
-        return webview.create_window("KiAssist (Dev)", dev_url, **common)
+_DOCK_TITLE = "KiAssist dock"
+_REVIEW_TITLE = "KiAssist review"
 
-    frontend_path = get_frontend_path()
-    if frontend_path and (frontend_path / "index.html").exists():
-        return webview.create_window("KiAssist", str(frontend_path / "index.html"), **common)
+
+def create_window(server: LocalServer, dev_url: str = ""):
+    """Create the main application window.
+
+    Args:
+        server:  The local server that serves the interface.
+        dev_url: Load the interface from this Vite dev server instead.
+    """
+    common = dict(width=1100, height=750, min_size=(800, 500))
+    if dev_url:
+        logger.info("Dev mode: loading the Vite dev server at %s", dev_url)
+        return webview.create_window("KiAssist (Dev)", server.page("", dev_url), **common)
+    if get_frontend_path() is not None:
+        return webview.create_window("KiAssist", server.page(), **common)
     logger.error("Frontend build not found; showing the build instructions page.")
     return webview.create_window("KiAssist", html=_MISSING_FRONTEND_HTML, **common)
 
@@ -6625,8 +6674,8 @@ def setup_logging(debug: bool = False) -> Path:
         console.setFormatter(fmt)
         console.setLevel(logging.DEBUG if debug else logging.WARNING)
         root.addHandler(console)
-    # Third-party libraries are noisy at INFO.
-    for noisy in ("httpx", "httpcore", "urllib3", "openai", "anthropic", "google_genai", "bottle"):
+    # Third-party libraries are noisy at INFO, and uvicorn logs the server key at DEBUG.
+    for noisy in ("httpx", "httpcore", "urllib3", "openai", "anthropic", "google_genai", "uvicorn", "websockets"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
     return log_file
 
@@ -6683,14 +6732,31 @@ def main():
         webview.start(private_mode=True)
         return
 
+    # Reading KiCad's libraries for the first time takes half a minute of
+    # computing.  By default every file access elsewhere would wait 5 ms for it.
+    sys.setswitchinterval(0.0005)
     api = KiAssistAPI()
     atexit.register(api.shutdown)
+    threading.Thread(target=api._get_tool_list, name="load-tools", daemon=True).start()
+    dev_url = args.dev_url if args.dev else ""
+    api._dev_url = dev_url
+    api.server = LocalServer(
+        api, get_frontend_path(), key=server_key(),
+        port=int(os.environ.get("KIASSIST_PORT") or DEFAULT_PORT), dev_origin=dev_url,
+    )
+    api.server.start()
 
-    window = create_window(api, dev_mode=args.dev, dev_url=args.dev_url)
-    window.events.closed += api.shutdown
+    window = create_window(api.server, dev_url)
 
-    # private_mode=False keeps localStorage between sessions; pywebview
-    # then serves the UI from a fixed local port.
+    def close_everything() -> None:
+        for other in list(webview.windows):
+            if other is not window:
+                other.destroy()
+        api.shutdown()
+
+    window.events.closed += close_everything
+
+    # private_mode=False keeps localStorage between sessions.
     storage_dir = str(kiassist_home() / "webview_data")
     try:
         webview.start(debug=debug, private_mode=False, storage_path=storage_dir)

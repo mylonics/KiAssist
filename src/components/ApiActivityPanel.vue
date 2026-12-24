@@ -15,24 +15,16 @@ export interface ApiActivityEntry {
   responseFull: string;
   durationMs: number;
   success: boolean;
-  /** Whether this is a streaming poll (collapsed by default) */
-  isStreamPoll?: boolean;
-  /** When isStreamPoll, the number of polls coalesced into this row. */
-  pollCount?: number;
 }
 
 const entries = ref<ApiActivityEntry[]>([]);
 const expandedIds = ref<Set<string>>(new Set());
-const showStreamPolls = ref(false);
 const scrollContainer = ref<HTMLElement | null>(null);
 const autoScroll = ref(true);
 const filterText = ref('');
 
 const filteredEntries = computed(() => {
   let result = entries.value;
-  if (!showStreamPolls.value) {
-    result = result.filter(e => !e.isStreamPoll);
-  }
   if (filterText.value.trim()) {
     const q = filterText.value.toLowerCase();
     result = result.filter(
@@ -70,27 +62,6 @@ function scrollToBottom() {
 }
 
 function addEntry(entry: ApiActivityEntry) {
-  // P1.14: coalesce a run of consecutive `poll_stream` polls into a
-  // single rolling row.  When the most recent entry is also a stream
-  // poll, increment its counter and refresh its timestamp / response
-  // summary instead of pushing a new row.  This keeps the API panel
-  // readable during a multi-second stream that polls every 100ms.
-  if (entry.isStreamPoll && entries.value.length > 0) {
-    const last = entries.value[entries.value.length - 1];
-    if (last.isStreamPoll && last.method === entry.method) {
-      const prevCount = last.pollCount ?? 1;
-      last.pollCount = prevCount + 1;
-      last.timestamp = entry.timestamp;
-      last.responseSummary = entry.responseSummary;
-      last.responseFull = entry.responseFull;
-      last.durationMs = entry.durationMs;
-      last.success = entry.success;
-      // Force reactivity for the array (only the last item changed).
-      entries.value = entries.value.slice();
-      scrollToBottom();
-      return;
-    }
-  }
   entries.value.push(entry);
   // Keep max 500 entries
   if (entries.value.length > 500) {
@@ -147,10 +118,6 @@ watch(() => entries.value.length, () => {
         API Activity
       </h3>
       <div class="activity-controls">
-        <label class="toggle-label" title="Show poll_stream calls">
-          <input type="checkbox" v-model="showStreamPolls" />
-          <span class="toggle-text">Polls</span>
-        </label>
         <label class="toggle-label" title="Auto-scroll to latest">
           <input type="checkbox" v-model="autoScroll" />
           <span class="toggle-text">Auto</span>
@@ -192,7 +159,7 @@ watch(() => entries.value.length, () => {
             {{ entry.success ? '✓' : '✗' }}
           </span>
           <span class="entry-method">
-            {{ entry.method }}<span v-if="entry.isStreamPoll && (entry.pollCount ?? 1) > 1" class="entry-poll-count">×{{ entry.pollCount }}</span>
+            {{ entry.method }}
           </span>
           <span class="entry-duration">{{ formatDuration(entry.durationMs) }}</span>
           <span class="entry-time">{{ formatTime(entry.timestamp) }}</span>
@@ -540,19 +507,6 @@ watch(() => entries.value.length, () => {
   font-size: 0.75rem;
 }
 
-.entry-poll-count {
-  display: inline-block;
-  margin-left: 0.25rem;
-  padding: 0 0.3rem;
-  border-radius: 8px;
-  background-color: var(--bg-tertiary);
-  border: 1px solid var(--border-color);
-  color: var(--text-secondary);
-  font-size: 0.6rem;
-  font-weight: 700;
-  vertical-align: middle;
-  line-height: 1.4;
-}
 
 .activity-footer {
   padding: 0.25rem 0.75rem;

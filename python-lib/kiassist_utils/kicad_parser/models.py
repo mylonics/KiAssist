@@ -75,12 +75,16 @@ class Property:
         value:    Property value string.
         position: Position of the property label on the schematic, if any.
         effects:  Text rendering effects for the label.
+        private:  Whether KiCad keeps the property to the library.
+        raw_tree: The node it was read from, so that saving keeps the rest.
     """
 
     key: str
     value: str
     position: Optional[Position] = None
     effects: Optional[Effects] = None
+    private: bool = False
+    raw_tree: Optional[list] = field(default=None, repr=False, compare=False)
 
 
 @dataclass

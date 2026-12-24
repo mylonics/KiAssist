@@ -29,6 +29,7 @@ import math
 import re
 from typing import Optional
 
+from ..kicad_parser.footprint import bare_footprint
 from ..kicad_parser.sexpr import QStr, parse, serialize
 
 
@@ -51,6 +52,8 @@ def upgrade_footprint(sexpr_text: str) -> str:
     # Quick check: already modern?
     if stripped.startswith("(footprint"):
         return sexpr_text
+    if stripped.startswith("(kicad_footprint_lib"):  # KiCad 11
+        return bare_footprint(sexpr_text)
 
     # Must start with (module ...)
     if not stripped.startswith("(module"):

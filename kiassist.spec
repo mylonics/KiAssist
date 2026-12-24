@@ -38,7 +38,7 @@ hiddenimports = collect_submodules("kiassist_utils") + collect_submodules("keyri
 
 # Packages imported lazily (inside functions) or shipping data files that
 # static analysis would miss.
-for package in ("mcp", "google.genai", "anthropic", "openai", "kipy", "easyeda2kicad", "cloudscraper"):
+for package in ("mcp", "google.genai", "anthropic", "openai", "kipy", "easyeda2kicad", "cloudscraper", "uvicorn", "websockets"):
     try:
         pkg_datas, pkg_binaries, pkg_hidden = collect_all(package)
     except Exception as exc:  # optional package not installed

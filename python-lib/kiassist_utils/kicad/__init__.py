@@ -1,0 +1,16 @@
+"""KiCad 11 integration.
+
+Everything that talks to KiCad itself lives in this package:
+
+* :mod:`~kiassist_utils.kicad.cli` finds and runs ``kicad-cli``.
+* :mod:`~kiassist_utils.kicad.session` connects to KiCad, open or without a window.
+* :mod:`~kiassist_utils.kicad.design` finds, reads and copies the files of a design.
+* :mod:`~kiassist_utils.kicad.schematic_edits` and
+  :mod:`~kiassist_utils.kicad.board_edits` make the edits a model asks for.
+* :mod:`~kiassist_utils.kicad.changeset` compares designs and applies changes.
+* :mod:`~kiassist_utils.kicad.checks` runs ERC and DRC.
+* :mod:`~kiassist_utils.kicad.pictures` draws a design with its changes marked.
+* :mod:`~kiassist_utils.kicad.editor` reports what is open, shows items, makes projects.
+* :mod:`~kiassist_utils.kicad.libraries` checks changed libraries.
+* :mod:`~kiassist_utils.kicad.drafts` ties these together: draft, place, undo.
+"""

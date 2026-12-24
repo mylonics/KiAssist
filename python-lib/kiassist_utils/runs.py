@@ -1,0 +1,225 @@
+"""One reply of the model: its text, its tool calls and what it waits for.
+
+A run publishes an event for everything that happens to it.  A window can
+start from :meth:`Run.snapshot` and follow the events from there.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+import uuid
+from typing import Any, Dict, List, Mapping, Optional
+
+from .events import EventHub
+
+#: Reasoning beyond this is not kept.
+MAX_THINKING_CHARS = 64 * 1024
+#: Characters of a tool's answer that a window gets.
+SUMMARY_CHARS = 200
+
+
+class Run:
+    """The state of one reply.  Safe to use from several threads."""
+
+    def __init__(self, events: EventHub, provider: str, model: str, user_text: str = "") -> None:
+        self._events = events
+        self.stream_id = uuid.uuid4().hex
+        self.session_id = ""
+        self.provider = provider
+        self.model = model
+        self.user_text = user_text
+        #: What was selected in KiCad, in a few words.
+        self.selection = ""
+        #: History entry from which on this run replaced everything.
+        self.replaces: Optional[str] = None
+        #: Set to stop the reply.
+        self.cancel = threading.Event()
+        self.thread: Optional[threading.Thread] = None
+        self.text = ""
+        self.thinking = ""
+        #: Text and tool calls in the order they came.
+        self.parts: List[Dict[str, Any]] = []
+        self.tool_history: List[Dict[str, Any]] = []
+        self.activity: Optional[str] = None
+        self.approval: Optional[Dict[str, Any]] = None
+        self.usage: Dict[str, int] = {}
+        self.context_window = 0
+        self.log_id: Optional[str] = None
+        self.user_entry_id: Optional[str] = None
+        self.assistant_entry_id: Optional[str] = None
+        self.error: Optional[str] = None
+        self.cancelled = False
+        self.done = False
+        self._in_thinking = False
+        self._activity_since = 0.0
+        self._answer: Optional[str] = None
+        self._answered = threading.Event()
+
+    # ------------------------------------------------------------ watching
+
+    def snapshot(self) -> Dict[str, Any]:
+        """Everything a window needs to show this run."""
+        with self._events.lock:
+            return {
+                "stream_id": self.stream_id,
+                "session_id": self.session_id,
+                "provider": self.provider,
+                "model": self.model,
+                "user_text": self.user_text,
+                "selection": self.selection,
+                "replaces": self.replaces,
+                "user_message_id": self.user_entry_id,
+                "assistant_message_id": self.assistant_entry_id,
+                "text": self.text,
+                "thinking": self.thinking,
+                "parts": [dict(part) for part in self.parts],
+                "tool_history": [dict(step) for step in self.tool_history],
+                "activity": self.activity,
+                "activity_ms": int((time.monotonic() - self._activity_since) * 1000) if self.activity else 0,
+                "approval": self.approval,
+                "usage": dict(self.usage),
+                "context_window": self.context_window,
+                "log_id": self.log_id,
+                "error": self.error,
+                "cancelled": self.cancelled,
+                "done": self.done,
+            }
+
+    def _publish(self, type: str, **data: Any) -> None:
+        self._events.publish(type, stream_id=self.stream_id, **data)
+
+    # ---------------------------------------------------------------- text
+
+    def started(self) -> None:
+        """Tell the windows about this run, once its session is known."""
+        with self._events.lock:
+            self._events.publish("run_started", run=self.snapshot())
+
+    def add_text(self, text: str) -> None:
+        """Add to the reply.  Text in ``<think>`` tags counts as reasoning."""
+        with self._events.lock:
+            while text:
+                tag = "</think>" if self._in_thinking else "<think>"
+                before, found, text = text.partition(tag)
+                if self._in_thinking:
+                    self.add_thinking(before)
+                else:
+                    self._add_answer(before)
+                if found:
+                    self._in_thinking = not self._in_thinking
+
+    def _add_answer(self, text: str) -> None:
+        if not text:
+            return
+        self.text += text
+        if self.parts and self.parts[-1]["type"] == "text":
+            self.parts[-1]["text"] += text
+        else:
+            self.parts.append({"type": "text", "text": text})
+        self._publish("text", text=text)
+
+    def add_thinking(self, text: str) -> None:
+        with self._events.lock:
+            room = MAX_THINKING_CHARS - len(self.thinking)
+            if room <= 0 or not text:
+                return
+            if len(text) > room:
+                text = text[:room] + "\n[\u2026reasoning truncated\u2026]"
+            self.thinking += text
+            self._publish("thinking", text=text)
+
+    def separate_text(self) -> None:
+        """Start a new paragraph after tool calls."""
+        with self._events.lock:
+            if self.text and not self.text.endswith("\n\n"):
+                self._add_answer("\n\n")
+
+    # --------------------------------------------------------------- tools
+
+    def set_activity(self, label: Optional[str]) -> None:
+        """Say what is going on besides writing, or that nothing is."""
+        with self._events.lock:
+            if label == self.activity:
+                return
+            self.activity = label
+            self._activity_since = time.monotonic()
+            self._publish("activity", label=label)
+
+    def start_tool(self, name: str, label: str, arguments: Mapping[str, Any]) -> int:
+        """Show a tool call; returns its number for :meth:`finish_tool`."""
+        with self._events.lock:
+            index = len(self.tool_history)
+            step = {
+                "name": name, "label": label, "arguments": dict(arguments), "running": True,
+                "duration_ms": 0, "is_error": False, "result": "", "content_summary": "",
+            }
+            self.tool_history.append(step)
+            self.parts.append({"type": "tool", "index": index})
+            self._publish("tool", index=index, step=dict(step))
+            return index
+
+    def finish_tool(self, index: int, content: str, result: str, is_error: bool, duration_ms: int = 0) -> None:
+        with self._events.lock:
+            step = self.tool_history[index]
+            step.update(
+                running=False, duration_ms=duration_ms, is_error=is_error, result=result,
+                content_summary=content if len(content) <= SUMMARY_CHARS else content[:SUMMARY_CHARS] + "\u2026",
+            )
+            self._publish("tool", index=index, step=dict(step))
+
+    # ------------------------------------------------------------ approval
+
+    def ask(self, approval: Dict[str, Any]) -> None:
+        """Show changes that wait for :meth:`answer`."""
+        with self._events.lock:
+            self._answer = None
+            self._answered.clear()
+            self.approval = approval
+            self._publish("approval", approval=approval)
+
+    def update_approval(self, approval: Dict[str, Any]) -> bool:
+        """Show other changes in the same question.  False when it is gone."""
+        with self._events.lock:
+            if self.approval is None or self.approval["id"] != approval["id"]:
+                return False
+            self.approval = approval
+            self._publish("approval", approval=approval)
+            return True
+
+    def answer(self, approval_id: str, decision: str) -> bool:
+        """Take the user's answer.  False when that question is not open."""
+        with self._events.lock:
+            if self.approval is None or self.approval["id"] != approval_id:
+                return False
+            self._answer = decision
+            self.approval = None
+            self._publish("approval", approval=None)
+            self._answered.set()
+            return True
+
+    def wait_for_answer(self, timeout: float) -> Optional[str]:
+        """Return the answer, or ``None`` when there is none yet."""
+        return self._answer if self._answered.wait(timeout) else None
+
+    # ----------------------------------------------------------- the ending
+
+    def set_usage(self, usage: Mapping[str, int]) -> None:
+        with self._events.lock:
+            self.usage = dict(usage)
+            self._publish("usage", usage=self.usage, context_window=self.context_window)
+
+    def set_log_id(self, log_id: Optional[str]) -> None:
+        with self._events.lock:
+            self.log_id = log_id
+            self._publish("log", log_id=log_id)
+
+    def finish(self, assistant_entry_id: Optional[str] = None) -> None:
+        """Mark the run as over.  Nothing changes after this."""
+        with self._events.lock:
+            self.activity = None
+            self.approval = None
+            self.assistant_entry_id = assistant_entry_id
+            self.cancelled = self.cancel.is_set()
+            self.done = True
+            self._events.publish("run_finished", run=self.snapshot())

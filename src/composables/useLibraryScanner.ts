@@ -12,7 +12,7 @@ import type {
   AnalyzerBatchResult,
   AnalyzerIssue,
   AnalyzerLibEntry,
-} from '../types/pywebview';
+} from '../types/backend';
 
 // -----------------------------------------------------------------------
 // Module-level singleton state (shared across all consumers)

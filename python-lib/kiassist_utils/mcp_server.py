@@ -19,32 +19,33 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import os
 import re
 import shutil
 import time
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 logger = logging.getLogger(__name__)
 
 from .exceptions import PathValidationError
-from .kicad_ipc import detect_kicad_instances, get_open_project_paths
-from .kicad_parser.footprint import Footprint
+from .kicad import editor as kicad_editor
+from .kicad.design import current_file
+from .kicad.drafts import drafts
+from .kicad.libraries import check_library
+from .kicad.session import KiCadError, running_editors
+from .kicad_parser.footprint import NEW_FOOTPRINT_FORMAT, Footprint
 from .kicad_parser.library import LibraryDiscovery
-from .kicad_parser.models import KiUUID, Position, Property
-from .kicad_parser.pcb import PCBBoard
-from .kicad_parser.schematic import (
-    GlobalLabel,
-    Schematic,
-)
-from .kicad_parser._helpers import _find, _find_all, _parse_position
-from .kicad_parser.symbol_lib import Pin, SymbolDef, SymbolLibrary, SymbolUnit
+from .kicad_parser.models import Position
+from .kicad_parser.pcb import PCBBoard, PCBFootprint
+from .kicad_parser.schematic import Schematic
+from .kicad_parser.symbol_lib import NEW_LIBRARY_FORMAT, Pin, SymbolDef, SymbolLibrary
 from .context.memory import ProjectMemory
+from .tool_policy import annotations
 
 # ---------------------------------------------------------------------------
 # Server instance
@@ -53,10 +54,23 @@ from .context.memory import ProjectMemory
 mcp: FastMCP = FastMCP(
     name="KiAssist",
     instructions=(
-        "KiAssist MCP server: tools for reading and writing KiCad schematic, "
-        "symbol library, footprint, and PCB files, plus KiCad IPC bridge tools."
+        "Reads and edits KiCad designs. Reading tools see what is open in KiCad, "
+        "with changes that are not saved. To edit a schematic or board, call "
+        "kicad_draft, look at what it reports, and then kicad_place. Libraries "
+        "have their own tools."
     ),
 )
+
+
+
+def _tool(function: Any) -> Any:
+    """Register *function* as a tool, declaring whether it reads or changes.
+
+    Fails at import when the tool has no rule in :mod:`.tool_policy`.
+    """
+    hints = ToolAnnotations(**annotations(function.__name__))
+    return mcp.tool(annotations=hints)(function)
+
 
 # ---------------------------------------------------------------------------
 # Internal helpers
@@ -91,35 +105,6 @@ def _validate_path(path: str, *, allowed_extensions: frozenset[str] | None = Non
         name = resolved.name
         if not any(name.endswith(ext) for ext in allowed_extensions):
             return f"Unsupported file extension: {resolved.suffix!r}"
-    return None
-
-
-# Coordinate bounds for KiCad schematics/PCBs (mm). Values beyond these
-# are almost certainly input errors rather than real design intent.
-_MAX_COORD_MM = 10_000.0
-_VALID_ANGLES = None  # accept any float; KiCad normalises internally
-
-
-def _validate_coordinate(value: float, name: str = "coordinate") -> str | None:
-    """Return an error string if *value* is out of the sane range for KiCad."""
-    if not math.isfinite(value):
-        return f"{name} must be a finite number, got {value}"
-    if abs(value) > _MAX_COORD_MM:
-        return f"{name} out of range (±{_MAX_COORD_MM} mm): {value}"
-    return None
-
-
-def _validate_angle(value: float) -> str | None:
-    """Return an error string if *value* is not a valid angle."""
-    if not math.isfinite(value):
-        return f"Angle must be a finite number, got {value}"
-    return None
-
-
-def _validate_reference(ref: str) -> str | None:
-    """Return an error string if *ref* looks invalid."""
-    if not ref or len(ref) > 100:
-        return f"Invalid reference designator: {ref!r}"
     return None
 
 
@@ -188,7 +173,7 @@ def _safe_save(obj: Any, path: str | os.PathLike) -> None:
     ``.bak`` copy is available for manual recovery.
 
     Args:
-        obj:  Object with a ``save(path)`` method (Schematic, SymbolLibrary, …).
+        obj:  A ``SymbolLibrary`` or ``Footprint``.
         path: Destination file path.
 
     Raises:
@@ -218,6 +203,7 @@ def _safe_save(obj: Any, path: str | os.PathLike) -> None:
         except OSError:
             pass  # fd already closed or invalid; proceed — file still exists
         obj.save(tmp_path)
+        check_library(tmp_path, dest)
         os.replace(tmp_path, str(dest))
     except Exception:
         try:
@@ -231,100 +217,7 @@ def _safe_save(obj: Any, path: str | os.PathLike) -> None:
 # ===========================================================================
 
 
-@mcp.tool()
-def schematic_create(
-    path: str,
-    title: Optional[str] = None,
-    paper: str = "A4",
-    overwrite: bool = False,
-) -> Dict[str, Any]:
-    """Create a new, empty ``.kicad_sch`` schematic file.
-
-    Use this tool to start a brand-new schematic that the agent will then
-    populate with symbols and wires.  The file is written using the same
-    KiCad 8 file format (version ``20231120``, generator ``"eeschema"``)
-    as files exported by KiCad itself.
-
-    Args:
-        path:      Destination ``.kicad_sch`` file path.  Parent directory
-                   must already exist.
-        title:     Optional title placed in the title block.  When ``None``
-                   the title block is omitted.
-        paper:     Paper size identifier (``"A4"``, ``"A3"``, ``"USLetter"``…).
-                   Defaults to ``"A4"``.
-        overwrite: When ``True``, replace an existing file at *path*.  When
-                   ``False`` (default), refuse to overwrite an existing file.
-
-    Returns:
-        Dict with ``path``, ``version``, ``paper`` and ``title``.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
-        return _err(err)
-    dest = Path(path)
-    if dest.exists() and not overwrite:
-        return _err(
-            f"File already exists: {path}. Pass overwrite=True to replace it."
-        )
-    if not dest.parent.exists():
-        return _err(f"Parent directory does not exist: {dest.parent}")
-    if not isinstance(paper, str) or not paper.strip():
-        return _err("paper must be a non-empty string.")
-
-    sch = Schematic()
-    sch.version = 20231120
-    sch.generator = "eeschema"
-    sch.generator_version = "8.0"
-    sch.paper = paper.strip()
-    if title:
-        from .kicad_parser.schematic import TitleBlock
-        sch.title_block = TitleBlock(title=str(title))
-    try:
-        _safe_save(sch, dest)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to write schematic: {exc}")
-    return _ok(
-        {
-            "path": str(dest),
-            "version": sch.version,
-            "paper": sch.paper,
-            "title": title or "",
-        }
-    )
-
-
-@mcp.tool()
-def schematic_save(path: str) -> Dict[str, Any]:
-    """Re-serialize a schematic file in place.
-
-    Most mutating tools (``schematic_add_symbol``, ``schematic_add_wire``…)
-    save automatically as a safety net.  This explicit save tool is
-    intended for the agent to use when it wants to mark a logical
-    "checkpoint" — e.g. after a multi-step edit and before triggering a
-    KiCad reload.  It also normalises the file format for round-trip
-    consistency.
-
-    Args:
-        path: Path to a ``.kicad_sch`` file.
-
-    Returns:
-        Dict with ``path`` and ``component_count``.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
-        return _err(err)
-    try:
-        sch = Schematic.load(path)
-    except FileNotFoundError:
-        return _err(f"File not found: {path}")
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to load schematic: {exc}")
-    try:
-        _safe_save(sch, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save schematic: {exc}")
-    return _ok({"path": str(path), "component_count": len(sch.symbols)})
-
-
-@mcp.tool()
+@_tool
 def schematic_open(path: str) -> Dict[str, Any]:
     """Load a schematic file and return a summary.
 
@@ -338,7 +231,7 @@ def schematic_open(path: str) -> Dict[str, Any]:
     if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
         return _err(err)
     try:
-        sch = Schematic.load(path)
+        sch = Schematic.load(current_file(path))
     except FileNotFoundError:
         return _err(f"File not found: {path}")
     except Exception as exc:  # noqa: BLE001
@@ -361,7 +254,7 @@ def schematic_open(path: str) -> Dict[str, Any]:
     )
 
 
-@mcp.tool()
+@_tool
 def schematic_list_symbols(path: str) -> Dict[str, Any]:
     """List all placed symbols in a schematic.
 
@@ -375,7 +268,7 @@ def schematic_list_symbols(path: str) -> Dict[str, Any]:
     if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
         return _err(err)
     try:
-        sch = Schematic.load(path)
+        sch = Schematic.load(current_file(path))
     except Exception as exc:  # noqa: BLE001
         return _err(str(exc))
 
@@ -393,7 +286,7 @@ def schematic_list_symbols(path: str) -> Dict[str, Any]:
     return _ok(result)
 
 
-@mcp.tool()
+@_tool
 def schematic_get_symbol(path: str, reference: str) -> Dict[str, Any]:
     """Get detailed information for a specific symbol.
 
@@ -403,13 +296,13 @@ def schematic_get_symbol(path: str, reference: str) -> Dict[str, Any]:
 
     Returns:
         Dict with ``reference``, ``value``, ``footprint``, ``lib_id``,
-        ``position``, ``properties``, ``pin_positions``, and
-        ``connections`` (mapping pin number → net name).
+        ``position``, ``properties``, and ``pins``, each with ``number``,
+        ``name``, ``type`` and ``net`` (empty when unconnected).
     """
     if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
         return _err(err)
     try:
-        sch = Schematic.load(path)
+        sch = Schematic.load(current_file(path))
     except Exception as exc:  # noqa: BLE001
         return _err(str(exc))
 
@@ -418,23 +311,9 @@ def schematic_get_symbol(path: str, reference: str) -> Dict[str, Any]:
         return _err(f"Symbol '{reference}' not found")
 
     sym = syms[0]
-    props = {p.key: p.value for p in sym.properties}
-    pin_positions = {
-        pin: _pos_dict(pos) for pin, pos in sch.get_pin_positions(reference).items()
-    }
-
-    # Build connections: map pin_number → net name using get_connected_nets
-    nets = sch.get_connected_nets()
-    # Invert to: "RefDes:PinNum" → net_name
-    pin_to_net: Dict[str, str] = {}
-    for net_name, pin_refs in nets.items():
-        for pin_ref in pin_refs:
-            pin_to_net[pin_ref] = net_name
-    connections = {
-        pin_num: pin_to_net.get(f"{reference}:{pin_num}", "")
-        for pin_num in pin_positions
-    }
-
+    nets, _ = _nets_of(path, sch)
+    net_of = {pin: net for net, pins in nets.items() for pin in pins}
+    pins = {pin.number: pin for placed in syms for pin in sch.pins_of(placed)}
     return _ok(
         {
             "reference": sym.reference,
@@ -442,303 +321,28 @@ def schematic_get_symbol(path: str, reference: str) -> Dict[str, Any]:
             "footprint": sym.footprint,
             "lib_id": sym.lib_id,
             "position": _pos_dict(sym.position),
-            "properties": props,
-            "pin_positions": pin_positions,
-            "connections": connections,
+            "properties": {p.key: p.value for p in sym.properties},
+            "pins": [
+                {"number": number, "name": pin.name, "type": pin.type, "net": net_of.get(f"{reference}:{number}", "")}
+                for number, pin in pins.items()
+            ],
         }
     )
 
 
-@mcp.tool()
-def schematic_add_symbol(
-    path: str,
-    lib_id: str,
-    x: float,
-    y: float,
-    reference: str = "U?",
-    value: str = "",
-    footprint: str = "",
-    angle: float = 0.0,
-) -> Dict[str, Any]:
-    """Place a symbol on the schematic and save.
-
-    Args:
-        path:      Path to a ``.kicad_sch`` file (modified in-place).
-        lib_id:    Library identifier string (e.g. ``"Device:R"``).
-        x:         X position in mm.
-        y:         Y position in mm.
-        reference: Reference designator (e.g. ``"R1"``).
-        value:     Component value string.
-        footprint: Footprint assignment.
-        angle:     Rotation angle in degrees.
-
-    Returns:
-        Dict with the added symbol's ``reference`` and ``position``.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
-        return _err(err)
-    for coord_name, coord_val in [("x", x), ("y", y)]:
-        if err := _validate_coordinate(coord_val, coord_name):
-            return _err(err)
-    if err := _validate_angle(angle):
-        return _err(err)
-    if err := _validate_reference(reference):
-        return _err(err)
+def _nets_of(path: str, sch: Schematic) -> Tuple[Dict[str, List[str]], bool]:
+    """Return the nets, and whether they are KiCad's own rather than read from one sheet."""
     try:
-        sch = Schematic.load(path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    sym = sch.add_symbol(lib_id, x, y, reference, value, footprint, angle)
-    try:
-        _safe_save(sch, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save schematic: {exc}")
-
-    return _ok({"reference": sym.reference, "position": _pos_dict(sym.position)})
+        if (nets := kicad_editor.read_nets(path)) is not None:
+            return nets, True
+    except KiCadError as exc:
+        logger.warning("KiCad could not list the nets of %s: %s", path, exc)
+    return sch.get_connected_nets(), False
 
 
-@mcp.tool()
-def schematic_remove_symbol(path: str, reference: str) -> Dict[str, Any]:
-    """Remove a symbol from the schematic by reference designator.
-
-    Args:
-        path:      Path to a ``.kicad_sch`` file (modified in-place).
-        reference: Reference designator to remove.
-
-    Returns:
-        ``{"removed": true}`` on success or an error.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
-        return _err(err)
-    try:
-        sch = Schematic.load(path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    removed = sch.remove_symbol(reference)
-    if not removed:
-        return _err(f"Symbol '{reference}' not found")
-    try:
-        _safe_save(sch, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save schematic: {exc}")
-
-    return _ok({"removed": True})
-
-
-@mcp.tool()
-def schematic_modify_symbol(
-    path: str,
-    reference: str,
-    value: Optional[str] = None,
-    footprint: Optional[str] = None,
-    properties: Optional[Dict[str, str]] = None,
-) -> Dict[str, Any]:
-    """Update properties on a placed schematic symbol.
-
-    Args:
-        path:       Path to a ``.kicad_sch`` file (modified in-place).
-        reference:  Reference designator of the symbol to modify.
-        value:      New value string (optional).
-        footprint:  New footprint string (optional).
-        properties: Arbitrary property key→value pairs to set (optional).
-
-    Returns:
-        The updated symbol's basic info on success.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
-        return _err(err)
-    try:
-        sch = Schematic.load(path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    syms = sch.find_symbols(reference=reference)
-    if not syms:
-        return _err(f"Symbol '{reference}' not found")
-
-    sym = syms[0]
-    prop_map = {p.key: p for p in sym.properties}
-
-    if value is not None:
-        if "Value" in prop_map:
-            prop_map["Value"].value = value
-        else:
-            sym.properties.append(Property("Value", value, sym.position))
-
-    if footprint is not None:
-        if "Footprint" in prop_map:
-            prop_map["Footprint"].value = footprint
-        else:
-            sym.properties.append(Property("Footprint", footprint, sym.position))
-
-    if properties:
-        for k, v in properties.items():
-            if k in prop_map:
-                prop_map[k].value = v
-            else:
-                sym.properties.append(Property(k, v, sym.position))
-
-    # Clear raw_tree so the symbol is re-serialised from dataclass fields.
-    sym.raw_tree = None  # type: ignore[assignment]
-    try:
-        _safe_save(sch, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save schematic: {exc}")
-
-    return _ok(
-        {
-            "reference": sym.reference,
-            "value": sym.value,
-            "footprint": sym.footprint,
-        }
-    )
-
-
-@mcp.tool()
-def schematic_add_wire(
-    path: str, x1: float, y1: float, x2: float, y2: float
-) -> Dict[str, Any]:
-    """Add a wire segment between two points.
-
-    Args:
-        path:       Path to a ``.kicad_sch`` file (modified in-place).
-        x1, y1:     Start coordinate in mm.
-        x2, y2:     End coordinate in mm.
-
-    Returns:
-        ``{"added": true}`` on success.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
-        return _err(err)
-    for name, val in [("x1", x1), ("y1", y1), ("x2", x2), ("y2", y2)]:
-        if err := _validate_coordinate(val, name):
-            return _err(err)
-    try:
-        sch = Schematic.load(path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    sch.add_wire(x1, y1, x2, y2)
-    try:
-        _safe_save(sch, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save schematic: {exc}")
-
-    return _ok({"added": True})
-
-
-@mcp.tool()
-def schematic_connect_pins(
-    path: str, pin_a: str, pin_b: str
-) -> Dict[str, Any]:
-    """Auto-route a straight wire between two pin references.
-
-    This draws a direct wire between the resolved positions of two pins.
-    For non-aligned pins the wire goes first horizontally then vertically
-    via an intermediate point.
-
-    Args:
-        path:  Path to a ``.kicad_sch`` file (modified in-place).
-        pin_a: Pin reference string in ``"RefDes:PinNum"`` format (e.g. ``"R1:1"``).
-        pin_b: Pin reference string in ``"RefDes:PinNum"`` format (e.g. ``"U1:5"``).
-
-    Returns:
-        Number of wire segments added.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
-        return _err(err)
-    try:
-        sch = Schematic.load(path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    def _resolve_pin(pin_ref: str):
-        parts = pin_ref.split(":", 1)
-        if len(parts) != 2:
-            return None
-        ref, pin_num = parts
-        positions = sch.get_pin_positions(ref)
-        return positions.get(pin_num)
-
-    pos_a = _resolve_pin(pin_a)
-    if pos_a is None:
-        return _err(f"Could not resolve pin position for '{pin_a}'")
-    pos_b = _resolve_pin(pin_b)
-    if pos_b is None:
-        return _err(f"Could not resolve pin position for '{pin_b}'")
-
-    segments = 0
-    if abs(pos_a.x - pos_b.x) < 1e-4 or abs(pos_a.y - pos_b.y) < 1e-4:
-        # Collinear — single segment
-        sch.add_wire(pos_a.x, pos_a.y, pos_b.x, pos_b.y)
-        segments = 1
-    else:
-        # L-shape via midpoint
-        mid_x, mid_y = pos_b.x, pos_a.y
-        sch.add_wire(pos_a.x, pos_a.y, mid_x, mid_y)
-        sch.add_wire(mid_x, mid_y, pos_b.x, pos_b.y)
-        segments = 2
-
-    try:
-        _safe_save(sch, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save schematic: {exc}")
-
-    return _ok({"segments_added": segments})
-
-
-@mcp.tool()
-def schematic_add_label(
-    path: str,
-    text: str,
-    x: float,
-    y: float,
-    angle: float = 0.0,
-    global_label: bool = False,
-) -> Dict[str, Any]:
-    """Add a net label (or global label) at a position.
-
-    Args:
-        path:         Path to a ``.kicad_sch`` file (modified in-place).
-        text:         Label / net name.
-        x, y:         Position in mm.
-        angle:        Rotation angle in degrees.
-        global_label: If ``True``, add a global label instead of a net label.
-
-    Returns:
-        ``{"added": true, "type": "label"|"global_label"}`` on success.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
-        return _err(err)
-    try:
-        sch = Schematic.load(path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    if global_label:
-        gl = GlobalLabel()
-        gl.text = text
-        gl.position = Position(x, y, angle)
-        gl.uuid = KiUUID.new()
-        sch.global_labels.append(gl)
-        label_type = "global_label"
-    else:
-        sch.add_label(text, x, y, angle)
-        label_type = "label"
-
-    try:
-        _safe_save(sch, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save schematic: {exc}")
-
-    return _ok({"added": True, "type": label_type})
-
-
-@mcp.tool()
+@_tool
 def schematic_get_nets(path: str) -> Dict[str, Any]:
-    """List all nets and their connected pins.
+    """List every net of the design with the pins on it, across all sheets.
 
     Args:
         path: Path to a ``.kicad_sch`` file.
@@ -749,15 +353,12 @@ def schematic_get_nets(path: str) -> Dict[str, Any]:
     if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
         return _err(err)
     try:
-        sch = Schematic.load(path)
+        return _ok(_nets_of(path, Schematic.load(current_file(path)))[0])
     except Exception as exc:  # noqa: BLE001
         return _err(str(exc))
 
-    nets = sch.get_connected_nets()
-    return _ok(nets)
 
-
-@mcp.tool()
+@_tool
 def schematic_find_pins(
     path: str,
     reference: Optional[str] = None,
@@ -777,50 +378,29 @@ def schematic_find_pins(
     if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
         return _err(err)
     try:
-        sch = Schematic.load(path)
+        sch = Schematic.load(current_file(path))
     except Exception as exc:  # noqa: BLE001
         return _err(str(exc))
 
     results = []
     for sym in sch.symbols:
-        ref = sym.reference
-        if reference is not None and reference.lower() not in ref.lower():
+        if reference is not None and reference.lower() not in sym.reference.lower():
             continue
-        for lib_sym in sch.lib_symbols:
-            bare = sym.lib_id.split(":")[-1]
-            if lib_sym.name != sym.lib_id and lib_sym.name != bare:
+        for pin in sch.pins_of(sym):
+            if pin_name is not None and pin_name.lower() not in pin.name.lower():
                 continue
-            if lib_sym.raw_tree:
-                for unit in _find_all(lib_sym.raw_tree, "symbol"):
-                    for pin_tree in _find_all(unit, "pin"):
-                        name_node = _find(pin_tree, "name")
-                        num_node = _find(pin_tree, "number")
-                        at_node = _find(pin_tree, "at")
-                        p_name = str(name_node[1]) if name_node and len(name_node) > 1 else ""
-                        p_num = str(num_node[1]) if num_node and len(num_node) > 1 else ""
-                        if pin_name is not None and pin_name.lower() not in p_name.lower():
-                            continue
-                        pin_pos = None
-                        if at_node:
-                            raw_pos = _parse_position(at_node)
-                            angle_rad = math.radians(sym.position.angle)
-                            rx = raw_pos.x * math.cos(angle_rad) - raw_pos.y * math.sin(angle_rad)
-                            ry = raw_pos.x * math.sin(angle_rad) + raw_pos.y * math.cos(angle_rad)
-                            pin_pos = _pos_dict(
-                                Position(sym.position.x + rx, sym.position.y + ry)
-                            )
-                        results.append(
-                            {
-                                "symbol_reference": ref,
-                                "pin_number": p_num,
-                                "pin_name": p_name,
-                                "position": pin_pos,
-                            }
-                        )
+            results.append(
+                {
+                    "symbol_reference": sym.reference,
+                    "pin_number": pin.number,
+                    "pin_name": pin.name,
+                    "position": _pos_dict(pin.position),
+                }
+            )
     return _ok(results)
 
 
-@mcp.tool()
+@_tool
 def schematic_get_power_pins(path: str, reference: str) -> Dict[str, Any]:
     """Get all power pins for a specific symbol.
 
@@ -834,7 +414,7 @@ def schematic_get_power_pins(path: str, reference: str) -> Dict[str, Any]:
     if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
         return _err(err)
     try:
-        sch = Schematic.load(path)
+        sch = Schematic.load(current_file(path))
     except Exception as exc:  # noqa: BLE001
         return _err(str(exc))
 
@@ -842,100 +422,15 @@ def schematic_get_power_pins(path: str, reference: str) -> Dict[str, Any]:
     if not syms:
         return _err(f"Symbol '{reference}' not found")
 
-    sym = syms[0]
-    results = []
-    for lib_sym in sch.lib_symbols:
-        bare = sym.lib_id.split(":")[-1]
-        if lib_sym.name != sym.lib_id and lib_sym.name != bare:
-            continue
-        if lib_sym.raw_tree:
-            for unit in _find_all(lib_sym.raw_tree, "symbol"):
-                for pin_tree in _find_all(unit, "pin"):
-                    # Power pins have type "power_in" or "power_out"
-                    pin_type = str(pin_tree[1]) if len(pin_tree) > 1 else ""
-                    if "power" not in pin_type.lower():
-                        continue
-                    name_node = _find(pin_tree, "name")
-                    num_node = _find(pin_tree, "number")
-                    at_node = _find(pin_tree, "at")
-                    p_name = str(name_node[1]) if name_node and len(name_node) > 1 else ""
-                    p_num = str(num_node[1]) if num_node and len(num_node) > 1 else ""
-                    pin_pos = None
-                    if at_node:
-                        raw_pos = _parse_position(at_node)
-                        angle_rad = math.radians(sym.position.angle)
-                        rx = raw_pos.x * math.cos(angle_rad) - raw_pos.y * math.sin(angle_rad)
-                        ry = raw_pos.x * math.sin(angle_rad) + raw_pos.y * math.cos(angle_rad)
-                        pin_pos = _pos_dict(
-                            Position(sym.position.x + rx, sym.position.y + ry)
-                        )
-                    results.append(
-                        {
-                            "pin_number": p_num,
-                            "pin_name": p_name,
-                            "position": pin_pos,
-                        }
-                    )
-    return _ok(results)
+    return _ok(
+        [
+            {"pin_number": pin.number, "pin_name": pin.name, "position": _pos_dict(pin.position)}
+            for sym in syms for pin in sch.pins_of(sym) if pin.type.startswith("power")
+        ]
+    )
 
 
-@mcp.tool()
-def schematic_add_junction(path: str, x: float, y: float) -> Dict[str, Any]:
-    """Add a junction marker at a coordinate.
-
-    Args:
-        path: Path to a ``.kicad_sch`` file (modified in-place).
-        x:    X position in mm.
-        y:    Y position in mm.
-
-    Returns:
-        ``{"added": true}`` on success.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
-        return _err(err)
-    try:
-        sch = Schematic.load(path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    sch.add_junction(x, y)
-    try:
-        _safe_save(sch, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save schematic: {exc}")
-
-    return _ok({"added": True})
-
-
-@mcp.tool()
-def schematic_add_no_connect(path: str, x: float, y: float) -> Dict[str, Any]:
-    """Add a no-connect marker at a coordinate.
-
-    Args:
-        path: Path to a ``.kicad_sch`` file (modified in-place).
-        x:    X position in mm.
-        y:    Y position in mm.
-
-    Returns:
-        ``{"added": true}`` on success.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
-        return _err(err)
-    try:
-        sch = Schematic.load(path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    sch.add_no_connect(x, y)
-    try:
-        _safe_save(sch, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save schematic: {exc}")
-
-    return _ok({"added": True})
-
-
-@mcp.tool()
+@_tool
 def schematic_search(
     path: str, query: str
 ) -> Dict[str, Any]:
@@ -951,7 +446,7 @@ def schematic_search(
     if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch"})):
         return _err(err)
     try:
-        sch = Schematic.load(path)
+        sch = Schematic.load(current_file(path))
     except Exception as exc:  # noqa: BLE001
         return _err(str(exc))
 
@@ -977,7 +472,7 @@ def schematic_search(
     return _ok(results)
 
 
-@mcp.tool()
+@_tool
 def schematic_query(
     path: str,
     question: str,
@@ -1015,7 +510,7 @@ def schematic_query(
     if not isinstance(question, str) or not question.strip():
         return _err("question must be a non-empty string.")
     try:
-        sch = Schematic.load(path)
+        sch = Schematic.load(current_file(path))
     except FileNotFoundError:
         return _err(f"File not found: {path}")
     except Exception as exc:  # noqa: BLE001
@@ -1076,11 +571,11 @@ def schematic_query(
     if any(k in q for k in ("net", "label")):
         payload["answer_type"] = "nets"
         labels = [
-            {"text": l.text, "position": _pos_dict(l.position)}
+            {"text": l.text, "position": _pos_dict(l.position), "id": l.uuid.value}
             for l in sch.labels
         ]
         global_labels = [
-            {"text": l.text, "position": _pos_dict(l.position)}
+            {"text": l.text, "position": _pos_dict(l.position), "id": l.uuid.value}
             for l in sch.global_labels
         ]
         payload["result"] = {
@@ -1104,6 +599,7 @@ def schematic_query(
                         "lib_id": s.lib_id,
                         "footprint": s.footprint,
                         "position": _pos_dict(s.position),
+                        "pins": [{"number": p.number, "name": p.name, "type": p.type} for p in sch.pins_of(s)],
                     }
                     return _ok(payload)
             return _err(f"No symbol with reference {ref!r} found.")
@@ -1134,7 +630,7 @@ def schematic_query(
 # ===========================================================================
 
 
-@mcp.tool()
+@_tool
 def symbol_lib_open(path: str) -> Dict[str, Any]:
     """Open a symbol library and list its symbols.
 
@@ -1157,7 +653,7 @@ def symbol_lib_open(path: str) -> Dict[str, Any]:
     return _ok({"path": str(path), "symbol_count": len(names), "symbols": names})
 
 
-@mcp.tool()
+@_tool
 def symbol_lib_get_symbol(path: str, name: str) -> Dict[str, Any]:
     """Get the full definition of a symbol in a library.
 
@@ -1201,7 +697,7 @@ def symbol_lib_get_symbol(path: str, name: str) -> Dict[str, Any]:
     )
 
 
-@mcp.tool()
+@_tool
 def symbol_lib_create_symbol(
     path: str,
     name: str,
@@ -1227,7 +723,7 @@ def symbol_lib_create_symbol(
         lib = SymbolLibrary.load(path)
     except FileNotFoundError:
         # Create a new empty library if the file does not exist
-        lib = SymbolLibrary()
+        lib = SymbolLibrary(version=NEW_LIBRARY_FORMAT, generator="kiassist")
     except Exception as exc:  # noqa: BLE001
         return _err(str(exc))
 
@@ -1236,9 +732,8 @@ def symbol_lib_create_symbol(
 
     sym = SymbolDef(name=name)
 
-    if properties:
-        for k, v in properties.items():
-            sym.properties.append(Property(k, v, Position(0.0, 0.0)))
+    for key, value in {"Reference": "U", "Value": name, "Footprint": "", "Datasheet": "", **(properties or {})}.items():
+        sym.set_property(key, value)
 
     if pins:
         for p_dict in pins:
@@ -1254,9 +749,7 @@ def symbol_lib_create_symbol(
                 name=p_dict.get("name", "~"),
                 number=str(p_dict.get("number", "1")),
             )
-            if not sym.units:
-                sym.units.append(SymbolUnit())
-            sym.units[0].pins.append(pin)
+            sym.add_pin(pin)
 
     lib.add_symbol(sym)
     try:
@@ -1267,7 +760,7 @@ def symbol_lib_create_symbol(
     return _ok({"created": True, "name": name})
 
 
-@mcp.tool()
+@_tool
 def symbol_lib_modify_symbol(
     path: str,
     name: str,
@@ -1293,9 +786,11 @@ def symbol_lib_modify_symbol(
     if properties is None:
         properties = {}
 
-    modified = lib.modify_symbol(name, **properties)
-    if not modified:
+    sym = lib.find_by_name(name)
+    if sym is None:
         return _err(f"Symbol '{name}' not found")
+    for key, value in properties.items():
+        sym.set_property(key, value)
 
     try:
         _safe_save(lib, path)
@@ -1305,7 +800,7 @@ def symbol_lib_modify_symbol(
     return _ok({"modified": True})
 
 
-@mcp.tool()
+@_tool
 def symbol_lib_delete_symbol(path: str, name: str) -> Dict[str, Any]:
     """Remove a symbol from a library.
 
@@ -1335,7 +830,7 @@ def symbol_lib_delete_symbol(path: str, name: str) -> Dict[str, Any]:
     return _ok({"deleted": True})
 
 
-@mcp.tool()
+@_tool
 def symbol_lib_add_pin(
     path: str,
     symbol_name: str,
@@ -1382,11 +877,7 @@ def symbol_lib_add_pin(
         name=pin_name,
         number=pin_number,
     )
-    if not sym.units:
-        sym.units.append(SymbolUnit())
-    sym.units[0].pins.append(new_pin)
-    # Clear raw_tree to force re-serialisation
-    sym.raw_tree = None  # type: ignore[assignment]
+    sym.add_pin(new_pin)
 
     try:
         _safe_save(lib, path)
@@ -1396,7 +887,7 @@ def symbol_lib_add_pin(
     return _ok({"added": True})
 
 
-@mcp.tool()
+@_tool
 def symbol_lib_bulk_update(
     path: str,
     properties: Dict[str, str],
@@ -1417,20 +908,19 @@ def symbol_lib_bulk_update(
     except Exception as exc:  # noqa: BLE001
         return _err(str(exc))
 
-    count = 0
     for sym in lib.symbols:
-        lib.modify_symbol(sym.name, **properties)
-        count += 1
+        for key, value in properties.items():
+            sym.set_property(key, value)
 
     try:
         _safe_save(lib, path)
     except Exception as exc:  # noqa: BLE001
         return _err(f"Failed to save library: {exc}")
 
-    return _ok({"updated_count": count})
+    return _ok({"updated_count": len(lib.symbols)})
 
 
-@mcp.tool()
+@_tool
 def symbol_lib_list_libraries(
     project_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -1458,7 +948,7 @@ def symbol_lib_list_libraries(
 # ===========================================================================
 
 
-@mcp.tool()
+@_tool
 def footprint_open(path: str) -> Dict[str, Any]:
     """Open a footprint file and return a summary.
 
@@ -1490,7 +980,7 @@ def footprint_open(path: str) -> Dict[str, Any]:
     )
 
 
-@mcp.tool()
+@_tool
 def footprint_get_details(path: str) -> Dict[str, Any]:
     """Get the full definition of a footprint.
 
@@ -1534,7 +1024,7 @@ def footprint_get_details(path: str) -> Dict[str, Any]:
     )
 
 
-@mcp.tool()
+@_tool
 def footprint_create(
     path: str,
     name: str,
@@ -1553,14 +1043,17 @@ def footprint_create(
         layer:       Primary copper layer (default ``"F.Cu"``).
         pads:        Optional list of pad dicts.  Each dict may contain
                      ``number``, ``type``, ``shape``, ``x``, ``y``,
-                     ``width``, ``height``, and ``layers``.
+                     ``width``, ``height``, ``drill``, and ``layers``.
 
     Returns:
         ``{"created": true, "name": "<name>"}`` on success.
     """
     if err := _validate_path(path, allowed_extensions=frozenset({".kicad_mod"})):
         return _err(err)
-    fp = Footprint(name=name, description=description, tags=tags, layer=layer)
+    fp = Footprint(
+        name=name, description=description, tags=tags, layer=layer,
+        version=NEW_FOOTPRINT_FORMAT, generator="kiassist",
+    )
 
     if pads:
         for p_dict in pads:
@@ -1572,7 +1065,8 @@ def footprint_create(
                 y=float(p_dict.get("y", 0.0)),
                 width=float(p_dict.get("width", 1.0)),
                 height=float(p_dict.get("height", 1.0)),
-                layers=p_dict.get("layers", [layer]),
+                layers=p_dict.get("layers"),
+                drill=float(p_dict.get("drill") or 0.0),
             )
 
     try:
@@ -1583,7 +1077,7 @@ def footprint_create(
     return _ok({"created": True, "name": name})
 
 
-@mcp.tool()
+@_tool
 def footprint_modify(
     path: str,
     description: Optional[str] = None,
@@ -1611,8 +1105,6 @@ def footprint_modify(
     if tags is not None:
         fp.tags = tags
 
-    # Clear raw_tree to force re-serialisation
-    fp.raw_tree = None  # type: ignore[assignment]
     try:
         _safe_save(fp, path)
     except Exception as exc:  # noqa: BLE001
@@ -1621,7 +1113,7 @@ def footprint_modify(
     return _ok({"modified": True})
 
 
-@mcp.tool()
+@_tool
 def footprint_add_pad(
     path: str,
     number: str,
@@ -1645,7 +1137,7 @@ def footprint_add_pad(
         x, y:     Center position in mm.
         width:    Pad width in mm.
         height:   Pad height in mm.
-        layers:   Layer list (default ``["F.Cu", "F.Paste", "F.Mask"]``).
+        layers:   Layer list (the usual layers for the pad type by default).
         drill:    Drill diameter in mm for through-hole pads (optional).
 
     Returns:
@@ -1658,12 +1150,6 @@ def footprint_add_pad(
     except Exception as exc:  # noqa: BLE001
         return _err(str(exc))
 
-    if layers is None:
-        if pad_type == "thru_hole":
-            layers = ["*.Cu", "*.Mask", "F.Paste"]
-        else:
-            layers = ["F.Cu", "F.Paste", "F.Mask"]
-
     fp.add_pad(
         number=number,
         pad_type=pad_type,
@@ -1673,7 +1159,7 @@ def footprint_add_pad(
         width=width,
         height=height,
         layers=layers,
-        drill=drill,
+        drill=drill or 0.0,
     )
     try:
         _safe_save(fp, path)
@@ -1683,7 +1169,7 @@ def footprint_add_pad(
     return _ok({"added": True})
 
 
-@mcp.tool()
+@_tool
 def footprint_remove_pad(path: str, number: str) -> Dict[str, Any]:
     """Remove a pad from a footprint by pad number.
 
@@ -1713,7 +1199,7 @@ def footprint_remove_pad(path: str, number: str) -> Dict[str, Any]:
     return _ok({"removed": True})
 
 
-@mcp.tool()
+@_tool
 def footprint_renumber_pads(path: str, start: int = 1) -> Dict[str, Any]:
     """Renumber all pads sequentially starting from *start*.
 
@@ -1740,7 +1226,7 @@ def footprint_renumber_pads(path: str, start: int = 1) -> Dict[str, Any]:
     return _ok({"renumbered": len(fp.pads)})
 
 
-@mcp.tool()
+@_tool
 def footprint_list_libraries(
     project_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -1764,27 +1250,124 @@ def footprint_list_libraries(
 
 
 # ===========================================================================
-# 2.5  IPC Bridge Tools
+# 2.5  KiCad: status, edits
 # ===========================================================================
 
 
-@mcp.tool()
-def kicad_list_instances() -> Dict[str, Any]:
-    """List all currently running KiCad instances.
+@_tool
+def kicad_status() -> Dict[str, Any]:
+    """Say which KiCad is installed and which designs are open in it.
 
-    Returns:
-        List of instance dicts with ``project_name``, ``project_path``,
-        and ``socket_path``.
+    Every open design is listed with its file, whether it has changes that are
+    not saved, and the sheet the user is looking at.
     """
     try:
-        instances = detect_kicad_instances()
-    except Exception as exc:  # noqa: BLE001
+        return _ok(kicad_editor.status())
+    except KiCadError as exc:
         return _err(str(exc))
 
-    return _ok(instances)
+
+@_tool
+def kicad_draft(path: str, changes: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Work out changes to a schematic or board on a copy, and check them.
+
+    This is the only way to edit a design.  Nothing in the design changes until
+    ``kicad_place`` is called with the ``draft_id`` that is returned.  Put
+    everything that belongs together into one draft: it becomes one undo step.
+    The result says which pins changed their net, and which ERC or DRC issues
+    are new.  If something is not as intended, make a corrected draft.
+
+    Pins are written ``"U1.5"`` or ``"U1.SDA"``.  Lengths are in millimetres and
+    y points down.  Leave out what is optional (in brackets) to get KiCad's
+    usual choice.
+
+    Schematic actions (each change is an object with ``action`` and these keys):
+
+    * add_symbol: lib_id, near or x and y, [name, value, footprint, fields, rotation, mirror, unit, reference, dnp, sheet].
+      ``near`` is the reference of a part; a free place beside it is used.
+      ``name`` is a name of your own for the part in later changes, because its reference is only known afterwards.
+    * edit_symbol: reference, [value, footprint, fields, dnp, new_reference]
+    * move_symbol: reference, [x, y, rotation, mirror, unit].  Wires do not follow.
+    * connect: pins, [net].  With net, each pin gets that net's power symbol or label. Without, the pins are wired together.
+    * add_no_connect: pins
+    * add_wire: points (each [x, y] or a pin), [sheet]
+    * add_label: text, pin or x and y, [kind (local, global, hierarchical), shape, direction, sheet]
+    * remove: references and/or ids (of wires, labels and so on)
+
+    Board actions:
+
+    * update_from_schematic: [delete_extra].  Brings in new parts and nets. Must be the only change of its draft.
+    * move_footprint: reference, [x, y, rotation, side (front, back)].  Tracks do not follow.
+    * add_track: points (each [x, y] or a pad), [layer, net, width]
+    * add_via: net, x, y, [diameter, drill]
+    * add_footprint: lib_id, x, y, [rotation, side, reference].  For things like mounting holes; parts come from the schematic.
+    * remove: references and/or ids
+
+    Example: a bypass capacitor next to U3::
+
+        [{"action": "add_symbol", "lib_id": "Device:C", "name": "cap", "near": "U3", "value": "100nF",
+          "footprint": "Capacitor_SMD:C_0402_1005Metric"},
+         {"action": "connect", "pins": ["cap.1"], "net": "+3V3"},
+         {"action": "connect", "pins": ["cap.2"], "net": "GND"}]
+
+    Args:
+        path:    Absolute path of the project, the schematic or one of its sheets, or the board.
+        changes: The changes, made in this order.
+    """
+    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pro", ".kicad_sch", ".kicad_pcb"})):
+        return _err(err)
+    try:
+        return _ok(drafts.make(path, changes).to_dict())
+    except KiCadError as exc:
+        return _err(str(exc))
 
 
-@mcp.tool()
+@_tool
+def kicad_place(draft_id: str) -> Dict[str, Any]:
+    """Put a draft into the design.
+
+    When the design is open in KiCad, it changes there as one undo step and the
+    user decides when to save.  Otherwise its files are changed.  The user sees
+    the draft and has to agree first.
+
+    Args:
+        draft_id: From ``kicad_draft``.
+    """
+    try:
+        return _ok(drafts.place(draft_id))
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def kicad_undo(draft_id: str) -> Dict[str, Any]:
+    """Take back a draft that was placed.
+
+    Args:
+        draft_id: The one given to ``kicad_place``.
+    """
+    try:
+        return _ok(drafts.undo(draft_id))
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def kicad_show(path: str, references: Optional[List[str]] = None, ids: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Select parts in the open KiCad and move the view to them.
+
+    Args:
+        path:       Absolute path of the schematic or board.
+        references: Parts to show, for example ``["R5", "U1"]``.
+        ids:        Other items to show, for example from an ERC issue.
+    """
+    try:
+        return _ok(kicad_editor.show(path, references or (), ids or ()))
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
 def kicad_get_project_info(project_path: str) -> Dict[str, Any]:
     """Get information about an open KiCad project.
 
@@ -1804,13 +1387,8 @@ def kicad_get_project_info(project_path: str) -> Dict[str, Any]:
     schematics = [str(p) for p in project_dir.rglob("*.kicad_sch")]
     pcb_files = [str(p) for p in project_dir.rglob("*.kicad_pcb")]
 
-    is_open = False
-    try:
-        open_paths = get_open_project_paths()
-        norm = os.path.normpath(os.path.abspath(project_path))
-        is_open = any(os.path.normpath(os.path.abspath(p)) == norm for p in open_paths)
-    except Exception:  # noqa: BLE001
-        pass
+    folder = project_dir.resolve()
+    is_open = any(editor.project_dir and Path(editor.project_dir).resolve() == folder for editor in running_editors())
 
     return _ok(
         {
@@ -1822,145 +1400,12 @@ def kicad_get_project_info(project_path: str) -> Dict[str, Any]:
     )
 
 
-@mcp.tool()
-def kicad_save_schematic(file_path: str) -> Dict[str, Any]:
-    """Save an open KiCad schematic or PCB file via the IPC API (``SaveDocument``).
-
-    Requires ``kicad-python`` (kipy) to be installed and a running KiCad 9+
-    instance with the IPC API server enabled (Preferences → Plugins → Enable
-    API server).
-
-    Args:
-        file_path: Path to the ``.kicad_sch`` or ``.kicad_pcb`` file to save.
-
-    Returns:
-        ``{"triggered": true, "method": "ipc", "socket": "<path>"}`` on success,
-        or an error dict if kipy is unavailable or the file is not currently
-        open in any running KiCad instance.
-    """
-    if err := _validate_path(file_path, allowed_extensions=frozenset({".kicad_sch", ".kicad_pcb"})):
-        return _err(err)
-    from .kicad_ipc import ipc_save_document
-
-    try:
-        result = ipc_save_document(file_path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"ipc_save_document raised: {exc}")
-
-    if result.get("success"):
-        return _ok({"triggered": True, "method": "ipc", "socket": result.get("socket", "")})
-    return _err(result.get("error", "Unknown IPC save error"))
-
-
-@mcp.tool()
-def kicad_reload_schematic(file_path: str) -> Dict[str, Any]:
-    """Reload a KiCad schematic or PCB from disk via the IPC API (``RevertDocument`` + ``RefreshEditor``).
-
-    Calls ``RevertDocument`` to discard any unsaved in-memory changes and
-    re-read the file from disk, then ``RefreshEditor`` to force a UI redraw.
-
-    Requires ``kicad-python`` (kipy) to be installed and a running KiCad 9+
-    instance with the IPC API server enabled.
-
-    Args:
-        file_path: Path to the ``.kicad_sch`` or ``.kicad_pcb`` file to reload.
-
-    Returns:
-        ``{"triggered": true, "method": "ipc", "socket": "<path>"}`` on success,
-        or an error dict if kipy is unavailable or the file is not currently
-        open in any running KiCad instance.
-    """
-    if err := _validate_path(file_path, allowed_extensions=frozenset({".kicad_sch", ".kicad_pcb"})):
-        return _err(err)
-    from .kicad_ipc import ipc_revert_document
-
-    try:
-        result = ipc_revert_document(file_path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"ipc_revert_document raised: {exc}")
-
-    if result.get("success"):
-        return _ok({"triggered": True, "method": "ipc", "socket": result.get("socket", "")})
-    return _err(result.get("error", "Unknown IPC reload error"))
-
-
-@mcp.tool()
-def kicad_get_board_info(path: str) -> Dict[str, Any]:
-    """Read board information from a PCB file (read-only).
-
-    Args:
-        path: Path to a ``.kicad_pcb`` file.
-
-    Returns:
-        Dict with ``net_count``, ``footprint_count``, ``track_count``,
-        ``via_count``, and ``layer_stackup``.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pcb"})):
-        return _err(err)
-    try:
-        board = PCBBoard.load(path)
-    except FileNotFoundError:
-        return _err(f"File not found: {path}")
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    return _ok(
-        {
-            "path": str(path),
-            "net_count": len(board.nets),
-            "footprint_count": len(board.footprints),
-            "track_count": len(board.tracks),
-            "via_count": len(board.vias),
-            "layer_stackup": board.get_layer_stackup(),
-        }
-    )
-
-
-# ===========================================================================
-# 2.5b  Phase 5 — IPC Save/Reload Workflow Tools
-# ===========================================================================
-
-
-@mcp.tool()
-def kicad_check_file_status(path: str) -> Dict[str, Any]:
-    """Check whether a KiCad file is open in a live KiCad instance (Phase 5.1).
-
-    Returns information about the file's current state on disk and whether it
-    is currently open in a running KiCad editor.  Use this before any file edit
-    to decide whether a save/reload cycle is needed.
-
-    Args:
-        path: Path to a ``.kicad_sch`` or ``.kicad_pcb`` file.
-
-    Returns:
-        Dict with:
-
-        * ``path`` – resolved absolute path.
-        * ``exists`` – ``true`` if the file exists on disk.
-        * ``mtime`` – last-modified POSIX timestamp, or ``null``.
-        * ``open_in_kicad`` – ``true`` if a running KiCad instance has the
-          file open.
-        * ``bak_exists`` – ``true`` if a ``.bak`` backup is present.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sch", ".kicad_pcb"})):
-        return _err(err)
-    try:
-        from .ipc_workflow import check_file_status
-    except ImportError as exc:
-        return _err(f"ipc_workflow module unavailable: {exc}")
-
-    try:
-        return _ok(check_file_status(path))
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-
 # ---------------------------------------------------------------------------
 # Validation tools (ERC, DRC, structural lint) — see :mod:`validation`.
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool()
+@_tool
 def schematic_lint(path: str) -> Dict[str, Any]:
     """Run pure-Python sanity checks on a schematic file.
 
@@ -1981,12 +1426,12 @@ def schematic_lint(path: str) -> Dict[str, Any]:
     from .validation import schematic_lint as _lint
 
     try:
-        return _ok(_lint(path).to_dict())
+        return _ok(_lint(current_file(path)).to_dict())
     except Exception as exc:  # noqa: BLE001
         return _err(f"schematic_lint failed: {exc}")
 
 
-@mcp.tool()
+@_tool
 def schematic_run_erc(path: str) -> Dict[str, Any]:
     """Run KiCad's authoritative ERC via ``kicad-cli sch erc``.
 
@@ -2000,12 +1445,12 @@ def schematic_run_erc(path: str) -> Dict[str, Any]:
     from .validation import run_sch_erc
 
     try:
-        return _ok(run_sch_erc(path).to_dict())
+        return _ok(run_sch_erc(current_file(path)).to_dict())
     except Exception as exc:  # noqa: BLE001
         return _err(f"schematic_run_erc failed: {exc}")
 
 
-@mcp.tool()
+@_tool
 def pcb_run_drc(path: str) -> Dict[str, Any]:
     """Run KiCad's DRC via ``kicad-cli pcb drc``.
 
@@ -2018,630 +1463,173 @@ def pcb_run_drc(path: str) -> Dict[str, Any]:
     from .validation import run_pcb_drc
 
     try:
-        return _ok(run_pcb_drc(path).to_dict())
+        return _ok(run_pcb_drc(current_file(path)).to_dict())
     except Exception as exc:  # noqa: BLE001
         return _err(f"pcb_run_drc failed: {exc}")
 
 
-@mcp.tool()
-async def kicad_edit_file_pipeline(
-    file_path: str,
-    tool_name: str,
-    tool_args: str = "{}",
-    save_before_edit: bool = True,
-    reload_after_edit: bool = True,
-) -> Dict[str, Any]:
-    """Orchestrate the full IPC save → direct-file-edit → IPC reload pipeline (Phase 5.3).
+# ===========================================================================
+# 2.6  Reading boards
+# ===========================================================================
 
-    **When to use this tool:**  call it whenever you want to edit a KiCad file
-    (``.kicad_sch`` or ``.kicad_pcb``) that may be open in a live KiCad
-    instance.  It handles the full workflow automatically:
 
-    1. **IPC detection** — checks via KiCad's IPC socket whether the file is
-       currently open.  If it is not open, steps 2 and 6 are skipped.
-    2. **IPC save** (if open) — calls ``SaveDocument`` via the kipy IPC API so
-       any unsaved KiCad changes are flushed to disk before the edit.
-    3. **Advisory file lock** — acquires an OS-level lock to prevent concurrent
-       modifications from other processes.
-    4. **Direct file edit** — invokes *tool_name* with *tool_args*; KiAssist's
-       custom parsers write directly to the ``.kicad_sch`` / ``.kicad_pcb`` file
-       on disk (this never modifies KiCad's in-memory state directly).
-    5. **Rollback** — if the edit fails, the ``.bak`` backup created by
-       ``_safe_save`` is restored automatically.
-    6. **IPC reload** (if open and edit succeeded) — calls ``RevertDocument`` +
-       ``RefreshEditor`` via kipy so KiCad re-reads the updated file from disk
-       and refreshes its UI.
-
-    Args:
-        file_path:         Path to the ``.kicad_sch`` or ``.kicad_pcb`` file
-                           being edited.
-        tool_name:         Name of the MCP tool that performs the actual edit
-                           (e.g. ``"schematic_add_symbol"``).
-        tool_args:         JSON-encoded dict of arguments for *tool_name*.
-        save_before_edit:  Trigger save before the edit (default ``true``).
-        reload_after_edit: Trigger reload after the edit (default ``true``).
-
-    Returns:
-        The return value of *tool_name* annotated with a ``pipeline`` dict
-        containing:
-
-        * ``file_was_open_in_kicad`` — ``true`` if the file was detected open.
-        * ``save_triggered`` — ``true`` if the IPC save succeeded.
-        * ``reload_triggered`` — ``true`` if the IPC reload succeeded.
-    """
-    if err := _validate_path(file_path, allowed_extensions=frozenset({".kicad_sch", ".kicad_pcb"})):
+def _load_board(path: str) -> PCBBoard | Dict[str, Any]:
+    """Return the board at *path*, or the error to answer with."""
+    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pcb"})):
         return _err(err)
     try:
-        from .ipc_workflow import SchematicEditPipeline
-    except ImportError as exc:
-        return _err(f"ipc_workflow module unavailable: {exc}")
-
-    try:
-        args: Dict[str, Any] = json.loads(tool_args) if isinstance(tool_args, str) else tool_args
-    except json.JSONDecodeError as exc:
-        return _err(f"Invalid JSON in tool_args: {exc}")
-
-    try:
-        pipeline = SchematicEditPipeline(
-            file_path,
-            save_before_edit=save_before_edit,
-            reload_after_edit=reload_after_edit,
-        )
-        result = await pipeline.run(tool_name, args)
-        return result  # type: ignore[return-value]
+        return PCBBoard.load(current_file(path))
+    except FileNotFoundError:
+        return _err(f"File not found: {path}")
     except Exception as exc:  # noqa: BLE001
-        return _err(f"Pipeline execution failed: {exc}")
+        return _err(f"Failed to read the board: {exc}")
 
 
-# ===========================================================================
-# 2.6  PCB Editor Tools
-# ===========================================================================
+def _footprint_dict(footprint: PCBFootprint) -> Dict[str, Any]:
+    return {
+        "reference": footprint.reference,
+        "value": footprint.value,
+        "name": footprint.name,
+        "layer": footprint.layer,
+        "position": _pos_dict(footprint.position),
+    }
 
 
-@mcp.tool()
+@_tool
 def pcb_open(path: str) -> Dict[str, Any]:
-    """Open a PCB file and return a full board summary.
+    """Read a board and return a summary with its nets and parts.
 
     Args:
         path: Path to a ``.kicad_pcb`` file.
 
     Returns:
-        Dict with ``version``, ``net_count``, ``footprint_count``,
-        ``track_count``, ``via_count``, ``layer_stackup``, ``nets``,
-        and ``footprints`` (reference + value + layer + position for each).
+        Dict with ``version``, ``net_count``, ``footprint_count``, ``track_count``, ``via_count``,
+        ``layers`` (copper), ``nets`` and ``footprints``.
     """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pcb"})):
-        return _err(err)
-    try:
-        board = PCBBoard.load(path)
-    except FileNotFoundError:
-        return _err(f"File not found: {path}")
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    return _ok(
-        {
-            "path": str(path),
-            "version": board.version,
-            "net_count": len(board.nets),
-            "footprint_count": len(board.footprints),
-            "track_count": len(board.tracks),
-            "via_count": len(board.vias),
-            "layer_stackup": board.get_layer_stackup(),
-            "nets": [{"number": n.number, "name": n.name} for n in board.nets],
-            "footprints": [
-                {
-                    "reference": fp.reference,
-                    "value": fp.value,
-                    "name": fp.name,
-                    "layer": fp.layer,
-                    "position": _pos_dict(fp.position),
-                }
-                for fp in board.footprints
-            ],
-        }
-    )
+    board = _load_board(path)
+    if isinstance(board, dict):
+        return board
+    return _ok({
+        "path": str(path),
+        "version": board.version,
+        "net_count": len(board.nets),
+        "footprint_count": len(board.footprints),
+        "track_count": len(board.tracks),
+        "via_count": len(board.vias),
+        "layers": board.layers,
+        "nets": board.nets,
+        "footprints": [_footprint_dict(footprint) for footprint in board.footprints],
+    })
 
 
-@mcp.tool()
-def pcb_new(path: str) -> Dict[str, Any]:
-    """Create a new, empty PCB file.
-
-    Args:
-        path: Destination ``.kicad_pcb`` file path (written immediately).
-
-    Returns:
-        ``{"created": true, "path": "<path>"}`` on success.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pcb"})):
-        return _err(err)
-    board = PCBBoard.new()
-    try:
-        _safe_save(board, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to write PCB file: {exc}")
-    return _ok({"created": True, "path": str(path)})
-
-
-@mcp.tool()
+@_tool
 def pcb_get_layer_stackup(path: str) -> Dict[str, Any]:
-    """Get the ordered list of copper layers in a PCB file.
+    """List the copper layers of a board from front to back.
 
     Args:
         path: Path to a ``.kicad_pcb`` file.
-
-    Returns:
-        ``{"layers": [...]}`` — ordered list of copper layer name strings.
     """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pcb"})):
-        return _err(err)
-    try:
-        board = PCBBoard.load(path)
-    except FileNotFoundError:
-        return _err(f"File not found: {path}")
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-    return _ok({"layers": board.get_layer_stackup()})
+    board = _load_board(path)
+    return board if isinstance(board, dict) else _ok({"layers": board.layers})
 
 
-@mcp.tool()
+@_tool
 def pcb_list_nets(path: str) -> Dict[str, Any]:
-    """List all nets defined in a PCB file.
+    """List the names of all nets on a board.
 
     Args:
         path: Path to a ``.kicad_pcb`` file.
-
-    Returns:
-        List of dicts with ``number`` and ``name`` for each net.
     """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pcb"})):
-        return _err(err)
-    try:
-        board = PCBBoard.load(path)
-    except FileNotFoundError:
-        return _err(f"File not found: {path}")
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-    return _ok([{"number": n.number, "name": n.name} for n in board.nets])
+    board = _load_board(path)
+    return board if isinstance(board, dict) else _ok(board.nets)
 
 
-@mcp.tool()
-def pcb_add_net(path: str, name: str) -> Dict[str, Any]:
-    """Add a new net to a PCB file.
-
-    Args:
-        path: Path to a ``.kicad_pcb`` file (modified in-place).
-        name: Net name string (e.g. ``"PWR_3V3"``).
-
-    Returns:
-        ``{"added": true, "number": N, "name": "<name>"}`` on success.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pcb"})):
-        return _err(err)
-    try:
-        board = PCBBoard.load(path)
-    except FileNotFoundError:
-        return _err(f"File not found: {path}")
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    if board.get_net(name) is not None:
-        return _err(f"Net '{name}' already exists")
-
-    try:
-        net = board.add_net(name)
-    except ValueError as exc:
-        return _err(str(exc))
-
-    try:
-        _safe_save(board, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save PCB file: {exc}")
-
-    return _ok({"added": True, "number": net.number, "name": net.name})
-
-
-@mcp.tool()
+@_tool
 def pcb_list_footprints(path: str) -> Dict[str, Any]:
-    """List all footprint instances placed on the board.
+    """List every part on a board with its value, footprint, side and position.
 
     Args:
         path: Path to a ``.kicad_pcb`` file.
-
-    Returns:
-        List of dicts with ``reference``, ``value``, ``name``, ``layer``,
-        and ``position`` for each footprint.
     """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pcb"})):
-        return _err(err)
-    try:
-        board = PCBBoard.load(path)
-    except FileNotFoundError:
-        return _err(f"File not found: {path}")
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-    return _ok(
-        [
-            {
-                "reference": fp.reference,
-                "value": fp.value,
-                "name": fp.name,
-                "layer": fp.layer,
-                "position": _pos_dict(fp.position),
-            }
-            for fp in board.footprints
-        ]
-    )
+    board = _load_board(path)
+    return board if isinstance(board, dict) else _ok([_footprint_dict(fp) for fp in board.footprints])
 
 
-@mcp.tool()
+@_tool
 def pcb_get_footprint(path: str, reference: str) -> Dict[str, Any]:
-    """Get detailed information for a specific footprint on the board.
+    """Get one part on a board with its pads.
 
     Args:
         path:      Path to a ``.kicad_pcb`` file.
         reference: Reference designator (e.g. ``"R1"``).
 
     Returns:
-        Dict with ``reference``, ``value``, ``name``, ``layer``,
-        ``position``, ``pad_count``, and ``pads`` (number, type, shape,
-        position, size, net for each pad).
+        The part with ``pads``: number, type, shape, position on the board, size and net.
     """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pcb"})):
-        return _err(err)
-    try:
-        board = PCBBoard.load(path)
-    except FileNotFoundError:
-        return _err(f"File not found: {path}")
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    fp = board.get_footprint(reference)
-    if fp is None:
+    board = _load_board(path)
+    if isinstance(board, dict):
+        return board
+    footprint = board.get_footprint(reference)
+    if footprint is None:
         return _err(f"Footprint '{reference}' not found")
+    return _ok({
+        **_footprint_dict(footprint),
+        "pad_count": len(footprint.pads),
+        "pads": [
+            {
+                "number": pad.number, "type": pad.type, "shape": pad.shape, "position": _pos_dict(pad.position),
+                "size": {"width": pad.width, "height": pad.height}, "net": pad.net,
+            }
+            for pad in footprint.pads
+        ],
+    })
 
-    pads: List[Dict[str, Any]] = []
-    if fp.raw_tree:
-        for pad_node in _find_all(fp.raw_tree, "pad"):
-            num = str(pad_node[1]) if len(pad_node) > 1 else ""
-            pad_type = str(pad_node[2]) if len(pad_node) > 2 else ""
-            pad_shape = str(pad_node[3]) if len(pad_node) > 3 else ""
-            at_node = _find(pad_node, "at")
-            size_node = _find(pad_node, "size")
-            net_node = _find(pad_node, "net")
-            pos = _parse_position(at_node) if at_node else None
-            width = float(size_node[1]) if size_node and len(size_node) > 1 else 0.0
-            height = float(size_node[2]) if size_node and len(size_node) > 2 else 0.0
-            net_name = str(net_node[2]) if net_node and len(net_node) > 2 else ""
-            pads.append(
-                {
-                    "number": num,
-                    "type": pad_type,
-                    "shape": pad_shape,
-                    "position": _pos_dict(pos) if pos else None,
-                    "size": {"width": width, "height": height},
-                    "net": net_name,
-                }
-            )
 
-    return _ok(
+@_tool
+def pcb_list_tracks(path: str, net: str = "") -> Dict[str, Any]:
+    """List the tracks of a board, or those of one net.
+
+    Args:
+        path: Path to a ``.kicad_pcb`` file.
+        net:  Name of a net.
+
+    Returns:
+        List of dicts with ``start``, ``end``, ``layer``, ``width``, ``net`` and ``id``.
+    """
+    board = _load_board(path)
+    if isinstance(board, dict):
+        return board
+    return _ok([
         {
-            "reference": fp.reference,
-            "value": fp.value,
-            "name": fp.name,
-            "layer": fp.layer,
-            "position": _pos_dict(fp.position),
-            "pad_count": len(pads),
-            "pads": pads,
+            "start": {"x": track.start.x, "y": track.start.y},
+            "end": {"x": track.end.x, "y": track.end.y},
+            "layer": track.layer, "width": track.width, "net": track.net, "id": track.uuid,
         }
-    )
+        for track in board.tracks if not net or track.net == net
+    ])
 
 
-@mcp.tool()
-def pcb_add_footprint(
-    path: str,
-    name: str,
-    reference: str,
-    value: str,
-    layer: str = "F.Cu",
-    x: float = 0.0,
-    y: float = 0.0,
-    angle: float = 0.0,
-) -> Dict[str, Any]:
-    """Place a footprint on the board.
-
-    Args:
-        path:      Path to a ``.kicad_pcb`` file (modified in-place).
-        name:      Footprint library identifier (e.g.
-                   ``"Resistor_SMD:R_0402_1005Metric"``).
-        reference: Reference designator (e.g. ``"R2"``).
-        value:     Component value string.
-        layer:     Primary copper layer (``"F.Cu"`` or ``"B.Cu"``).
-        x, y:      Position in mm.
-        angle:     Rotation angle in degrees.
-
-    Returns:
-        ``{"added": true, "reference": "<ref>"}`` on success.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pcb"})):
-        return _err(err)
-    try:
-        board = PCBBoard.load(path)
-    except FileNotFoundError:
-        return _err(f"File not found: {path}")
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    board.add_footprint(name, reference, value, layer, x, y, angle)
-    try:
-        _safe_save(board, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save PCB file: {exc}")
-
-    return _ok({"added": True, "reference": reference})
-
-
-@mcp.tool()
-def pcb_remove_footprint(path: str, reference: str) -> Dict[str, Any]:
-    """Remove a footprint from the board by reference designator.
-
-    Args:
-        path:      Path to a ``.kicad_pcb`` file (modified in-place).
-        reference: Reference designator to remove (e.g. ``"R1"``).
-
-    Returns:
-        ``{"removed": true}`` on success, or an error if not found.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pcb"})):
-        return _err(err)
-    try:
-        board = PCBBoard.load(path)
-    except FileNotFoundError:
-        return _err(f"File not found: {path}")
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    if not board.remove_footprint(reference):
-        return _err(f"Footprint '{reference}' not found")
-
-    try:
-        _safe_save(board, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save PCB file: {exc}")
-
-    return _ok({"removed": True})
-
-
-@mcp.tool()
-def pcb_move_footprint(
-    path: str,
-    reference: str,
-    x: float,
-    y: float,
-    angle: float = 0.0,
-) -> Dict[str, Any]:
-    """Move and/or rotate a footprint to a new position.
-
-    Pads, graphics, and all other sub-elements of the footprint are
-    preserved because the position is updated in the raw S-expression
-    tree rather than by re-serialising from dataclass fields.
-
-    Args:
-        path:      Path to a ``.kicad_pcb`` file (modified in-place).
-        reference: Reference designator (e.g. ``"R1"``).
-        x, y:      New position in mm.
-        angle:     New rotation angle in degrees (default 0.0).
-
-    Returns:
-        ``{"moved": true, "reference": "<ref>", "x": x, "y": y, "angle": angle}``
-        on success.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pcb"})):
-        return _err(err)
-    try:
-        board = PCBBoard.load(path)
-    except FileNotFoundError:
-        return _err(f"File not found: {path}")
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    fp = board.get_footprint(reference)
-    if fp is None:
-        return _err(f"Footprint '{reference}' not found")
-
-    # Update position in the raw tree in-place so all pads and sub-elements
-    # are preserved (PCBFootprint.to_tree() only reconstructs a skeleton).
-    if fp.raw_tree is not None:
-        at_node = _find(fp.raw_tree, "at")
-        if at_node is not None:
-            at_node[1] = x
-            at_node[2] = y
-            if len(at_node) > 3:
-                at_node[3] = angle
-            elif angle != 0.0:
-                at_node.append(angle)
-    fp.position = Position(x, y, angle)
-
-    try:
-        _safe_save(board, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save PCB file: {exc}")
-
-    return _ok({"moved": True, "reference": reference, "x": x, "y": y, "angle": angle})
-
-
-@mcp.tool()
-def pcb_list_tracks(path: str) -> Dict[str, Any]:
-    """List all copper track segments in a PCB file.
+@_tool
+def pcb_list_vias(path: str, net: str = "") -> Dict[str, Any]:
+    """List the vias of a board, or those of one net.
 
     Args:
         path: Path to a ``.kicad_pcb`` file.
+        net:  Name of a net.
 
     Returns:
-        List of dicts with ``start``, ``end``, ``layer``, ``width``,
-        and ``net`` (net number) for each track segment.
+        List of dicts with ``position``, ``drill``, ``size``, ``layer_from``, ``layer_to``, ``net`` and ``id``.
     """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pcb"})):
-        return _err(err)
-    try:
-        board = PCBBoard.load(path)
-    except FileNotFoundError:
-        return _err(f"File not found: {path}")
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    # Build a net-number-to-name lookup for richer output
-    net_names: Dict[int, str] = {n.number: n.name for n in board.nets}
-
-    return _ok(
-        [
-            {
-                "start": {"x": t.start.x, "y": t.start.y},
-                "end": {"x": t.end.x, "y": t.end.y},
-                "layer": t.layer,
-                "width": t.width,
-                "net": t.net,
-                "net_name": net_names.get(t.net, ""),
-            }
-            for t in board.tracks
-        ]
-    )
-
-
-@mcp.tool()
-def pcb_add_track(
-    path: str,
-    x1: float,
-    y1: float,
-    x2: float,
-    y2: float,
-    layer: str = "F.Cu",
-    width: float = 0.25,
-    net: str = "",
-) -> Dict[str, Any]:
-    """Add a copper track segment to a PCB file.
-
-    Args:
-        path:   Path to a ``.kicad_pcb`` file (modified in-place).
-        x1, y1: Start coordinate in mm.
-        x2, y2: End coordinate in mm.
-        layer:  Copper layer name (e.g. ``"F.Cu"``).
-        width:  Track width in mm.
-        net:    Net name string, numeric string (``"1"``), or ``""`` for
-                unconnected.  Digit-only strings are converted to net numbers
-                so that passing ``"1"`` resolves to net number 1, not a
-                search for a net *named* ``"1"``.
-
-    Returns:
-        ``{"added": true, "net": <net_number>}`` on success.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pcb"})):
-        return _err(err)
-    try:
-        board = PCBBoard.load(path)
-    except FileNotFoundError:
-        return _err(f"File not found: {path}")
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    # Resolve net: digit-only strings are treated as net numbers so that
-    # passing "1" reaches net number 1, not a net named "1".
-    net_arg: int | str = int(net) if net and net.isdigit() else (net or 0)
-    track = board.add_track(x1, y1, x2, y2, layer, width, net_arg)
-    try:
-        _safe_save(board, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save PCB file: {exc}")
-
-    return _ok({"added": True, "net": track.net})
-
-
-@mcp.tool()
-def pcb_list_vias(path: str) -> Dict[str, Any]:
-    """List all vias in a PCB file.
-
-    Args:
-        path: Path to a ``.kicad_pcb`` file.
-
-    Returns:
-        List of dicts with ``position``, ``drill``, ``size``,
-        ``layer_from``, ``layer_to``, ``net``, and ``net_name``
-        for each via.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pcb"})):
-        return _err(err)
-    try:
-        board = PCBBoard.load(path)
-    except FileNotFoundError:
-        return _err(f"File not found: {path}")
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    net_names: Dict[int, str] = {n.number: n.name for n in board.nets}
-
-    return _ok(
-        [
-            {
-                "position": {"x": v.position.x, "y": v.position.y},
-                "drill": v.drill,
-                "size": v.size,
-                "layer_from": v.layer_from,
-                "layer_to": v.layer_to,
-                "net": v.net,
-                "net_name": net_names.get(v.net, ""),
-            }
-            for v in board.vias
-        ]
-    )
-
-
-@mcp.tool()
-def pcb_add_via(
-    path: str,
-    x: float,
-    y: float,
-    net: str = "",
-    drill: float = 0.8,
-    size: float = 1.6,
-    layer_from: str = "F.Cu",
-    layer_to: str = "B.Cu",
-) -> Dict[str, Any]:
-    """Add a copper via to a PCB file.
-
-    Args:
-        path:       Path to a ``.kicad_pcb`` file (modified in-place).
-        x, y:       Via centre position in mm.
-        net:        Net name string, numeric string (``"1"``), or ``""`` for
-                    unconnected.  Digit-only strings are converted to net
-                    numbers so that passing ``"1"`` resolves to net number 1,
-                    not a search for a net *named* ``"1"``.
-        drill:      Drill diameter in mm (default 0.8).
-        size:       Pad diameter in mm (default 1.6).
-        layer_from: Top copper layer (default ``"F.Cu"``).
-        layer_to:   Bottom copper layer (default ``"B.Cu"``).
-
-    Returns:
-        ``{"added": true, "net": <net_number>}`` on success.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pcb"})):
-        return _err(err)
-    try:
-        board = PCBBoard.load(path)
-    except FileNotFoundError:
-        return _err(f"File not found: {path}")
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    # Resolve net: digit-only strings are treated as net numbers so that
-    # passing "1" reaches net number 1, not a net named "1".
-    net_arg: int | str = int(net) if net and net.isdigit() else (net or 0)
-    via = board.add_via(x, y, net_arg, drill, size, layer_from, layer_to)
-    try:
-        _safe_save(board, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save PCB file: {exc}")
-
-    return _ok({"added": True, "net": via.net})
+    board = _load_board(path)
+    if isinstance(board, dict):
+        return board
+    return _ok([
+        {
+            "position": {"x": via.position.x, "y": via.position.y}, "drill": via.drill, "size": via.size,
+            "layer_from": via.layer_from, "layer_to": via.layer_to, "net": via.net, "id": via.uuid,
+        }
+        for via in board.vias if not net or via.net == net
+    ])
 
 
 # ===========================================================================
@@ -2649,110 +1637,36 @@ def pcb_add_via(
 # ===========================================================================
 
 
-@mcp.tool()
-def project_create(
-    directory: str,
-    name: str,
-    overwrite: bool = False,
-) -> Dict[str, Any]:
-    """Scaffold a new KiCad project on disk.
-
-    Creates ``<directory>/<name>/`` containing a minimal ``.kicad_pro``
-    project file and an empty ``.kicad_sch`` root schematic.  This is the
-    canonical "I want to build a brand-new design" entry point for the
-    agent.
-
-    The emitted ``.kicad_pro`` is a hand-rolled minimal template (it
-    intentionally does not require the full KiCad install).  KiCad will
-    fill in defaults the first time the user opens it.
+@_tool
+def project_create(directory: str, name: str) -> Dict[str, Any]:
+    """Create a new KiCad project with an empty schematic and board.
 
     Args:
-        directory: Parent directory where the project folder will be
-                   created.  Must already exist.
-        name:      Project name (also used as the folder, ``.kicad_pro``,
-                   and ``.kicad_sch`` filename).  Must be a valid
-                   filesystem name.
-        overwrite: When ``True``, replace any existing files at the
-                   destination.  When ``False`` (default), refuse to
-                   touch an existing project folder.
+        directory: Existing folder.  The project gets its own folder inside it.
+        name:      Name of the project, its folder and its files.
 
     Returns:
-        Dict with ``project_dir``, ``pro_path``, ``sch_path``.
+        Dict with ``project_dir``, ``pro_path``, ``sch_path`` and ``pcb_path``.
     """
     if not isinstance(name, str) or not name.strip():
         return _err("name must be a non-empty string.")
     name = name.strip()
-    # Reject path separators and control characters in the name.
-    if any(c in name for c in ("/", "\\", "\0")) or name in (".", ".."):
+    if any(c in name for c in '/\\:*?"<>|\0') or name in (".", ".."):
         return _err(f"Invalid project name: {name!r}")
-    parent = Path(directory)
+    parent = Path(directory).expanduser()
     if not parent.is_dir():
         return _err(f"Parent directory does not exist: {directory}")
-
-    project_dir = parent / name
-    pro_path = project_dir / f"{name}.kicad_pro"
-    sch_path = project_dir / f"{name}.kicad_sch"
-
-    if project_dir.exists() and any(project_dir.iterdir()) and not overwrite:
-        return _err(
-            f"Project directory already exists and is non-empty: {project_dir}. "
-            "Pass overwrite=True to replace it."
-        )
+    folder = parent / name
+    if folder.exists() and any(folder.iterdir()):
+        return _err(f"{folder} already exists and is not empty. Choose another name.")
     try:
-        project_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        return _err(f"Failed to create project directory: {exc}")
-
-    # Minimal .kicad_pro — KiCad fills in defaults on first open.  This
-    # mirrors the structure KiCad 8 itself writes for a freshly-created
-    # project (everything optional is omitted to keep the file readable).
-    import json as _json
-    pro_data = {
-        "board": {},
-        "boards": [],
-        "cvpcb": {"equivalence_files": []},
-        "libraries": {"pinned_footprint_libs": [], "pinned_symbol_libs": []},
-        "meta": {"filename": pro_path.name, "version": 1},
-        "net_settings": {},
-        "pcbnew": {},
-        "schematic": {
-            "annotate_start_num": 0,
-            "drawing": {},
-            "spice_external_command": "spice \"%I\"",
-        },
-        "sheets": [["00000000-0000-0000-0000-000000000001", ""]],
-        "text_variables": {},
-    }
-    try:
-        if pro_path.exists() and not overwrite:
-            return _err(f"Refusing to overwrite existing file: {pro_path}")
-        pro_path.write_text(
-            _json.dumps(pro_data, indent=2), encoding="utf-8"
-        )
-    except OSError as exc:
-        return _err(f"Failed to write .kicad_pro: {exc}")
-
-    # Create empty root schematic via Schematic dataclass + _safe_save.
-    sch = Schematic()
-    sch.version = 20231120
-    sch.generator = "eeschema"
-    sch.generator_version = "8.0"
-    sch.paper = "A4"
-    try:
-        if sch_path.exists() and not overwrite:
-            return _err(f"Refusing to overwrite existing file: {sch_path}")
-        _safe_save(sch, sch_path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to write root schematic: {exc}")
-
-    return _ok(
-        {
-            "project_dir": str(project_dir),
-            "pro_path": str(pro_path),
-            "sch_path": str(sch_path),
-            "name": name,
-        }
-    )
+        pro_path, sch_path, pcb_path = kicad_editor.create_project(folder, name)
+    except (KiCadError, OSError) as exc:
+        return _err(str(exc))
+    return _ok({
+        "project_dir": str(folder), "pro_path": str(pro_path), "sch_path": str(sch_path),
+        "pcb_path": str(pcb_path), "name": name,
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -2760,7 +1674,7 @@ def project_create(
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool()
+@_tool
 def part_lookup(query: str) -> Dict[str, Any]:
     """Look up a part by MPN, supplier PN, or LCSC number — read-only.
 
@@ -2820,7 +1734,7 @@ def part_lookup(query: str) -> Dict[str, Any]:
         return _err(f"part_lookup failed: {exc}")
 
 
-@mcp.tool()
+@_tool
 def part_import(
     mpn: str = "",
     spn: str = "",
@@ -2877,6 +1791,7 @@ def part_import(
     try:
         from .importer.part_lookup import import_by_part
         from .importer.library_writer import commit_import
+        from .importer.pin_pads import check_pins_and_pads
     except ImportError as exc:
         return _err(f"importer module unavailable: {exc}")
 
@@ -2913,6 +1828,10 @@ def part_import(
         "lcsc_pn": component.fields.lcsc_pn,
         "name": component.name,
     }
+    if component.symbol_sexpr and component.footprint_sexpr:
+        match = check_pins_and_pads(component.symbol_sexpr, component.footprint_sexpr)
+        if match is not None and (note := match.error() or match.warning()):
+            payload["warnings"].append(note)
 
     # If the caller asked us to write to a library, commit now.
     if target_sym_lib or target_fp_lib_dir:
@@ -2938,7 +1857,7 @@ def part_import(
     return _ok(payload)
 
 
-@mcp.tool()
+@_tool
 def library_search(
     query: str,
     kind: str = "symbol",
@@ -2947,7 +1866,7 @@ def library_search(
 ) -> Dict[str, Any]:
     """Search KiCad symbol or footprint libraries by nickname / description.
 
-    Use this tool **before** ``schematic_add_symbol`` to discover the
+    Use this tool **before** ``kicad_draft`` to discover the
     correct ``lib_id`` (e.g. ``"Device:R"`` or ``"Connector:USB_C"``).
     The search is a substring match, case-insensitive, against both the
     library nickname and its description.
@@ -3009,7 +1928,7 @@ def library_search(
     return _ok(matches)
 
 
-@mcp.tool()
+@_tool
 def project_get_context(project_path: str) -> Dict[str, Any]:
     """Get a project summary: schematics, libraries, BOM, and design rules.
 
@@ -3036,7 +1955,7 @@ def project_get_context(project_path: str) -> Dict[str, Any]:
     bom: List[Dict[str, Any]] = []
     for sch_path in schematics:
         try:
-            sch = Schematic.load(sch_path)
+            sch = Schematic.load(current_file(sch_path))
             for sym in sch.symbols:
                 bom.append(
                     {
@@ -3092,7 +2011,7 @@ def project_get_context(project_path: str) -> Dict[str, Any]:
     )
 
 
-@mcp.tool()
+@_tool
 def project_read_memory(project_path: str) -> Dict[str, Any]:
     """Read the KIASSIST.md project memory file.
 
@@ -3116,7 +2035,7 @@ def project_read_memory(project_path: str) -> Dict[str, Any]:
     return _ok({"path": str(mem.path), "content": content})
 
 
-@mcp.tool()
+@_tool
 def project_write_memory(project_path: str, content: str) -> Dict[str, Any]:
     """Write or update the KIASSIST.md project memory file.
 
@@ -3145,7 +2064,7 @@ def project_write_memory(project_path: str, content: str) -> Dict[str, Any]:
 # ===========================================================================
 
 
-@mcp.tool()
+@_tool
 def web_search(query: str) -> Dict[str, Any]:
     """Search the web for technical information.
 
@@ -3229,9 +2148,44 @@ async def in_process_call(tool_name: str, args: Dict[str, Any]) -> Any:
 # ===========================================================================
 
 
+def _place_as_shown(draft_id: str, changes: List[str]) -> Dict[str, Any]:
+    """Put a draft into the design.
+
+    When the design is open in KiCad, it changes there as one undo step and the
+    user decides when to save.  Otherwise its files are changed.  Tell the user
+    first what ERC or DRC found and which nets change.
+
+    Args:
+        draft_id: From ``kicad_draft``.
+        changes:  The list ``changes`` of the draft, word for word.  The user
+                  sees it when asked for permission.
+    """
+    try:
+        actual = drafts.get(draft_id).sentences
+    except KiCadError as exc:
+        return _err(str(exc))
+    if [" ".join(str(change).split()) for change in changes] != [" ".join(change.split()) for change in actual]:
+        return _err(f"This is not what draft {draft_id} does. Its changes are: {json.dumps(actual, ensure_ascii=False)}")
+    return kicad_place(draft_id)
+
+
+def serve_other_agents() -> FastMCP:
+    """Return the server as agents outside KiAssist get it.
+
+    Their permission prompt shows a call's arguments and nothing else, so
+    placing a draft has to name its changes there.  They search the web
+    themselves.
+    """
+    for name in ("web_search", "kicad_place"):
+        mcp.remove_tool(name)
+    hints = ToolAnnotations(**annotations("kicad_place"))
+    mcp.add_tool(_place_as_shown, name="kicad_place", annotations=hints)
+    return mcp
+
+
 def main() -> None:
     """Run the KiAssist MCP server on stdio."""
-    mcp.run(transport="stdio")
+    serve_other_agents().run(transport="stdio")
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import time
 from pathlib import Path
 from typing import Any, Dict
 
@@ -52,13 +53,6 @@ def tmp_fp(tmp_path: Path) -> Path:
     return dst
 
 
-@pytest.fixture()
-def tmp_pcb(tmp_path: Path) -> Path:
-    dst = tmp_path / "pcb.kicad_pcb"
-    shutil.copy(FIXTURE_PCB, dst)
-    return dst
-
-
 # ===========================================================================
 # in_process_call helper
 # ===========================================================================
@@ -72,12 +66,6 @@ class TestInProcessCall:
 
 class TestSafeSave:
     """Verify that mutation tools create a .bak backup before writing."""
-
-    def test_backup_created_on_schematic_mutation(self, tmp_sch: Path):
-        bak = Path(str(tmp_sch) + ".bak")
-        assert not bak.exists()
-        _call("schematic_add_wire", path=str(tmp_sch), x1=0.0, y1=0.0, x2=5.0, y2=0.0)
-        assert bak.exists(), ".bak file should be created by _safe_save"
 
     def test_backup_created_on_footprint_mutation(self, tmp_fp: Path):
         bak = Path(str(tmp_fp) + ".bak")
@@ -150,119 +138,13 @@ class TestSchematicGetSymbol:
         assert result["status"] == "ok"
         assert result["data"]["reference"] == ref
         assert "properties" in result["data"]
-        assert "connections" in result["data"]
-        assert isinstance(result["data"]["connections"], dict)
-        assert "pin_positions" in result["data"]
+        assert {"number", "name", "type", "net"} == set(result["data"]["pins"][0])
 
     def test_not_found(self):
         result = _call(
             "schematic_get_symbol", path=str(FIXTURE_SCH), reference="ZZZNOTEXIST"
         )
         assert result["status"] == "error"
-
-
-class TestSchematicAddSymbol:
-    def test_add_and_persist(self, tmp_sch: Path):
-        result = _call(
-            "schematic_add_symbol",
-            path=str(tmp_sch),
-            lib_id="Device:C",
-            x=100.0,
-            y=100.0,
-            reference="C99",
-            value="100nF",
-        )
-        assert result["status"] == "ok"
-        # Verify persisted
-        check = _call("schematic_list_symbols", path=str(tmp_sch))
-        refs = [s["reference"] for s in check["data"]]
-        assert "C99" in refs
-
-
-class TestSchematicRemoveSymbol:
-    def test_remove_existing(self, tmp_sch: Path):
-        symbols = _call("schematic_list_symbols", path=str(tmp_sch))["data"]
-        ref = symbols[0]["reference"]
-        result = _call(
-            "schematic_remove_symbol", path=str(tmp_sch), reference=ref
-        )
-        assert result["status"] == "ok"
-        assert result["data"]["removed"] is True
-        # Verify removed
-        check = _call("schematic_list_symbols", path=str(tmp_sch))
-        assert not any(s["reference"] == ref for s in check["data"])
-
-    def test_remove_missing(self, tmp_sch: Path):
-        result = _call(
-            "schematic_remove_symbol", path=str(tmp_sch), reference="NOTEXIST"
-        )
-        assert result["status"] == "error"
-
-
-class TestSchematicModifySymbol:
-    def test_modify_value(self, tmp_sch: Path):
-        symbols = _call("schematic_list_symbols", path=str(tmp_sch))["data"]
-        ref = symbols[0]["reference"]
-        result = _call(
-            "schematic_modify_symbol",
-            path=str(tmp_sch),
-            reference=ref,
-            value="NEW_VALUE",
-        )
-        assert result["status"] == "ok"
-        # Verify persisted
-        check = _call("schematic_get_symbol", path=str(tmp_sch), reference=ref)
-        assert check["data"]["value"] == "NEW_VALUE"
-
-
-class TestSchematicAddWire:
-    def test_add_wire(self, tmp_sch: Path):
-        result = _call(
-            "schematic_add_wire",
-            path=str(tmp_sch),
-            x1=0.0,
-            y1=0.0,
-            x2=10.0,
-            y2=0.0,
-        )
-        assert result["status"] == "ok"
-        assert result["data"]["added"] is True
-
-
-class TestSchematicConnectPins:
-    def test_unknown_pin_error(self, tmp_sch: Path):
-        result = _call(
-            "schematic_connect_pins",
-            path=str(tmp_sch),
-            pin_a="NOTEXIST:1",
-            pin_b="NOTEXIST:2",
-        )
-        assert result["status"] == "error"
-
-
-class TestSchematicAddLabel:
-    def test_add_net_label(self, tmp_sch: Path):
-        result = _call(
-            "schematic_add_label",
-            path=str(tmp_sch),
-            text="VCC",
-            x=10.0,
-            y=10.0,
-        )
-        assert result["status"] == "ok"
-        assert result["data"]["type"] == "label"
-
-    def test_add_global_label(self, tmp_sch: Path):
-        result = _call(
-            "schematic_add_label",
-            path=str(tmp_sch),
-            text="GND",
-            x=20.0,
-            y=20.0,
-            global_label=True,
-        )
-        assert result["status"] == "ok"
-        assert result["data"]["type"] == "global_label"
 
 
 class TestSchematicGetNets:
@@ -297,16 +179,6 @@ class TestSchematicGetPowerPins:
         # May be empty for resistor, but should succeed
         assert result["status"] == "ok"
         assert isinstance(result["data"], list)
-
-
-class TestSchematicAddJunctionNoConnect:
-    def test_add_junction(self, tmp_sch: Path):
-        result = _call("schematic_add_junction", path=str(tmp_sch), x=5.0, y=5.0)
-        assert result["status"] == "ok"
-
-    def test_add_no_connect(self, tmp_sch: Path):
-        result = _call("schematic_add_no_connect", path=str(tmp_sch), x=5.0, y=5.0)
-        assert result["status"] == "ok"
 
 
 class TestSchematicSearch:
@@ -562,14 +434,6 @@ class TestFootprintListLibraries:
 # ===========================================================================
 
 
-class TestKiCadListInstances:
-    def test_returns_list(self):
-        # In CI there is no KiCad instance running, so the list is empty.
-        result = _call("kicad_list_instances")
-        assert result["status"] == "ok"
-        assert isinstance(result["data"], list)
-
-
 class TestKiCadGetProjectInfo:
     def test_existing_dir(self, tmp_path: Path):
         # Create a fake .kicad_pro file
@@ -582,20 +446,6 @@ class TestKiCadGetProjectInfo:
 
     def test_not_found(self):
         result = _call("kicad_get_project_info", project_path="/no/such/proj.kicad_pro")
-        assert result["status"] == "error"
-
-
-class TestKiCadGetBoardInfo:
-    def test_success(self):
-        result = _call("kicad_get_board_info", path=str(FIXTURE_PCB))
-        assert result["status"] == "ok"
-        data = result["data"]
-        assert "net_count" in data
-        assert "footprint_count" in data
-        assert "layer_stackup" in data
-
-    def test_not_found(self):
-        result = _call("kicad_get_board_info", path="/no/such/file.kicad_pcb")
         assert result["status"] == "error"
 
 
@@ -719,32 +569,12 @@ class TestPCBOpen:
         result = _call("pcb_open", path=str(FIXTURE_PCB))
         assert result["status"] == "ok"
         data = result["data"]
-        assert "version" in data
-        assert "net_count" in data
-        assert "footprint_count" in data
-        assert "track_count" in data
-        assert "via_count" in data
-        assert "layer_stackup" in data
-        assert isinstance(data["nets"], list)
-        assert isinstance(data["footprints"], list)
-        # The fixture has at least one net and one footprint
-        assert data["footprint_count"] >= 1
-        assert data["net_count"] >= 1
+        assert data["nets"] == ["GND", "VCC"]
+        assert (data["footprint_count"], data["track_count"], data["via_count"]) == (1, 1, 0)
 
     def test_not_found(self):
         result = _call("pcb_open", path="/no/such/file.kicad_pcb")
         assert result["status"] == "error"
-
-
-class TestPCBNew:
-    def test_creates_file(self, tmp_path: Path):
-        dest = tmp_path / "new_board.kicad_pcb"
-        result = _call("pcb_new", path=str(dest))
-        assert result["status"] == "ok"
-        assert dest.exists()
-        # Verify the created file is loadable
-        check = _call("pcb_open", path=str(dest))
-        assert check["status"] == "ok"
 
 
 class TestPCBGetLayerStackup:
@@ -763,26 +593,7 @@ class TestPCBNets:
     def test_list_nets(self):
         result = _call("pcb_list_nets", path=str(FIXTURE_PCB))
         assert result["status"] == "ok"
-        nets = result["data"]
-        assert isinstance(nets, list)
-        # Fixture has VCC and GND
-        names = [n["name"] for n in nets]
-        assert "VCC" in names
-        assert "GND" in names
-
-    def test_add_net(self, tmp_pcb: Path):
-        result = _call("pcb_add_net", path=str(tmp_pcb), name="PWR_3V3")
-        assert result["status"] == "ok"
-        assert result["data"]["name"] == "PWR_3V3"
-        assert result["data"]["added"] is True
-        # Verify persisted
-        check = _call("pcb_list_nets", path=str(tmp_pcb))
-        names = [n["name"] for n in check["data"]]
-        assert "PWR_3V3" in names
-
-    def test_add_duplicate_net(self, tmp_pcb: Path):
-        result = _call("pcb_add_net", path=str(tmp_pcb), name="VCC")
-        assert result["status"] == "error"
+        assert result["data"] == ["GND", "VCC"]
 
     def test_list_not_found(self):
         result = _call("pcb_list_nets", path="/no/such/file.kicad_pcb")
@@ -819,64 +630,6 @@ class TestPCBFootprints:
         result = _call("pcb_get_footprint", path=str(FIXTURE_PCB), reference="ZZZZ")
         assert result["status"] == "error"
 
-    def test_add_footprint(self, tmp_pcb: Path):
-        before = _call("pcb_list_footprints", path=str(tmp_pcb))["data"]
-        result = _call(
-            "pcb_add_footprint",
-            path=str(tmp_pcb),
-            name="Resistor_SMD:R_0402_1005Metric",
-            reference="R99",
-            value="100R",
-            layer="F.Cu",
-            x=50.0,
-            y=50.0,
-        )
-        assert result["status"] == "ok"
-        assert result["data"]["reference"] == "R99"
-        after = _call("pcb_list_footprints", path=str(tmp_pcb))["data"]
-        assert len(after) == len(before) + 1
-
-    def test_remove_footprint(self, tmp_pcb: Path):
-        result = _call("pcb_remove_footprint", path=str(tmp_pcb), reference="R1")
-        assert result["status"] == "ok"
-        assert result["data"]["removed"] is True
-        check = _call("pcb_list_footprints", path=str(tmp_pcb))["data"]
-        refs = [fp["reference"] for fp in check]
-        assert "R1" not in refs
-
-    def test_remove_footprint_not_found(self, tmp_pcb: Path):
-        result = _call("pcb_remove_footprint", path=str(tmp_pcb), reference="ZZZZ")
-        assert result["status"] == "error"
-
-    def test_move_footprint(self, tmp_pcb: Path):
-        result = _call(
-            "pcb_move_footprint",
-            path=str(tmp_pcb),
-            reference="R1",
-            x=120.0,
-            y=80.0,
-            angle=90.0,
-        )
-        assert result["status"] == "ok"
-        data = result["data"]
-        assert data["x"] == 120.0
-        assert data["y"] == 80.0
-        assert data["angle"] == 90.0
-        # Verify the position is persisted
-        check = _call("pcb_get_footprint", path=str(tmp_pcb), reference="R1")
-        pos = check["data"]["position"]
-        assert abs(pos["x"] - 120.0) < 0.001
-        assert abs(pos["y"] - 80.0) < 0.001
-        # Pads must still be present after move
-        assert check["data"]["pad_count"] >= 1
-
-    def test_move_footprint_not_found(self, tmp_pcb: Path):
-        result = _call(
-            "pcb_move_footprint", path=str(tmp_pcb), reference="ZZZZ", x=0.0, y=0.0
-        )
-        assert result["status"] == "error"
-
-
 class TestPCBTracks:
     def test_list_tracks(self):
         result = _call("pcb_list_tracks", path=str(FIXTURE_PCB))
@@ -889,40 +642,7 @@ class TestPCBTracks:
         assert "end" in t
         assert "layer" in t
         assert "width" in t
-        assert "net_name" in t
-
-    def test_add_track(self, tmp_pcb: Path):
-        before = len(_call("pcb_list_tracks", path=str(tmp_pcb))["data"])
-        result = _call(
-            "pcb_add_track",
-            path=str(tmp_pcb),
-            x1=100.0,
-            y1=105.0,
-            x2=110.0,
-            y2=105.0,
-            layer="F.Cu",
-            width=0.3,
-            net="GND",
-        )
-        assert result["status"] == "ok"
-        assert result["data"]["added"] is True
-        after = len(_call("pcb_list_tracks", path=str(tmp_pcb))["data"])
-        assert after == before + 1
-
-    def test_add_track_numeric_net_string(self, tmp_pcb: Path):
-        """Numeric net string (e.g. '1') should be treated as a net number, not a name."""
-        result = _call(
-            "pcb_add_track",
-            path=str(tmp_pcb),
-            x1=50.0,
-            y1=50.0,
-            x2=60.0,
-            y2=50.0,
-            layer="F.Cu",
-            net="1",  # numeric string — must resolve to net number 1
-        )
-        assert result["status"] == "ok"
-        assert result["data"]["net"] == 1
+        assert t["net"] == "VCC"
 
     def test_list_not_found(self):
         result = _call("pcb_list_tracks", path="/no/such/file.kicad_pcb")
@@ -936,45 +656,9 @@ class TestPCBVias:
         assert result["status"] == "ok"
         assert isinstance(result["data"], list)
 
-    def test_add_via(self, tmp_pcb: Path):
-        before = len(_call("pcb_list_vias", path=str(tmp_pcb))["data"])
-        result = _call(
-            "pcb_add_via",
-            path=str(tmp_pcb),
-            x=105.0,
-            y=100.0,
-            net="VCC",
-            drill=0.4,
-            size=0.8,
-        )
-        assert result["status"] == "ok"
-        assert result["data"]["added"] is True
-        after = len(_call("pcb_list_vias", path=str(tmp_pcb))["data"])
-        assert after == before + 1
-
-    def test_add_via_numeric_net_string(self, tmp_pcb: Path):
-        """Numeric net string (e.g. '2') should be treated as a net number, not a name."""
-        result = _call(
-            "pcb_add_via",
-            path=str(tmp_pcb),
-            x=70.0,
-            y=70.0,
-            net="2",  # numeric string — must resolve to net number 2
-        )
-        assert result["status"] == "ok"
-        assert result["data"]["net"] == 2
-
     def test_list_not_found(self):
         result = _call("pcb_list_vias", path="/no/such/file.kicad_pcb")
         assert result["status"] == "error"
-
-
-class TestPCBBackupOnSave:
-    def test_backup_created(self, tmp_pcb: Path):
-        bak = Path(str(tmp_pcb) + ".bak")
-        assert not bak.exists()
-        _call("pcb_add_net", path=str(tmp_pcb), name="BACKUP_TEST_NET")
-        assert bak.exists(), ".bak file should be created by _safe_save"
 
 
 # ---------------------------------------------------------------------------
@@ -1001,9 +685,8 @@ class TestMCPWiringContract:
         # Sample a handful of tools the agent loop depends on.
         for required in (
             "schematic_open",
-            "schematic_add_symbol",
-            "schematic_add_wire",
-            "kicad_save_schematic",
+            "kicad_draft",
+            "kicad_place",
             "web_search",
         ):
             assert required in names, f"missing MCP tool {required!r}"
@@ -1045,81 +728,7 @@ class TestMCPWiringContract:
 # ---------------------------------------------------------------------------
 
 
-class TestSchematicCreate:
-    def test_creates_minimal_valid_schematic(self, tmp_path: Path):
-        target = tmp_path / "new.kicad_sch"
-        result = _call(
-            "schematic_create",
-            path=str(target),
-            title="Brand New",
-            paper="A4",
-        )
-        assert result["status"] == "ok"
-        assert target.exists()
-        # The freshly created file must be readable by the same parser.
-        opened = _call("schematic_open", path=str(target))
-        assert opened["status"] == "ok"
-        assert opened["data"]["title"] == "Brand New"
-        assert opened["data"]["component_count"] == 0
-        assert opened["data"]["paper"] == "A4"
-
-    def test_refuses_to_overwrite_by_default(self, tmp_path: Path):
-        target = tmp_path / "exists.kicad_sch"
-        _call("schematic_create", path=str(target))
-        result = _call("schematic_create", path=str(target))
-        assert result["status"] == "error"
-        assert "already exists" in result["message"]
-
-    def test_overwrite_replaces_file(self, tmp_path: Path):
-        target = tmp_path / "exists.kicad_sch"
-        _call("schematic_create", path=str(target), title="First")
-        result = _call(
-            "schematic_create", path=str(target), title="Second", overwrite=True
-        )
-        assert result["status"] == "ok"
-        opened = _call("schematic_open", path=str(target))
-        assert opened["data"]["title"] == "Second"
-
-    def test_rejects_wrong_extension(self, tmp_path: Path):
-        result = _call("schematic_create", path=str(tmp_path / "wrong.txt"))
-        assert result["status"] == "error"
-
-    def test_rejects_missing_parent(self, tmp_path: Path):
-        target = tmp_path / "no" / "such" / "dir" / "x.kicad_sch"
-        result = _call("schematic_create", path=str(target))
-        assert result["status"] == "error"
-
-
-class TestSchematicSave:
-    def test_save_round_trips(self, tmp_sch: Path):
-        before = tmp_sch.read_text(encoding="utf-8")
-        result = _call("schematic_save", path=str(tmp_sch))
-        assert result["status"] == "ok"
-        after = tmp_sch.read_text(encoding="utf-8")
-        # Round-trip should preserve component count.
-        assert "component_count" in result["data"]
-        # Sanity — file is still parseable.
-        assert _call("schematic_open", path=str(tmp_sch))["status"] == "ok"
-
-    def test_save_missing_file(self):
-        result = _call("schematic_save", path="/no/such/file.kicad_sch")
-        assert result["status"] == "error"
-
-
 class TestProjectCreate:
-    def test_scaffolds_pro_and_sch(self, tmp_path: Path):
-        result = _call(
-            "project_create", directory=str(tmp_path), name="MyDesign"
-        )
-        assert result["status"] == "ok"
-        data = result["data"]
-        assert Path(data["pro_path"]).exists()
-        assert Path(data["sch_path"]).exists()
-        assert data["pro_path"].endswith("MyDesign.kicad_pro")
-        # The schematic must be openable via the matching MCP tool.
-        opened = _call("schematic_open", path=data["sch_path"])
-        assert opened["status"] == "ok"
-        assert opened["data"]["component_count"] == 0
 
     def test_rejects_path_separators_in_name(self, tmp_path: Path):
         result = _call(
@@ -1142,18 +751,6 @@ class TestProjectCreate:
             "project_create", directory="/no/such/dir", name="X"
         )
         assert result["status"] == "error"
-
-    def test_pro_file_is_valid_json(self, tmp_path: Path):
-        import json as _json
-        result = _call(
-            "project_create", directory=str(tmp_path), name="ValidJsonPro"
-        )
-        pro = Path(result["data"]["pro_path"])
-        data = _json.loads(pro.read_text(encoding="utf-8"))
-        # Spot-check structural keys KiCad expects.
-        assert "meta" in data
-        assert "schematic" in data
-
 
 class TestLibrarySearch:
     def test_empty_query_returns_some_libraries(self, tmp_path):
@@ -1244,23 +841,81 @@ class TestSchematicQuery:
 
 
 class TestBakRotationRetention:
-    def test_creates_canonical_and_rotated_bak(self, tmp_sch: Path):
-        # Each save should emit BOTH the canonical .bak AND a timestamped .bak.<ms>
-        result = _call("schematic_save", path=str(tmp_sch))
-        assert result["status"] == "ok"
-        bak = Path(str(tmp_sch) + ".bak")
-        rotated = list(tmp_sch.parent.glob(tmp_sch.name + ".bak.*"))
-        assert bak.exists()
-        assert len(rotated) == 1
+    def _save(self, path: Path) -> None:
+        assert _call("symbol_lib_bulk_update", path=str(path), properties={"MPN": "X"})["status"] == "ok"
 
-    def test_rotation_count_capped(self, tmp_sch: Path):
+    def test_creates_canonical_and_rotated_bak(self, tmp_sym: Path):
+        self._save(tmp_sym)
+        assert Path(f"{tmp_sym}.bak").exists()
+        assert len(list(tmp_sym.parent.glob(f"{tmp_sym.name}.bak.*"))) == 1
+
+    def test_rotation_count_capped(self, tmp_sym: Path):
         from kiassist_utils.mcp_server import _BAK_RETENTION_COUNT
-        # Save more times than the retention count.
+
         for _ in range(_BAK_RETENTION_COUNT + 5):
-            _call("schematic_save", path=str(tmp_sch))
-            # Some FS have second-resolution mtimes; sleep a touch so each
-            # rotation gets a distinct timestamp.
-            import time
-            time.sleep(0.005)
-        rotated = list(tmp_sch.parent.glob(tmp_sch.name + ".bak.*"))
-        assert len(rotated) <= _BAK_RETENTION_COUNT
+            self._save(tmp_sym)
+            time.sleep(0.005)  # the names are times in milliseconds
+        assert len(list(tmp_sym.parent.glob(f"{tmp_sym.name}.bak.*"))) <= _BAK_RETENTION_COUNT
+
+
+class TestWithoutKiCad:
+    """Editing needs KiCad 11.  The message has to say so."""
+
+    def test_draft(self):
+        schematic = FIXTURE_DIR / "kicad11" / "kicad11.kicad_sch"
+        result = _call("kicad_draft", path=str(schematic), changes=[{"action": "remove", "references": ["R1"]}])
+        assert result["status"] == "error" and "KiCad 11" in result["message"]
+
+    def test_draft_when_a_sheet_is_missing(self, tmp_sch: Path):
+        result = _call("kicad_draft", path=str(tmp_sch), changes=[{"action": "remove", "references": ["R1"]}])
+        assert result["status"] == "error" and "sub.kicad_sch" in result["message"]
+
+    def test_new_project(self, tmp_path: Path):
+        result = _call("project_create", directory=str(tmp_path), name="MyDesign")
+        assert result["status"] == "error" and "KiCad 11" in result["message"]
+        assert not (tmp_path / "MyDesign").exists()
+
+    def test_status(self):
+        result = _call("kicad_status")
+        assert result["status"] == "ok"
+
+    def test_unknown_draft(self):
+        assert _call("kicad_place", draft_id="d99")["status"] == "error"
+        assert _call("kicad_undo", draft_id="d99")["status"] == "error"
+
+
+class TestLibraryIsCheckedByKiCad:
+    """A library that KiCad cannot load would take all its symbols away."""
+
+    @pytest.fixture
+    def refusing(self, monkeypatch):
+        from kiassist_utils.kicad import libraries
+
+        def refuse(file, original):
+            raise libraries.KiCadError(f"KiCad 11 cannot load the result, so {original.name} was left as it was.")
+
+        monkeypatch.setattr("kiassist_utils.mcp_server.check_library", refuse)
+
+    def test_refused_change_leaves_the_file(self, tmp_sym: Path, refusing):
+        before = tmp_sym.read_bytes()
+        result = _call("symbol_lib_bulk_update", path=str(tmp_sym), properties={"MPN": "X"})
+        assert result["status"] == "error" and "left as it was" in result["message"]
+        assert tmp_sym.read_bytes() == before
+
+
+class TestToolsChangeTheFile:
+    """Some of these once reported success and changed nothing."""
+
+    def _symbol(self, path: Path, name: str) -> Dict[str, Any]:
+        return _call("symbol_lib_get_symbol", path=str(path), name=name)["data"]
+
+    def test_modify_symbol(self, tmp_sym: Path):
+        _call("symbol_lib_modify_symbol", path=str(tmp_sym), name="R", properties={"Datasheet": "https://x"})
+        properties = self._symbol(tmp_sym, "R")["properties"]
+        assert "https://x" in str(properties)
+
+    def test_add_pin(self, tmp_sym: Path):
+        count = len(self._symbol(tmp_sym, "R")["pins"])
+        _call("symbol_lib_add_pin", path=str(tmp_sym), symbol_name="R", pin_number="9", pin_name="X", electrical_type="passive")
+        pins = self._symbol(tmp_sym, "R")["pins"]
+        assert len(pins) == count + 1 and pins[-1]["number"] == "9"

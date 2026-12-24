@@ -1,10 +1,9 @@
 /**
- * Centralized API client for pywebview bridge communication.
- *
- * Provides type-safe access to the Python backend, request timeouts,
- * retry with exponential backoff, and unified error handling.
+ * Access to the backend for the app's window, with timeouts, retries and
+ * error messages.  The connection itself is in shared/backend.ts.
  */
-import type { PyWebViewAPI } from '../types/pywebview';
+import type { BackendApi } from '../types/backend';
+import { backend, hasBackend } from '../shared/backend';
 
 // -----------------------------------------------------------------------
 // Constants
@@ -37,46 +36,24 @@ export const MAX_DISPLAY_LENGTH = 120;
 // API Access
 // -----------------------------------------------------------------------
 
-/**
- * Get the typed pywebview API, or `null` if unavailable.
- *
- * Uses the global type declaration from `types/pywebview.ts` — no `any` cast.
- */
-export function getApi(): PyWebViewAPI | null {
-  return isApiReady() ? window.pywebview!.api : null;
+/** The backend, or `null` when the page was opened without its key. */
+export function getApi(): BackendApi | null {
+  return hasBackend() ? backend : null;
 }
 
-/**
- * Whether the backend methods are callable.  pywebview creates
- * `window.pywebview.api` *before* it binds the Python methods, so checking
- * the object alone is not enough.
- */
-export function isApiReady(): boolean {
-  return typeof window.pywebview?.api?.echo_message === 'function';
-}
-
-/**
- * Wait for the pywebview API bridge to become available.
- * Resolves `true` when ready, `false` on timeout.
- */
-export function waitForApi(timeoutMs = 10_000): Promise<boolean> {
-  if (isApiReady()) return Promise.resolve(true);
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (value: boolean) => {
-      if (settled) return;
-      settled = true;
-      window.removeEventListener('pywebviewready', onReady);
-      clearInterval(poll);
-      clearTimeout(timer);
-      resolve(value);
-    };
-    const onReady = () => { if (isApiReady()) finish(true); };
-    window.addEventListener('pywebviewready', onReady);
-    // The event may already have fired; also poll.
-    const poll = setInterval(() => { if (isApiReady()) finish(true); }, 100);
-    const timer = setTimeout(() => finish(isApiReady()), timeoutMs);
-  });
+/** Wait until the backend answers; `false` when it does not in time. */
+export async function waitForApi(timeoutMs = 10_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (hasBackend()) {
+    try {
+      await backend.echo_message('');
+      return true;
+    } catch {
+      if (Date.now() > deadline) return false;
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+  }
+  return false;
 }
 
 // -----------------------------------------------------------------------
@@ -96,14 +73,6 @@ export function normalizeError(error: unknown): string {
     return String((error as { message: unknown }).message);
   }
   return 'Unknown error';
-}
-
-/**
- * Check if an error indicates a stale pywebview callback (e.g. after HMR).
- */
-export function isStaleCallbackError(error: unknown): boolean {
-  const msg = String(error);
-  return msg.includes('_returnValuesCallbacks') || msg.includes('pywebview');
 }
 
 // -----------------------------------------------------------------------
@@ -158,13 +127,7 @@ export async function withRetry<T>(
       return await fn();
     } catch (e) {
       lastError = e;
-      // Don't retry on abort/timeout or stale callback
-      if (
-        (e instanceof Error && e.name === 'AbortError') ||
-        isStaleCallbackError(e)
-      ) {
-        throw e;
-      }
+      if (e instanceof Error && e.name === 'AbortError') throw e; // timed out
       if (attempt < maxRetries - 1) {
         const delay = baseDelay * Math.pow(2, attempt);
         await new Promise((r) => setTimeout(r, delay));

@@ -1,0 +1,186 @@
+"""Which tools the model gets, and when.
+
+The model starts with the tools that most tasks need.  The others are listed
+by group in the description of ``load_tools`` and are added when it asks for
+them.  A short list keeps the choice easy, which small local models need most,
+and leaves more of the context for the design.
+
+``load_tools`` and ``load_skill`` are answered here instead of by the MCP
+server, because they are about this conversation and not about KiCad.
+
+Whether a group is loaded is read from the conversation itself (see
+:func:`visible_tools`), so there is no other state that could disagree with it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Dict, List, Mapping, Sequence, Tuple
+
+from .ai.base import AIMessage, ToolSchema
+from .context.skills import list_skills, read_skill
+from .context.tool_results import PAGE_TOOL_NAME, PAGE_TOOL_SCHEMA
+
+LOAD_TOOLS_NAME = "load_tools"
+LOAD_SKILL_NAME = "load_skill"
+
+#: Tools answered by the chat.  They change nothing.
+CHAT_TOOLS = frozenset({PAGE_TOOL_NAME, LOAD_TOOLS_NAME, LOAD_SKILL_NAME})
+
+#: Sent with every message.
+CORE_TOOLS: Tuple[str, ...] = (
+    "schematic_open",
+    "schematic_search",
+    "schematic_get_symbol",
+    "schematic_get_nets",
+    "schematic_run_erc",
+    "pcb_open",
+    "pcb_get_footprint",
+    "pcb_run_drc",
+    "library_search",
+    "kicad_status",
+    "kicad_draft",
+    "kicad_place",
+    "kicad_undo",
+    "kicad_show",
+)
+
+
+@dataclass(frozen=True)
+class ToolGroup:
+    """Tools that are loaded together."""
+
+    description: str
+    tools: Tuple[str, ...]
+
+
+GROUPS: Dict[str, ToolGroup] = {
+    "schematic_details": ToolGroup(
+        "list all symbols of a sheet, find pins by name, supply pins, quick checks without KiCad",
+        ("schematic_list_symbols", "schematic_find_pins", "schematic_get_power_pins",
+         "schematic_query", "schematic_lint"),
+    ),
+    "board_details": ToolGroup(
+        "layers, nets, all parts, tracks and vias of a board",
+        ("pcb_get_layer_stackup", "pcb_list_nets", "pcb_list_footprints", "pcb_list_tracks",
+         "pcb_list_vias"),
+    ),
+    "symbol_library": ToolGroup(
+        "read, create and change symbols in .kicad_sym libraries",
+        ("symbol_lib_list_libraries", "symbol_lib_open", "symbol_lib_get_symbol",
+         "symbol_lib_create_symbol", "symbol_lib_modify_symbol", "symbol_lib_add_pin",
+         "symbol_lib_bulk_update", "symbol_lib_delete_symbol"),
+    ),
+    "footprint_library": ToolGroup(
+        "read, create and change footprints (.kicad_mod)",
+        ("footprint_list_libraries", "footprint_open", "footprint_get_details",
+         "footprint_create", "footprint_modify", "footprint_add_pad", "footprint_remove_pad",
+         "footprint_renumber_pads"),
+    ),
+    "part_import": ToolGroup(
+        "look up a part number and import its symbol, footprint and 3D model",
+        ("part_lookup", "part_import"),
+    ),
+    "project": ToolGroup(
+        "bill of materials and design rules, the project notes (KIASSIST.md), new projects",
+        ("project_get_context", "project_read_memory", "project_write_memory",
+         "project_create", "kicad_get_project_info"),
+    ),
+    "web": ToolGroup("search the web", ("web_search",)),
+}
+
+
+def _load_tools_schema() -> ToolSchema:
+    lines = "\n".join(f"* {name}: {group.description}" for name, group in GROUPS.items())
+    return {
+        "name": LOAD_TOOLS_NAME,
+        "description": (
+            "Get more tools. They can be used from the next step on and stay for the rest "
+            f"of the chat. Groups:\n{lines}"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "groups": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": list(GROUPS)},
+                    "minItems": 1,
+                }
+            },
+            "required": ["groups"],
+        },
+    }
+
+
+def _load_skill_schema() -> List[ToolSchema]:
+    skills = list_skills()
+    if not skills:
+        return []
+    lines = "\n".join(f"* {skill.name}: {skill.description}" for skill in skills)
+    return [{
+        "name": LOAD_SKILL_NAME,
+        "description": (
+            "Read the instructions for a kind of task. Do this before you start on one of "
+            f"these, once per chat:\n{lines}"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"name": {"type": "string", "enum": [skill.name for skill in skills]}},
+            "required": ["name"],
+        },
+    }]
+
+
+def build_tool_list(schemas: Sequence[ToolSchema]) -> List[ToolSchema]:
+    """Return every tool for a request, those to be loaded later marked ``deferred``.
+
+    The order never changes, because a different tool list makes the provider
+    read the whole conversation anew.  A tool that is in no group is always sent.
+    """
+    by_name = {schema["name"]: schema for schema in schemas}
+    if not by_name:
+        return []
+    grouped = [name for group in GROUPS.values() for name in group.tools]
+    others = [name for name in by_name if name not in CORE_TOOLS and name not in grouped]
+    return [
+        *(by_name[name] for name in (*CORE_TOOLS, *others) if name in by_name),
+        *_load_skill_schema(),
+        _load_tools_schema(),
+        PAGE_TOOL_SCHEMA,
+        *({**by_name[name], "deferred": True} for name in grouped if name in by_name),
+    ]
+
+
+def visible_tools(
+    tools: Sequence[ToolSchema], messages: Sequence[AIMessage] = ()
+) -> List[ToolSchema]:
+    """Return the tools the model sees at this point of the conversation.
+
+    Those loaded on the way come last, in the order they were loaded.
+    """
+    deferred = {tool["name"]: tool for tool in tools if tool.get("deferred")}
+    visible = [tool for tool in tools if not tool.get("deferred")]
+    for message in messages:
+        for result in message.tool_results:
+            for name in result.tool_names:
+                if tool := deferred.pop(name, None):
+                    visible.append({k: v for k, v in tool.items() if k != "deferred"})
+    return visible
+
+
+def answer_chat_tool(name: str, arguments: Mapping[str, Any]) -> Tuple[str, bool, List[str]]:
+    """Answer ``load_tools`` or ``load_skill``: ``(text, is_error, tools to load)``."""
+    if name == LOAD_SKILL_NAME:
+        text = read_skill(str(arguments.get("name", "")))
+        if text is None:
+            known = ", ".join(skill.name for skill in list_skills())
+            return f"There is no such skill. Skills: {known}.", True, []
+        return text, False, []
+
+    groups = arguments.get("groups")
+    if isinstance(groups, str):
+        groups = [groups]
+    if not isinstance(groups, list) or not groups or any(g not in GROUPS for g in groups):
+        return f"Name one or more of these groups: {', '.join(GROUPS)}.", True, []
+    names = [tool for group in dict.fromkeys(groups) for tool in GROUPS[group].tools]
+    return f"Ready to use: {', '.join(names)}.", False, names

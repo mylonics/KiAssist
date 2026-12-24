@@ -11,10 +11,12 @@ import LibraryScanner from './components/LibraryScanner.vue';
 import LibraryScanResults from './components/LibraryScanResults.vue';
 import AppSettingsDialog from './components/AppSettings.vue';
 import ImporterDetails from './components/ImporterDetails.vue';
+import ImportConflictDialog from './components/ImportConflictDialog.vue';
 import { useAppSettings } from './composables/useAppSettings';
 import { useLibraryScanner } from './composables/useLibraryScanner';
 import { waitForApi } from './composables/useApi';
-import type { ImportedComponent, ImportedFields } from './types/importer';
+import { combineParts, isSamePart } from './importer/combineParts';
+import type { ImportedComponent } from './types/importer';
 
 const activityPanel = ref<InstanceType<typeof ApiActivityPanel> | null>(null);
 const llmActivityPanel = ref<InstanceType<typeof LlmActivityPanel> | null>(null);
@@ -23,7 +25,7 @@ const symbolImporter = ref<InstanceType<typeof SymbolImporter> | null>(null);
 const rightPanelCollapsed = ref(true);
 const rightPanelTab = ref<'context' | 'llm' | 'api'>('context');
 const showSettings = ref(false);
-const settingsTab = ref<'models' | 'fields' | 'libraries' | 'variants'>('models');
+const settingsTab = ref<'models' | 'kicad' | 'fields' | 'libraries' | 'variants'>('models');
 const settingsProvider = ref<string | undefined>(undefined);
 const { hasResults: scannerHasResults } = useLibraryScanner();
 
@@ -61,8 +63,6 @@ function handleOpenSettings(event: Event) {
 onMounted(async () => {
   window.addEventListener('kiassist-open-llm-log', handleOpenLlmLog);
   window.addEventListener('kiassist-open-settings', handleOpenSettings);
-  // The pywebview bridge is injected after the page loads; calling it
-  // earlier silently skipped these loads.
   if (await waitForApi(10_000)) {
     await loadFieldDefaultsFromBackend();
     await loadLibraryDefaultsFromBackend();
@@ -78,55 +78,35 @@ onBeforeUnmount(() => {
 const importedComponent = ref<ImportedComponent | null>(null);
 const importWarnings = ref<string[]>([]);
 
-function handleComponentImported(component: ImportedComponent, warnings: string[]) {
-  const existing = importedComponent.value;
-  if (existing) {
-    // Merge: new non-empty values override existing (last-wins),
-    // but empty values from the new import don't wipe existing data.
-    const merged: ImportedComponent = { ...existing };
+// Changes with every newly opened part, so nothing of the previous one is
+// left in the details view.
+const importedPartKey = ref(0);
+/** A different part, imported while one is open, waiting for the user's choice. */
+const pendingImport = ref<{ component: ImportedComponent; warnings: string[] } | null>(null);
 
-    // Scalar string fields — keep existing when new value is empty
-    const keys: (keyof ImportedComponent)[] = [
-      'name', 'import_method', 'source_info',
-      'symbol_path', 'footprint_path',
-      'symbol_sexpr', 'footprint_sexpr', 'step_data',
-    ];
-    for (const k of keys) {
-      if (component[k]) {
-        (merged as any)[k] = component[k];
-      }
-    }
-
-    // model_paths — non-empty array wins
-    if (component.model_paths?.length) {
-      merged.model_paths = [...component.model_paths];
-    }
-
-    // Fields — merge individually, non-empty wins
-    const fieldKeys: (keyof ImportedFields)[] = [
-      'mpn', 'manufacturer', 'digikey_pn', 'mouser_pn',
-      'lcsc_pn', 'value', 'reference', 'footprint',
-      'datasheet', 'description', 'package',
-    ];
-    merged.fields = { ...existing.fields };
-    for (const fk of fieldKeys) {
-      if (component.fields[fk]) {
-        (merged.fields as any)[fk] = component.fields[fk];
-      }
-    }
-    // Merge extra fields
-    merged.fields.extra = { ...existing.fields.extra };
-    if (component.fields.extra) {
-      for (const [ek, ev] of Object.entries(component.fields.extra)) {
-        if (ev) merged.fields.extra[ek] = ev;
-      }
-    }
-
-    importedComponent.value = merged;
-  } else {
-    importedComponent.value = component;
-  }
+function openPart(component: ImportedComponent, warnings: string[]) {
+  importedPartKey.value += 1;
+  importedComponent.value = component;
   importWarnings.value = warnings;
+}
+
+function addToOpenPart(component: ImportedComponent, warnings: string[]) {
+  importedComponent.value = combineParts(importedComponent.value!, component);
+  importWarnings.value = warnings;
+}
+
+function handleComponentImported(component: ImportedComponent, warnings: string[]) {
+  if (!importedComponent.value) openPart(component, warnings);
+  else if (isSamePart(importedComponent.value, component)) addToOpenPart(component, warnings);
+  else pendingImport.value = { component, warnings };
+}
+
+function resolvePendingImport(choice: 'replace' | 'combine' | 'cancel') {
+  const pending = pendingImport.value;
+  pendingImport.value = null;
+  if (!pending) return;
+  if (choice === 'replace') openPart(pending.component, pending.warnings);
+  else if (choice === 'combine') addToOpenPart(pending.component, pending.warnings);
 }
 
 function handleImporterClose() {
@@ -170,6 +150,7 @@ function handleContextQuestionsReady(questions: Array<{ question: string; sugges
     <main class="chat-panel">
       <ImporterDetails
         v-if="importedComponent"
+        :key="importedPartKey"
         :component="importedComponent"
         :warnings="importWarnings"
         @close="handleImporterClose"
@@ -228,6 +209,15 @@ function handleContextQuestionsReady(questions: Array<{ question: string; sugges
         <ApiActivityPanel v-show="rightPanelTab === 'api'" ref="activityPanel" />
       </div>
     </aside>
+
+    <ImportConflictDialog
+      v-if="pendingImport && importedComponent"
+      :open="importedComponent"
+      :added="pendingImport.component"
+      @replace="resolvePendingImport('replace')"
+      @combine="resolvePendingImport('combine')"
+      @cancel="resolvePendingImport('cancel')"
+    />
 
     <!-- Settings dialog -->
     <AppSettingsDialog

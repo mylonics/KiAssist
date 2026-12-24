@@ -67,6 +67,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from ..kicad.design import current_file
+
 logger = logging.getLogger(__name__)
 
 
@@ -639,7 +641,7 @@ class RequirementsManager:
 
         for sch_path in sorted(self._project_dir.rglob("*.kicad_sch")):
             try:
-                sch = Schematic.load(sch_path)
+                sch = Schematic.load(current_file(sch_path))
                 for sym in sch.symbols:
                     ref = sym.reference
                     if not ref or ref.endswith("?"):

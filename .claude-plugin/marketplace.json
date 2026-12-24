@@ -1,0 +1,14 @@
+{
+  "name": "kiassist",
+  "description": "KiAssist for Claude Code",
+  "owner": {
+    "name": "KiAssist Contributors"
+  },
+  "plugins": [
+    {
+      "name": "kiassist",
+      "source": "./",
+      "description": "Reads and edits KiCad 11 schematics, boards and libraries. Every change is drafted and checked on a copy first, and lands in the open KiCad as one undo step."
+    }
+  ]
+}

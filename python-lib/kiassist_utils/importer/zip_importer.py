@@ -23,6 +23,7 @@ import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from ..kicad_parser.footprint import bare_footprint
 from .models import ImportedComponent, ImportMethod, ImportResult
 from .field_normalizer import normalize_fields, build_raw_field_dict
 
@@ -300,7 +301,7 @@ def import_zip(
             name=fields.mpn or name_hint,
             fields=fields,
             symbol_sexpr=sym_text,
-            footprint_sexpr=fp_text,
+            footprint_sexpr=bare_footprint(fp_text),
             step_data=step_data,
             import_method=ImportMethod.ZIP,
             source_info=str(zip_path.name),
@@ -430,7 +431,7 @@ def import_raw_file(
             name=name_hint,
             fields=fields,
             symbol_sexpr=sym_text,
-            footprint_sexpr=fp_text,
+            footprint_sexpr=bare_footprint(fp_text),
             step_data=step_data,
             import_method=ImportMethod.ZIP,
             source_info=str(file_path.name),

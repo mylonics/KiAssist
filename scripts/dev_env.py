@@ -34,7 +34,7 @@ PYPROJECT = ROOT / "python-lib" / "pyproject.toml"
 LOCKFILE = ROOT / "package-lock.json"
 NODE_MODULES = ROOT / "node_modules"
 DIST_INDEX = ROOT / "dist" / "index.html"
-FRONTEND_INPUTS = ["src", "public", "index.html", "vite.config.ts", "package.json", "tsconfig.json"]
+FRONTEND_INPUTS = ["src", "public", "index.html", "dock.html", "vite.config.ts", "package.json", "tsconfig.json"]
 
 
 def _digest(*paths: Path, extra: str = "") -> str:

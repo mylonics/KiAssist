@@ -12,7 +12,11 @@ dependencies = [
     "pywebview>=5.0",
     "google-genai>=1.70.0",
     "keyring>=24.0.0",
-    "kicad-python>=0.6.0",
+    # KiCad 11's schematic API is on kicad-python's main branch but not in
+    # 0.9.3, the latest release.  The KiCad team publishes main to PyPI under
+    # this name.  Switch back to "kicad-python>=0.10" once that is released;
+    # both packages install the same ``kipy`` module, so never list both.
+    "kicad-python-nightly==0.10.0.dev2026122319170900000384",
     # mcp 1.x is pinned to a tight upper bound: in_process_call() in
     # mcp_server.py probes three different FastMCP return-tuple shapes,
     # which has historically changed between minor releases.  Bump the
@@ -27,6 +31,10 @@ dependencies = [
     "cffi>=1.15,<2.0; sys_platform == 'win32'",
     "easyeda2kicad>=0.0.1",
     "cloudscraper>=1.2.0",
+    # The local server behind every window (kiassist_utils/server.py).
+    "starlette>=0.40",
+    "uvicorn>=0.30",
+    "websockets>=13",
 ]
 authors = [
     {name = "KiAssist Contributors"}
@@ -49,7 +57,7 @@ dev = [
     "debugpy>=1.8.0",
 ]
 ai = [
-    "anthropic>=0.30.0",
+    "anthropic>=2.25,<3",
     "openai>=1.30.0",
     "pydantic>=2.10",
 ]

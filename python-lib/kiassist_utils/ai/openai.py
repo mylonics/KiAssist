@@ -37,6 +37,7 @@ from .base import (
     AIToolCall,
     AIToolResult,
     ToolSchema,
+    parse_tool_arguments,
 )
 
 try:
@@ -174,15 +175,13 @@ def _extract_tool_calls(response: Any) -> List[AIToolCall]:
     try:
         message = response.choices[0].message
         for tc in (message.tool_calls or []):
-            try:
-                arguments = json.loads(tc.function.arguments)
-            except (json.JSONDecodeError, AttributeError):
-                arguments = {}
+            arguments, parse_error = parse_tool_arguments(tc.function.arguments)
             tool_calls.append(
                 AIToolCall(
                     id=tc.id,
                     name=tc.function.name,
                     arguments=arguments,
+                    parse_error=parse_error,
                 )
             )
     except (AttributeError, IndexError):
@@ -391,10 +390,7 @@ class OpenAIProvider(AIProvider):
         # Build final tool calls
         final_tool_calls: List[AIToolCall] = []
         for _idx, tc_data in sorted(tool_call_accum.items()):
-            try:
-                args = json.loads(tc_data["arguments"]) if tc_data["arguments"] else {}
-            except json.JSONDecodeError:
-                args = {}
+            args, parse_error = parse_tool_arguments(tc_data["arguments"])
             final_tool_calls.append(
                 AIToolCall(
                     # Some local servers omit ids; the follow-up request
@@ -402,6 +398,7 @@ class OpenAIProvider(AIProvider):
                     id=tc_data["id"] or f"call_{_idx}_{uuid.uuid4().hex[:8]}",
                     name=tc_data["name"],
                     arguments=args,
+                    parse_error=parse_error,
                 )
             )
 
