@@ -20,8 +20,8 @@ exposed:
 2. **Authoritative ERC/DRC** (:func:`run_sch_erc`, :func:`run_pcb_drc`) —
    shells out to ``kicad-cli`` when available.  Returns a
    :class:`ValidationReport` summarising violations grouped by severity.
-   When ``kicad-cli`` is not on ``$PATH`` the functions return a report
-   with ``available=False`` so callers (and the LLM) know to fall back.
+   When KiCad is not installed the functions return a report with
+   ``available=False`` so callers (and the LLM) know to fall back.
 
 All functions return JSON-serialisable dicts so they can be fed straight
 back into the agent's conversation as tool results.
@@ -32,12 +32,12 @@ from __future__ import annotations
 import json
 import logging
 import os
-import shutil
-import subprocess
 import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from .kicad.cli import find_kicad_cli, run_kicad_cli
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +95,7 @@ class ValidationReport:
 
     def _auto_summary(self) -> str:
         if not self.available:
-            return f"{self.tool}: tool not available on PATH"
+            return f"{self.tool}: KiCad is not installed"
         e = sum(1 for i in self.issues if i.severity == "error")
         w = sum(1 for i in self.issues if i.severity == "warning")
         if e == 0 and w == 0:
@@ -190,14 +190,13 @@ def schematic_lint(path: str | os.PathLike) -> ValidationReport:
 
 
 def _find_kicad_cli() -> Optional[str]:
-    """Return the path to ``kicad-cli`` or ``None`` if not installed.
+    """Return the path to ``kicad-cli`` or ``None`` if KiCad is not installed.
 
-    Honours ``KICAD_CLI`` env var as an explicit override.
+    Looks in KiCad's install locations as well as on ``PATH``; see
+    :func:`kiassist_utils.kicad.cli.find_kicad_cli`.
     """
-    override = os.environ.get("KICAD_CLI")
-    if override and Path(override).exists():
-        return override
-    return shutil.which("kicad-cli")
+    cli = find_kicad_cli()
+    return str(cli.path) if cli else None
 
 
 def _run_kicad_cli(
@@ -205,40 +204,46 @@ def _run_kicad_cli(
 ) -> tuple[int, str, str]:
     """Run ``kicad-cli`` with *args*; return ``(returncode, stdout, stderr)``.
 
-    Raises :class:`FileNotFoundError` if ``kicad-cli`` is not installed.
+    Raises :class:`FileNotFoundError` if KiCad is not installed.
     """
     cli = _find_kicad_cli()
     if cli is None:
-        raise FileNotFoundError("kicad-cli not found on PATH")
-    try:
-        proc = subprocess.run(  # noqa: S603 - controlled argv
-            [cli, *args],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return 124, "", f"kicad-cli timed out after {timeout}s"
-    return proc.returncode, proc.stdout, proc.stderr
+        raise FileNotFoundError("kicad-cli not found; is KiCad installed?")
+    return run_kicad_cli(cli, args, timeout=timeout)
 
 
-def _parse_kicad_report_json(text: str) -> List[Dict[str, Any]]:
+def _report_findings(data: Dict[str, Any]) -> List[tuple[Dict[str, Any], Optional[str]]]:
+    """Collect ``(finding, sheet path)`` pairs from an ERC or DRC report.
+
+    ERC reports keep their violations per sheet.  DRC reports keep three
+    top-level lists, all of which matter: rule violations, connections still
+    to be routed, and differences from the schematic.
+    """
+    found: List[tuple[Dict[str, Any], Optional[str]]] = []
+    for sheet in data.get("sheets") or []:
+        for violation in sheet.get("violations") or []:
+            found.append((violation, sheet.get("path")))
+    for key in ("violations", "unconnected_items", "schematic_parity"):
+        for violation in data.get(key) or []:
+            found.append((violation, None))
+    return found
+
+
+def _parse_kicad_report_json(text: str) -> Optional[List[Dict[str, Any]]]:
     """Parse a ``kicad-cli ... --format json`` report into a flat issue list.
 
-    The JSON schema differs slightly between ERC and DRC and across KiCad
-    versions; we extract the common fields (severity, type, description,
-    items) and ignore the rest.
+    Returns ``None`` when *text* is not a report, so that a failed run is
+    never mistaken for a clean one.
     """
-    issues: List[Dict[str, Any]] = []
     try:
         data = json.loads(text)
     except json.JSONDecodeError:
-        return issues
+        return None
+    if not isinstance(data, dict):
+        return None
 
-    # Both ERC and DRC reports have a top-level "violations" list (KiCad 7+).
-    violations = data.get("violations") or data.get("unconnected_items") or []
-    for v in violations:
+    issues: List[Dict[str, Any]] = []
+    for v, sheet_path in _report_findings(data):
         sev_raw = v.get("severity") or "warning"
         sev = sev_raw.lower()
         if sev not in ("error", "warning", "info"):
@@ -247,16 +252,18 @@ def _parse_kicad_report_json(text: str) -> List[Dict[str, Any]]:
                 sev_raw,
             )
             sev = "warning"
-        items = v.get("items") or []
         loc_bits: List[str] = []
-        for item in items:
+        if sheet_path and sheet_path != "/":
+            loc_bits.append(f"sheet {sheet_path}")
+        for item in v.get("items") or []:
+            bit = item.get("description") or ""
             pos = item.get("pos") or {}
             if pos:
-                loc_bits.append(
-                    f"({pos.get('x', '?')}, {pos.get('y', '?')})"
-                )
+                bit = f"{bit} ({pos.get('x', '?')}, {pos.get('y', '?')})".strip()
             if "uuid" in item:
-                loc_bits.append(item["uuid"])
+                bit = f"{bit} [{item['uuid']}]".strip()
+            if bit:
+                loc_bits.append(bit)
         issues.append(
             {
                 "severity": sev,
@@ -268,15 +275,94 @@ def _parse_kicad_report_json(text: str) -> List[Dict[str, Any]]:
     return issues
 
 
+def _make_report(command: List[str], target: Path, timeout: float = 120.0) -> tuple[str, str]:
+    """Run an ERC/DRC *command* on *target*.
+
+    Returns the report, empty if there is none, and how the run ended.
+    """
+    with tempfile.TemporaryDirectory(prefix="kiassist-check-") as tmp:
+        out_path = Path(tmp) / "report.json"
+        rc, stdout, stderr = _run_kicad_cli(
+            [*command, "--format", "json", "--output", str(out_path), str(target)], timeout=timeout
+        )
+        try:
+            text = out_path.read_text(encoding="utf-8")
+        except OSError:
+            text = ""
+    return text, f"(exit code {rc}): {stderr.strip() or stdout.strip() or 'no output'}"
+
+
+def _run_check(report: ValidationReport, command: List[str], target: Path) -> ValidationReport:
+    """Run an ERC/DRC *command* on *target* and add its findings to *report*."""
+    text, ending = _make_report(command, target)
+    issues = _parse_kicad_report_json(text)
+    if issues is None:
+        report.add("error", "kicad_cli_failed", f"KiCad did not produce a report {ending}")
+        return report
+    for issue in issues:
+        report.add(**issue)
+    return report
+
+
+@dataclass(frozen=True)
+class Violation:
+    """One finding of ERC or DRC, with all that KiCad's report says about it."""
+
+    group: str  # "violations", "unconnected_items" or "schematic_parity"
+    code: str  # KiCad's name for the kind of finding, e.g. "clearance"
+    severity: str  # "error" or "warning"
+    message: str
+    items: tuple[str, ...]
+    ids: tuple[str, ...]
+    sheet: str = ""
+
+    def __str__(self) -> str:
+        about = f": {', '.join(self.items)}" if self.items else ""
+        return f"{self.message}{about}{f' (sheet {self.sheet})' if self.sheet not in ('', '/') else ''}"
+
+
+@dataclass(frozen=True)
+class CheckReport:
+    """A whole ERC or DRC report."""
+
+    violations: List[Violation]
+    ignored: Dict[str, str]  # checks that are switched off, by code
+
+
+def full_report(command: List[str], target: str | os.PathLike, *, timeout: float = 600.0) -> CheckReport:
+    """Run an ERC/DRC *command*, such as ``["pcb", "drc", "--refill-zones"]``, and return all of its report.
+
+    KiCad leaves out what the user excluded.  Raises :class:`OSError` when KiCad is not installed or made no report.
+    """
+    text, ending = _make_report(command, Path(target), timeout)
+    try:
+        data = json.loads(text)
+        groups = [("violations", sheet["violations"], sheet.get("path") or "") for sheet in data.get("sheets") or []]
+        groups += [(name, data.get(name) or [], "") for name in ("violations", "unconnected_items", "schematic_parity")]
+        return CheckReport(
+            [
+                Violation(
+                    group, found["type"], found.get("severity") or "warning", found.get("description") or "",
+                    tuple(item.get("description") or "" for item in found.get("items") or []),
+                    tuple(item.get("uuid") or "" for item in found.get("items") or []), sheet,
+                )
+                for group, violations, sheet in groups for found in violations
+            ],
+            {check["key"]: check.get("description") or check["key"] for check in data.get("ignored_checks") or []},
+        )
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise OSError(f"KiCad did not produce a report {ending}") from exc
+
+
 def run_sch_erc(path: str | os.PathLike) -> ValidationReport:
-    """Run ``kicad-cli sch erc`` on a schematic and return a structured report."""
+    """Run KiCad's ERC on a schematic and return a structured report."""
     report = ValidationReport(tool="kicad-cli sch erc")
     p = Path(path)
 
     if _find_kicad_cli() is None:
         report.available = False
         report.summary = (
-            "kicad-cli not installed; install KiCad 7+ to enable ERC. "
+            "kicad-cli not installed; install KiCad to enable ERC. "
             "Use schematic_lint for pure-Python checks."
         )
         return report
@@ -285,75 +371,29 @@ def run_sch_erc(path: str | os.PathLike) -> ValidationReport:
         report.add("error", "file_not_found", f"Schematic not found: {p}")
         return report
 
-    with tempfile.NamedTemporaryFile(
-        suffix=".json", delete=False, mode="w"
-    ) as tmp:
-        out_path = tmp.name
-    try:
-        rc, stdout, stderr = _run_kicad_cli(
-            ["sch", "erc", "--format", "json", "--output", out_path, str(p)]
-        )
-        try:
-            text = Path(out_path).read_text(encoding="utf-8")
-        except OSError:
-            text = ""
-        for issue in _parse_kicad_report_json(text):
-            report.add(**issue)
-        if rc != 0 and not report.issues:
-            # ERC found violations and exited non-zero but we couldn't parse;
-            # surface stderr so the caller has *something* to show the user.
-            report.add(
-                "error",
-                "kicad_cli_failed",
-                f"kicad-cli exited with code {rc}: {stderr.strip() or stdout.strip()}",
-            )
-    finally:
-        try:
-            os.unlink(out_path)
-        except OSError:
-            pass
-    return report
+    return _run_check(report, ["sch", "erc"], p)
 
 
 def run_pcb_drc(path: str | os.PathLike) -> ValidationReport:
-    """Run ``kicad-cli pcb drc`` on a board and return a structured report."""
+    """Run KiCad's DRC on a board and return a structured report.
+
+    With a schematic of the same name next to it, the board is also compared
+    with that: parts, footprints and nets have to agree.
+    """
     report = ValidationReport(tool="kicad-cli pcb drc")
     p = Path(path)
 
     if _find_kicad_cli() is None:
         report.available = False
-        report.summary = (
-            "kicad-cli not installed; install KiCad 7+ to enable DRC."
-        )
+        report.summary = "kicad-cli not installed; install KiCad to enable DRC."
         return report
 
     if not p.exists():
         report.add("error", "file_not_found", f"PCB not found: {p}")
         return report
 
-    with tempfile.NamedTemporaryFile(
-        suffix=".json", delete=False, mode="w"
-    ) as tmp:
-        out_path = tmp.name
-    try:
-        rc, stdout, stderr = _run_kicad_cli(
-            ["pcb", "drc", "--format", "json", "--output", out_path, str(p)]
-        )
-        try:
-            text = Path(out_path).read_text(encoding="utf-8")
-        except OSError:
-            text = ""
-        for issue in _parse_kicad_report_json(text):
-            report.add(**issue)
-        if rc != 0 and not report.issues:
-            report.add(
-                "error",
-                "kicad_cli_failed",
-                f"kicad-cli exited with code {rc}: {stderr.strip() or stdout.strip()}",
-            )
-    finally:
-        try:
-            os.unlink(out_path)
-        except OSError:
-            pass
+    compared = p.with_suffix(".kicad_sch").is_file()
+    _run_check(report, ["pcb", "drc", *(["--schematic-parity"] if compared else [])], p)
+    if not compared:
+        report.summary = f"{report._auto_summary()}. No {p.stem}.kicad_sch next to it, so not compared with a schematic"
     return report

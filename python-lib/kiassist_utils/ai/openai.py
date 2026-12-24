@@ -26,16 +26,19 @@ without it installed raises :class:`ImportError` with a helpful message.
 from __future__ import annotations
 
 import json
-from typing import Any, AsyncIterator, Dict, List, Optional
+import uuid
+from typing import Any, AsyncIterator, Dict, List, Optional, Sequence
 
 from .base import (
     AIChunk,
+    AIImage,
     AIMessage,
     AIProvider,
     AIResponse,
     AIToolCall,
     AIToolResult,
     ToolSchema,
+    parse_tool_arguments,
 )
 
 try:
@@ -77,6 +80,9 @@ _MAX_OUTPUT_TOKENS: Dict[str, int] = {
     "o3-mini": 65_536,
     "o1": 100_000,
 }
+
+#: Everything newer can see pictures.
+_TEXT_ONLY_MODELS = frozenset({"o3-mini", "o1-mini", "o1-preview", "gpt-3.5-turbo", "gpt-4"})
 
 # ---------------------------------------------------------------------------
 # Schema conversion helpers
@@ -129,7 +135,7 @@ def _messages_to_openai(
             result.append({"role": "system", "content": msg.content})
 
         elif msg.role == "user":
-            result.append({"role": "user", "content": msg.content})
+            result.append({"role": "user", "content": _with_images(msg.content, msg.images)})
 
         elif msg.role == "assistant":
             openai_msg: Dict[str, Any] = {"role": "assistant"}
@@ -156,8 +162,20 @@ def _messages_to_openai(
                     "tool_call_id": tr.tool_call_id,
                     "content": tr.content,
                 })
+            # A tool message can only hold text, so its pictures come after it.
+            if images := [image for tr in msg.tool_results for image in tr.images]:
+                result.append({"role": "user", "content": _with_images("Pictures of the result above:", images)})
 
     return result
+
+
+def _with_images(text: str, images: Sequence[AIImage]) -> Any:
+    if not images:
+        return text
+    return [
+        *([{"type": "text", "text": text}] if text else []),
+        *({"type": "image_url", "image_url": {"url": image.data_url}} for image in images),
+    ]
 
 
 def _extract_tool_calls(response: Any) -> List[AIToolCall]:
@@ -173,15 +191,13 @@ def _extract_tool_calls(response: Any) -> List[AIToolCall]:
     try:
         message = response.choices[0].message
         for tc in (message.tool_calls or []):
-            try:
-                arguments = json.loads(tc.function.arguments)
-            except (json.JSONDecodeError, AttributeError):
-                arguments = {}
+            arguments, parse_error = parse_tool_arguments(tc.function.arguments)
             tool_calls.append(
                 AIToolCall(
                     id=tc.id,
                     name=tc.function.name,
                     arguments=arguments,
+                    parse_error=parse_error,
                 )
             )
     except (AttributeError, IndexError):
@@ -226,6 +242,7 @@ class OpenAIProvider(AIProvider):
         api_key: str,
         model: str = _DEFAULT_MODEL,
         base_url: Optional[str] = None,
+        stream_usage: bool = True,
     ) -> None:
         # Both conditions must be true: flag not set AND stub not patched.
         # The `and` allows tests to bypass this guard by patching _openai.OpenAI.
@@ -237,6 +254,7 @@ class OpenAIProvider(AIProvider):
         self._api_key = api_key
         self._model_shortcut = model
         self._model_name = _MODEL_MAP.get(model, model)
+        self._stream_usage = stream_usage
         client_kwargs: Dict[str, Any] = {"api_key": api_key}
         if base_url:
             client_kwargs["base_url"] = base_url
@@ -252,6 +270,9 @@ class OpenAIProvider(AIProvider):
 
     def get_max_output_tokens(self) -> int:
         return _MAX_OUTPUT_TOKENS.get(self._model_name, 16_384)
+
+    def supports_images(self) -> bool:
+        return self._model_name not in _TEXT_ONLY_MODELS
 
     def supports_tool_calling(self) -> bool:
         # o1 doesn't support tool calling in some versions; others do
@@ -332,8 +353,9 @@ class OpenAIProvider(AIProvider):
             "model": self._model_name,
             "messages": openai_messages,
             "stream": True,
-            "stream_options": {"include_usage": True},
         }
+        if self._stream_usage:
+            kwargs["stream_options"] = {"include_usage": True}
 
         if tools and self.supports_tool_calling():
             kwargs["tools"] = [_mcp_schema_to_openai(t) for t in tools]
@@ -359,6 +381,12 @@ class OpenAIProvider(AIProvider):
 
                     delta = chunk.choices[0].delta
 
+                    # Reasoning reported out-of-band (llama-server, some
+                    # OpenAI-compatible servers) goes to the thinking pane.
+                    reasoning = getattr(delta, "reasoning_content", None)
+                    if reasoning:
+                        yield AIChunk(thinking=reasoning)
+
                     # Accumulate text
                     if delta.content:
                         yield AIChunk(text=delta.content)
@@ -381,15 +409,15 @@ class OpenAIProvider(AIProvider):
         # Build final tool calls
         final_tool_calls: List[AIToolCall] = []
         for _idx, tc_data in sorted(tool_call_accum.items()):
-            try:
-                args = json.loads(tc_data["arguments"]) if tc_data["arguments"] else {}
-            except json.JSONDecodeError:
-                args = {}
+            args, parse_error = parse_tool_arguments(tc_data["arguments"])
             final_tool_calls.append(
                 AIToolCall(
-                    id=tc_data["id"],
+                    # Some local servers omit ids; the follow-up request
+                    # must still pair each result with its call.
+                    id=tc_data["id"] or f"call_{_idx}_{uuid.uuid4().hex[:8]}",
                     name=tc_data["name"],
                     arguments=args,
+                    parse_error=parse_error,
                 )
             )
 

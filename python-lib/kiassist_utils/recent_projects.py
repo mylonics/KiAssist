@@ -16,6 +16,11 @@ def get_config_dir() -> Path:
     Returns:
         Path to the configuration directory
     """
+    override = os.environ.get('KIASSIST_HOME')
+    if override:  # tests / portable installs keep everything in one place
+        config_dir = Path(override) / 'appdata'
+        config_dir.mkdir(parents=True, exist_ok=True)
+        return config_dir
     if os.name == 'nt':  # Windows
         base = os.environ.get('APPDATA', os.path.expanduser('~'))
         config_dir = Path(base) / 'KiAssist'

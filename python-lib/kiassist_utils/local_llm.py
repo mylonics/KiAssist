@@ -4,8 +4,9 @@ This module provides:
 
 * Discovery of available Gemma 4 model variants from Hugging Face Hub.
 * Download management with progress tracking.
-* Lifecycle control for a local ``llama-cpp-python`` inference server that
-  exposes an OpenAI-compatible ``/v1`` API so the existing
+* Lifecycle control for the upstream llama.cpp ``llama-server`` binary
+  (installed via :mod:`kiassist_utils.llama_engine`), which exposes an
+  OpenAI-compatible ``/v1`` API with native tool calling so
   :class:`~kiassist_utils.ai.ollama.OllamaProvider` can connect seamlessly.
 
 Models are downloaded from Hugging Face (public GGUF repos) and stored
@@ -39,7 +40,7 @@ import json
 import logging
 import os
 import shutil
-import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -50,21 +51,45 @@ from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from .config_store import kiassist_home
+from .llama_engine import EngineManager
+from .proc_utils import (
+    bind_child_lifetime,
+    child_popen_kwargs,
+    find_listening_pid,
+    kill_pid,
+    pid_alive,
+    process_name,
+)
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
 
-# Default directory for downloaded models
-_DEFAULT_MODELS_DIR = Path.home() / ".kiassist" / "models"
+def _default_models_dir() -> Path:
+    """``$KIASSIST_MODELS_DIR`` or ``<kiassist home>/models``."""
+    override = os.environ.get("KIASSIST_MODELS_DIR")
+    return Path(override) if override else kiassist_home() / "models"
 
 # Hugging Face Hub base URL for resolving model downloads.
 # Models are fetched from: https://huggingface.co/{repo_id}/resolve/main/{filename}
 _HF_BASE_URL = "https://huggingface.co"
 
-# Port for the local llama-cpp-python server
+# Preferred port for llama-server (a free port is used if it is taken)
 _DEFAULT_SERVER_PORT = 8741
+
+# Default context size.  The full MCP tool list alone is ~13K tokens, so
+# anything much smaller leaves no room for the conversation.
+_DEFAULT_N_CTX = 32_768
+
+# Smallest context llama.cpp's --fit may shrink to when memory is tight.
+_MIN_FIT_CTX = 8_192
+
+# Records the running server (pid/model/port/n_ctx) for adoption after a
+# crash or restart.
+_SERVER_INFO_FILE = "server.json"
 
 # How often to poll download progress (bytes between updates)
 _PROGRESS_UPDATE_INTERVAL = 1024 * 1024  # 1 MiB
@@ -173,11 +198,14 @@ class LocalModelManager:
         self,
         models_dir: Optional[Path] = None,
         server_port: int = _DEFAULT_SERVER_PORT,
+        engine: Optional[EngineManager] = None,
+        log_dir: Optional[Path] = None,
     ) -> None:
-        self._models_dir = models_dir or Path(
-            os.environ.get("KIASSIST_MODELS_DIR", str(_DEFAULT_MODELS_DIR))
-        )
+        self._models_dir = Path(models_dir) if models_dir else _default_models_dir()
         self._server_port = server_port
+        self._engine = engine or EngineManager()
+        self._preferred_backend = "auto"
+        self._log_dir = Path(log_dir) if log_dir else self._models_dir.parent / "logs"
 
         # Ensure models directory exists
         self._models_dir.mkdir(parents=True, exist_ok=True)
@@ -188,12 +216,29 @@ class LocalModelManager:
         self._download_thread: Optional[threading.Thread] = None
         self._download_cancel = threading.Event()
 
-        # Server state
+        # Server state.  ``_state`` is one of stopped / starting / running.
+        # All fields are guarded by ``_server_lock``; the lock is never held
+        # while waiting for a model to load.
         self._server_lock = threading.Lock()
+        self._state = "stopped"
+        self._starting_model_id: Optional[str] = None
+        self._start_done = threading.Event()
+        self._start_done.set()
         self._server_process: Optional[subprocess.Popen] = None
+        self._server_job: Any = None
+        self._adopted_pid: Optional[int] = None
         self._server_model_id: Optional[str] = None
-        self._server_ready = threading.Event()
+        self._server_port_active = server_port
         self._server_log_file: Optional[Path] = None
+        self._last_log_file: Optional[Path] = None
+        self._requested_n_ctx: Optional[int] = None
+        # Effective context size reported by the server (GET /props); may
+        # be smaller than requested when --fit shrinks it to fit memory.
+        self._server_n_ctx: Optional[int] = None
+        self._stray_cache: tuple = (0.0, None)
+        # Error from the most recent failed start (shown by the UI, which
+        # starts servers asynchronously and polls get_server_status()).
+        self._last_error: Optional[str] = None
 
     # ------------------------------------------------------------------
     # Model discovery
@@ -458,495 +503,445 @@ class LocalModelManager:
     # Server lifecycle
     # ------------------------------------------------------------------
 
+    @property
+    def engine(self) -> EngineManager:
+        """The llama.cpp engine manager used to locate ``llama-server``."""
+        return self._engine
+
+    def set_preferred_backend(self, backend: str) -> None:
+        """Prefer an installed engine of *backend* flavour when launching."""
+        self._preferred_backend = backend or "auto"
+
     @staticmethod
     def _is_port_in_use(port: int) -> bool:
-        """Check whether *port* is already bound on localhost."""
-        import socket
+        """Check whether *port* is already bound on localhost.
+
+        Tries to bind rather than connect: on Windows a refused loopback
+        connect() stalls for ~0.5 s, which made every status query slow.
+        """
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.settimeout(1)
-            return s.connect_ex(("127.0.0.1", port)) == 0
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                return True
+            return False
 
     @staticmethod
-    def _get_gpu_free_vram_mb() -> Optional[int]:
-        """Query NVIDIA GPU free VRAM in MiB via nvidia-smi.
-
-        Returns ``None`` when nvidia-smi is not available or fails.
-        """
-        try:
-            result = subprocess.run(
-                [
-                    "nvidia-smi",
-                    "--query-gpu=memory.free",
-                    "--format=csv,noheader,nounits",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode == 0:
-                # Take the first GPU line
-                for line in result.stdout.strip().splitlines():
-                    line = line.strip()
-                    if line:
-                        return int(line)
-        except Exception:
-            pass
-        return None
-
-    def _compute_gpu_layers(
-        self,
-        variant: Dict[str, Any],
-        n_ctx: int,
-    ) -> int:
-        """Compute how many layers can safely fit in GPU VRAM.
-
-        If all model weights + KV cache overhead fit within 85% of free
-        VRAM we offload everything (``-1``).  Otherwise we scale the
-        number of layers proportionally.
-        """
-        free_mb = self._get_gpu_free_vram_mb()
-        if free_mb is None:
-            # No GPU detected — run on CPU only
-            logger.info("No GPU detected; running model entirely on CPU.")
-            return 0
-
-        model_size_mb = variant.get("size_bytes", 0) / (1024 * 1024)
-        n_layers = variant.get("n_layers", 30)  # total transformer layers
-
-        # Rough KV cache estimate: ~0.5 MB per 1K context tokens per layer
-        # for Q4_K_M quantised models.  This is conservative.
-        kv_cache_mb = (n_ctx / 1024) * n_layers * 0.5
-
-        total_needed_mb = model_size_mb + kv_cache_mb
-        usable_vram_mb = free_mb * 0.85  # leave 15% headroom
-
-        if total_needed_mb <= usable_vram_mb:
-            logger.info(
-                "Model fits in GPU VRAM (%.0f MiB needed, %.0f MiB usable). "
-                "Offloading all layers.",
-                total_needed_mb,
-                usable_vram_mb,
-            )
-            return -1  # all layers
-
-        # Compute how many layers we can offload
-        # Each layer ≈ model_size / n_layers, plus proportional KV share
-        per_layer_mb = model_size_mb / n_layers
-        kv_per_layer_mb = kv_cache_mb / n_layers
-        total_per_layer_mb = per_layer_mb + kv_per_layer_mb
-
-        # Reserve some VRAM for the output layer + embeddings (~5% of model)
-        reserved_mb = model_size_mb * 0.05
-        available_for_layers = max(0, usable_vram_mb - reserved_mb)
-
-        gpu_layers = int(available_for_layers / total_per_layer_mb)
-        gpu_layers = max(0, min(gpu_layers, n_layers + 1))  # +1 for output layer
-
-        logger.info(
-            "Model needs %.0f MiB but only %.0f MiB VRAM available. "
-            "Offloading %d/%d layers to GPU (rest on CPU).",
-            total_needed_mb,
-            usable_vram_mb,
-            gpu_layers,
-            n_layers,
-        )
-        return gpu_layers
-
-    @staticmethod
-    def _get_system_free_ram_mb() -> Optional[int]:
-        """Query free system RAM in MiB.
-
-        Returns ``None`` when the query fails.
-        """
-        try:
-            if sys.platform == "win32":
-                import ctypes
-                class MEMORYSTATUSEX(ctypes.Structure):
-                    _fields_ = [
-                        ("dwLength", ctypes.c_ulong),
-                        ("dwMemoryLoad", ctypes.c_ulong),
-                        ("ullTotalPhys", ctypes.c_ulonglong),
-                        ("ullAvailPhys", ctypes.c_ulonglong),
-                        ("ullTotalPageFile", ctypes.c_ulonglong),
-                        ("ullAvailPageFile", ctypes.c_ulonglong),
-                        ("ullTotalVirtual", ctypes.c_ulonglong),
-                        ("ullAvailVirtual", ctypes.c_ulonglong),
-                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-                    ]
-                stat = MEMORYSTATUSEX()
-                stat.dwLength = ctypes.sizeof(stat)
-                ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat))
-                return int(stat.ullAvailPhys / (1024 * 1024))
-            else:
-                with open("/proc/meminfo") as f:
-                    for line in f:
-                        if line.startswith("MemAvailable:"):
-                            return int(line.split()[1]) // 1024  # kB -> MiB
-        except Exception:
-            pass
-        return None
-
-    def _compute_context_size(
-        self,
-        variant: Dict[str, Any],
-        requested_n_ctx: int,
-    ) -> int:
-        """Compute a safe context size based on available system RAM and VRAM.
-
-        When a model is partially offloaded (CPU + GPU), the KV cache lives
-        in system RAM for the CPU layers.  We size the context window based
-        on total available memory rather than just VRAM.
-        """
-        free_vram_mb = self._get_gpu_free_vram_mb()
-        free_ram_mb = self._get_system_free_ram_mb()
-        model_size_mb = variant.get("size_bytes", 0) / (1024 * 1024)
-
-        if free_vram_mb is None and free_ram_mb is None:
-            # No memory info: use a conservative default.
-            # For large-vocab models the scores array alone at 8192
-            # context would need several GiB, so pick 4096 as safe.
-            return min(requested_n_ctx, 4096)
-
-        # Total available memory (RAM + VRAM)
-        total_free_mb = (free_ram_mb or 0) + (free_vram_mb or 0)
-
-        # Estimate how much memory the model weights will consume
-        # (already loaded — this is the cost of the model itself)
-        memory_after_model = total_free_mb - model_size_mb
-        if memory_after_model < 0:
-            memory_after_model = 0
-
-        # KV cache sizing: ~0.5 MiB per 1K tokens per layer for Q4_K_M
-        n_layers = variant.get("n_layers", 30)
-        kv_per_1k_tokens_mb = n_layers * 0.5
-
-        # Scores array sizing: llama-cpp-python allocates a numpy float32
-        # array of shape (n_ctx, n_vocab) when logits_all=True (server
-        # default).  For large-vocab models (e.g. Gemma 4 with 262K vocab)
-        # this can easily exceed available RAM and must be accounted for.
-        n_vocab = variant.get("n_vocab", 32_000)
-        scores_per_1k_tokens_mb = (1024 * n_vocab * 4) / (1024 * 1024)  # float32
-
-        # Total per-1K-token cost = KV cache + scores array
-        total_per_1k_tokens_mb = kv_per_1k_tokens_mb + scores_per_1k_tokens_mb
-
-        # Use at most 70% of remaining memory for KV cache + scores,
-        # keep 30% headroom for other allocations
-        available_mb = memory_after_model * 0.70
-
-        if total_per_1k_tokens_mb > 0:
-            max_ctx_by_memory = int((available_mb / total_per_1k_tokens_mb) * 1024)
-        else:
-            max_ctx_by_memory = requested_n_ctx
-
-        # Clamp to a minimum of 2048 (below this the model is barely
-        # usable) and the model's max context window
-        max_context_window = variant.get("context_window", 32_768)
-        result = min(requested_n_ctx, max_ctx_by_memory, max_context_window)
-        result = max(result, 2048)  # never go below 2048
-
-        if result < requested_n_ctx:
-            logger.info(
-                "Adjusted context from %d to %d tokens based on available memory "
-                "(%.0f MiB free RAM, %.0f MiB free VRAM, model %.0f MiB).",
-                requested_n_ctx,
-                result,
-                free_ram_mb or 0,
-                free_vram_mb or 0,
-                model_size_mb,
-            )
-        else:
-            logger.info("Using full context size: %d tokens.", result)
-
-        return result
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
 
     def _timeout_for_model(self, variant: Dict[str, Any]) -> int:
         """Return a sensible startup timeout (seconds) based on model size."""
         size_bytes = variant.get("size_bytes", 0)
         if size_bytes > 15_000_000_000:  # >15 GB
-            return 180
+            return 300
         if size_bytes > 5_000_000_000:   # >5 GB
-            return 120
-        return 90  # small models still need headroom on slow disks
+            return 180
+        return 120
+
+    def _resolve_binary(self) -> Optional[Path]:
+        backend = None
+        if self._preferred_backend and self._preferred_backend != "auto":
+            backend = self._preferred_backend
+        found = self._engine.find_server_binary(backend)
+        return found[0] if found else None
 
     def start_server(
         self,
         model_id: str,
-        n_ctx: int = 16384,
-        n_gpu_layers: int = -1,
+        n_ctx: Optional[int] = None,
+        n_gpu_layers: Optional[int] = None,
+        _retry: bool = True,
     ) -> Dict[str, Any]:
-        """Start the local ``llama-cpp-python`` inference server.
+        """Start ``llama-server`` for *model_id* and wait until it is ready.
 
-        The server exposes an OpenAI-compatible API at
-        ``http://localhost:{port}/v1``.
+        Only one model is served at a time; starting a different model stops
+        the current one.  Concurrent calls for the same model share a single
+        launch (the second caller waits for the first).  The server lock is
+        *not* held while the model loads, so status queries stay responsive.
 
         Args:
             model_id: The variant ID to serve (must be downloaded).
-            n_ctx: Context size in tokens (default 16384).
-            n_gpu_layers: Number of layers to offload to GPU (-1 = all).
+            n_ctx: Context size in tokens.  ``None`` uses the default
+                (32K, capped at the model's maximum); ``0`` lets llama.cpp's
+                ``--fit`` pick the largest context that fits in memory.
+            n_gpu_layers: Layers to offload.  ``None``/negative lets
+                ``--fit`` decide.
 
         Returns:
-            Result dict with ``url`` on success.
+            Result dict with ``url``, ``n_ctx`` and ``port`` on success.  On
+            failure ``code`` may be ``"engine_missing"`` or
+            ``"not_downloaded"``.
         """
         variant = self._find_variant(model_id)
         if not variant:
             return {"success": False, "error": f"Unknown model: {model_id}"}
-
         model_path = self._models_dir / variant["filename"]
         if not model_path.is_file():
             return {
                 "success": False,
+                "code": "not_downloaded",
                 "error": f"Model not downloaded: {model_id}. Download it first.",
             }
-
-        # ----------------------------------------------------------
-        # Pre-flight: make sure llama_cpp.server is importable
-        # ----------------------------------------------------------
-        try:
-            check_cmd = [
-                sys.executable, "-c",
-                "import llama_cpp.server",
-            ]
-            subprocess.run(
-                check_cmd,
-                check=True,
-                capture_output=True,
-                timeout=15,
-            )
-        except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
+        binary = self._resolve_binary()
+        if binary is None:
             return {
                 "success": False,
+                "code": "engine_missing",
                 "error": (
-                    "llama-cpp-python[server] is not installed.\n"
-                    "Install it with:  pip install 'llama-cpp-python[server]'"
+                    "The llama.cpp inference engine (llama-server) is not installed. "
+                    "Install it from Settings → Local models."
                 ),
             }
-
-        # ----------------------------------------------------------
-        # Pre-flight: check the port is free
-        # ----------------------------------------------------------
-        if self._is_port_in_use(self._server_port):
-            return {
-                "success": False,
-                "error": (
-                    f"Port {self._server_port} is already in use. "
-                    "Another server instance may be running, or the port "
-                    "is occupied by a different application."
-                ),
-            }
-
-        startup_timeout = self._timeout_for_model(variant)
-
-        # Auto-compute context size and GPU layers based on available VRAM.
-        # Context size is computed first so we can use the (possibly reduced)
-        # value when determining how many layers fit in VRAM.
-        n_ctx = self._compute_context_size(variant, n_ctx)
-        if n_gpu_layers == -1:
-            n_gpu_layers = self._compute_gpu_layers(variant, n_ctx)
 
         with self._server_lock:
-            # Stop any existing server
-            self._stop_server_locked()
-
-            try:
-                # Build the command to start the llama-cpp-python server
-                cmd = [
-                    sys.executable,
-                    "-m", "llama_cpp.server",
-                    "--model", str(model_path),
-                    "--host", "127.0.0.1",
-                    "--port", str(self._server_port),
-                    "--n_ctx", str(n_ctx),
-                    "--n_gpu_layers", str(n_gpu_layers),
-                    "--n_batch", "512",
-                ]
-
-                logger.info("Starting local LLM server: %s", " ".join(cmd))
-
-                # Start the server process.
-                # IMPORTANT: On Windows, using subprocess.PIPE for
-                # stdout/stderr causes a deadlock when the pipe buffer
-                # fills up (the server writes a lot of loading output).
-                # We redirect to a log file instead so the process
-                # never blocks on write, and we can still read stderr
-                # for error diagnostics.
-                log_file = self._models_dir / "server.log"
-                self._server_log_file = log_file
-                log_fh = open(log_file, "w", encoding="utf-8", errors="replace")
-
-                kwargs: Dict[str, Any] = {
-                    "stdout": log_fh,
-                    "stderr": subprocess.STDOUT,
-                }
-                if sys.platform == "win32":
-                    kwargs["creationflags"] = (
-                        subprocess.CREATE_NO_WINDOW  # type: ignore[attr-defined]
-                    )
-
-                try:
-                    self._server_process = subprocess.Popen(cmd, **kwargs)
-                finally:
-                    # Close our copy of the file handle regardless of whether
-                    # Popen succeeded; the child process owns the fd now.
-                    log_fh.close()
-                self._server_model_id = model_id
-                self._server_ready.clear()
-
-                # Wait for the server to become ready (poll health endpoint)
-                ready = self._wait_for_server(timeout=startup_timeout)
-                if not ready:
-                    # Capture stderr from the still-running (or dead) process
-                    stderr_tail = self._read_server_stderr(max_lines=30)
-                    self._stop_server_locked()
-                    detail = (
-                        f"\nServer stderr (last lines):\n{stderr_tail}"
-                        if stderr_tail
-                        else ""
-                    )
-                    return {
-                        "success": False,
-                        "error": (
-                            f"Server failed to start within {startup_timeout} seconds. "
-                            "The model may be too large for available memory, "
-                            "or a dependency is missing.\n"
-                            "Ensure llama-cpp-python[server] is installed: "
-                            "pip install 'llama-cpp-python[server]'"
-                            f"{detail}"
-                        ),
-                    }
-
-                url = f"http://127.0.0.1:{self._server_port}/v1"
-                self._server_ready.set()
-
-                logger.info("Local LLM server ready at %s", url)
-                return {"success": True, "url": url, "model_id": model_id}
-
-            except FileNotFoundError:
-                return {
-                    "success": False,
-                    "error": (
-                        "llama-cpp-python[server] is not installed. "
-                        "Install it with: pip install 'llama-cpp-python[server]'"
-                    ),
-                }
-            except Exception as exc:
+            if self._state == "starting":
+                wait_for_other = True
+            else:
+                wait_for_other = False
+                if (
+                    self._state == "running"
+                    and self._server_model_id == model_id
+                    and self._server_alive_locked()
+                    and (n_ctx is None or n_ctx == self._requested_n_ctx)
+                ):
+                    return self._ready_result_locked()
                 self._stop_server_locked()
-                return {"success": False, "error": str(exc)}
+                self._state = "starting"
+                self._starting_model_id = model_id
+                self._start_done.clear()
 
-    def _read_server_stderr(self, max_lines: int = 30) -> str:
-        """Read up to *max_lines* of recent output from the server log file."""
-        log_file = self._server_log_file
-        if not log_file or not log_file.is_file():
-            return ""
+        if wait_for_other:
+            self._start_done.wait(self._timeout_for_model(variant) + 30)
+            with self._server_lock:
+                if self._state == "running" and self._server_model_id == model_id:
+                    return self._ready_result_locked()
+            if _retry:
+                return self.start_server(model_id, n_ctx, n_gpu_layers, _retry=False)
+            return {"success": False, "error": "Another model is still loading; try again."}
+
+        result: Dict[str, Any] = {"success": False, "error": "Server start aborted."}
         try:
-            text = log_file.read_text(encoding="utf-8", errors="replace")
-            lines = text.splitlines()
-            return "\n".join(lines[-max_lines:])
-        except Exception:
-            return ""
+            result = self._launch(variant, model_path, binary, n_ctx, n_gpu_layers)
+        except Exception as exc:  # noqa: BLE001 - surfaced to the UI
+            logger.exception("Failed to launch llama-server")
+            result = {"success": False, "error": str(exc)}
+        finally:
+            with self._server_lock:
+                if not result.get("success"):
+                    self._stop_server_locked()
+                self._state = "running" if result.get("success") else "stopped"
+                self._starting_model_id = None
+                self._last_error = None if result.get("success") else result.get("error")
+                self._start_done.set()
+        return result
 
-    def _wait_for_server(self, timeout: float = 60) -> bool:
-        """Poll the server health endpoint until it responds or timeout."""
-        url = f"http://127.0.0.1:{self._server_port}/v1/models"
+    def _launch(
+        self,
+        variant: Dict[str, Any],
+        model_path: Path,
+        binary: Path,
+        n_ctx: Optional[int],
+        n_gpu_layers: Optional[int],
+    ) -> Dict[str, Any]:
+        model_id = variant["id"]
+        port = self._server_port
+        if self._is_port_in_use(port):
+            port = self._free_port()
+            logger.info("Port %s busy; serving on %s instead.", self._server_port, port)
+
+        requested_ctx = n_ctx
+        if requested_ctx is None:
+            requested_ctx = min(_DEFAULT_N_CTX, int(variant.get("context_window", _DEFAULT_N_CTX)))
+
+        cmd = [
+            str(binary),
+            "-m", str(model_path),
+            "--host", "127.0.0.1",
+            "--port", str(port),
+            "--alias", model_id,
+            "--parallel", "1",
+            "--no-webui",
+            "--jinja",
+            "--flash-attn", "auto",
+            "--fit", "on",
+            "--fit-ctx", str(_MIN_FIT_CTX),
+        ]
+        if requested_ctx and requested_ctx > 0:
+            cmd += ["--ctx-size", str(requested_ctx)]
+        if n_gpu_layers is not None and n_gpu_layers >= 0:
+            cmd += ["--n-gpu-layers", str(n_gpu_layers)]
+
+        env = dict(os.environ)
+        if sys.platform.startswith("linux"):
+            env["LD_LIBRARY_PATH"] = os.pathsep.join(
+                p for p in (str(binary.parent), env.get("LD_LIBRARY_PATH", "")) if p
+            )
+
+        self._log_dir.mkdir(parents=True, exist_ok=True)
+        log_file = self._log_dir / "llama-server.log"
+        logger.info("Starting llama-server: %s", " ".join(cmd))
+        # Output goes to a file, never a pipe: a full pipe buffer would
+        # block the server on Windows.
+        with open(log_file, "w", encoding="utf-8", errors="replace") as log_fh:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                cwd=str(binary.parent),
+                env=env,
+                **child_popen_kwargs(),
+            )
+        job = bind_child_lifetime(proc)
+
+        with self._server_lock:
+            self._server_process = proc
+            self._server_job = job
+            self._server_port_active = port
+            self._server_model_id = model_id
+            self._server_log_file = log_file
+            self._last_log_file = log_file
+            self._requested_n_ctx = n_ctx
+
+        timeout = self._timeout_for_model(variant)
+        if not self._wait_for_server(proc, port, timeout):
+            tail = self._read_server_stderr(max_lines=30)
+            if proc.poll() is not None:
+                reason = f"llama-server exited during startup (code {proc.returncode})."
+            else:
+                reason = f"llama-server did not become ready within {timeout} seconds."
+            detail = f"\nServer log (last lines):\n{tail}" if tail else ""
+            return {
+                "success": False,
+                "error": (
+                    f"{reason} The model may not fit in memory; try a smaller "
+                    f"context size or a smaller model.{detail}"
+                ),
+            }
+
+        actual_ctx = self._query_n_ctx(port) or (requested_ctx if requested_ctx > 0 else None)
+        with self._server_lock:
+            self._server_n_ctx = actual_ctx
+            self._write_server_info(proc.pid, model_id, actual_ctx, port, binary)
+            return self._ready_result_locked()
+
+    def _ready_result_locked(self) -> Dict[str, Any]:
+        port = self._server_port_active
+        return {
+            "success": True,
+            "url": f"http://127.0.0.1:{port}/v1",
+            "model_id": self._server_model_id,
+            "n_ctx": self._server_n_ctx,
+            "port": port,
+        }
+
+    def _wait_for_server(self, proc: subprocess.Popen, port: int, timeout: float) -> bool:
+        """Poll ``/health`` until it returns 200, the process dies or *timeout*."""
+        url = f"http://127.0.0.1:{port}/health"
         deadline = time.monotonic() + timeout
-
         while time.monotonic() < deadline:
-            # Check if process died
-            if self._server_process and self._server_process.poll() is not None:
-                stderr = self._read_server_stderr()
-                logger.error("Server process exited early. stderr: %s", stderr)
+            if proc.poll() is not None:
+                logger.error("llama-server exited early:\n%s", self._read_server_stderr())
                 return False
-
             try:
                 with urllib.request.urlopen(url, timeout=2) as resp:
                     if resp.status == 200:
                         return True
-            except Exception:
+            except Exception:  # 503 while loading, or not listening yet
                 pass
-
-            time.sleep(1)
-
-        logger.warning(
-            "Server did not respond within %s seconds on port %s",
-            timeout,
-            self._server_port,
-        )
+            time.sleep(0.5)
+        logger.warning("llama-server not ready after %ss on port %s", timeout, port)
         return False
 
+    @staticmethod
+    def _query_n_ctx(port: int) -> Optional[int]:
+        """Read the effective context size from ``GET /props``."""
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/props", timeout=5) as resp:
+                props = json.loads(resp.read().decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            return None
+        settings = props.get("default_generation_settings") or {}
+        for value in (settings.get("n_ctx"), props.get("n_ctx")):
+            if isinstance(value, int) and value > 0:
+                return value
+        return None
+
+    def _read_server_stderr(self, max_lines: int = 30) -> str:
+        """Return up to *max_lines* of the most recent llama-server log."""
+        log_file = self._server_log_file or self._last_log_file
+        if not log_file or not log_file.is_file():
+            return ""
+        try:
+            lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            return "\n".join(lines[-max_lines:])
+        except OSError:
+            return ""
+
+    # -- server bookkeeping (server.json) ---------------------------------
+
+    @property
+    def _server_info_path(self) -> Path:
+        return self._models_dir / _SERVER_INFO_FILE
+
+    def _write_server_info(
+        self, pid: int, model_id: str, n_ctx: Optional[int], port: int, binary: Path,
+    ) -> None:
+        info = {
+            "pid": pid, "model_id": model_id, "n_ctx": n_ctx, "port": port,
+            "binary": str(binary), "started_at": time.time(),
+        }
+        try:
+            self._server_info_path.write_text(json.dumps(info, indent=2), encoding="utf-8")
+        except OSError as exc:
+            logger.debug("Could not write %s: %s", self._server_info_path, exc)
+
+    def _read_server_info(self) -> Optional[Dict[str, Any]]:
+        try:
+            data = json.loads(self._server_info_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def _clear_server_info(self) -> None:
+        try:
+            self._server_info_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _server_alive_locked(self) -> bool:
+        if self._server_process is not None:
+            return self._server_process.poll() is None
+        if self._adopted_pid:
+            return pid_alive(self._adopted_pid)
+        return False
+
+    def _try_adopt_locked(self) -> bool:
+        """Adopt a llama-server we launched in an earlier session."""
+        info = self._read_server_info()
+        if not info:
+            return False
+        pid = int(info.get("pid") or 0)
+        port = int(info.get("port") or 0)
+        name = (process_name(pid) or "").lower()
+        if "llama-server" not in name or not port or not self._is_port_in_use(port):
+            self._clear_server_info()
+            return False
+        self._adopted_pid = pid
+        self._server_port_active = port
+        self._server_model_id = info.get("model_id")
+        self._server_n_ctx = info.get("n_ctx")
+        self._state = "running"
+        logger.info("Adopted llama-server from a previous session (pid %s, port %s)", pid, port)
+        return True
+
+    # -- stop / status ------------------------------------------------------
+
     def stop_server(self) -> Dict[str, Any]:
-        """Stop the local LLM server if running."""
+        """Stop the server we started (or adopted), if any."""
         with self._server_lock:
             return self._stop_server_locked()
 
     def _stop_server_locked(self) -> Dict[str, Any]:
         """Stop the server (caller must hold ``_server_lock``)."""
-        if self._server_process is None:
+        proc, adopted = self._server_process, self._adopted_pid
+        if proc is None and not adopted:
             return {"success": True, "message": "No server running."}
-
         try:
-            # Graceful shutdown
-            if sys.platform == "win32":
-                self._server_process.terminate()
-            else:
-                self._server_process.send_signal(signal.SIGTERM)
-
-            try:
-                self._server_process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self._server_process.kill()
-                self._server_process.wait(timeout=5)
-
-            logger.info("Local LLM server stopped.")
-        except Exception as exc:
-            logger.warning("Error stopping server: %s", exc)
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+            elif adopted:
+                kill_pid(adopted)
+            logger.info("llama-server stopped.")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Error stopping llama-server: %s", exc)
         finally:
+            if self._server_job is not None:
+                self._server_job.close()
             self._server_process = None
+            self._server_job = None
+            self._adopted_pid = None
             self._server_model_id = None
-            self._server_ready.clear()
+            self._server_n_ctx = None
             self._server_log_file = None
-
+            self._server_port_active = self._server_port
+            if self._state != "starting":
+                self._state = "stopped"
+            self._clear_server_info()
         return {"success": True}
 
     def get_server_status(self) -> Dict[str, Any]:
         """Return the current server status.
 
-        Checks both the tracked subprocess *and* the actual health
-        endpoint, so orphan servers from a previous session are detected.
-
-        Returns:
-            Dictionary with ``running``, ``url``, ``model_id``, ``port``.
+        Keys: ``running``, ``state`` (``stopped``/``starting``/``running``),
+        ``url``, ``model_id``, ``starting_model_id``, ``port``, ``n_ctx``,
+        ``adopted`` and ``stray`` (a foreign process occupying the default
+        port, as ``{"pid", "name"}``, or ``None``).
         """
         with self._server_lock:
-            running = (
-                self._server_process is not None
-                and self._server_process.poll() is None
-            )
-            if not running and self._server_process is not None:
-                # Process has exited unexpectedly
-                self._server_process = None
-                self._server_model_id = None
-                self._server_ready.clear()
+            if self._server_process is not None and self._server_process.poll() is not None:
+                logger.warning(
+                    "llama-server exited unexpectedly (code %s):\n%s",
+                    self._server_process.returncode, self._read_server_stderr(15),
+                )
+                self._stop_server_locked()
+            if self._adopted_pid and not pid_alive(self._adopted_pid):
+                self._stop_server_locked()
+            if self._state == "stopped" and self._server_process is None:
+                self._try_adopt_locked()
+            running = self._state == "running" and self._server_alive_locked()
+            port = self._server_port_active
+            status = {
+                "running": running,
+                "state": self._state if (running or self._state == "starting") else "stopped",
+                "url": f"http://127.0.0.1:{port}/v1" if running else None,
+                "model_id": self._server_model_id if running else None,
+                "starting_model_id": self._starting_model_id,
+                "port": port,
+                "n_ctx": self._server_n_ctx if running else None,
+                "adopted": bool(running and self._adopted_pid),
+                "last_error": self._last_error,
+            }
+        status["stray"] = None if running else self._detect_stray()
+        return status
 
-        # If we don't own a process, probe the port to detect an orphan
-        # server left behind by a previous session.
-        if not running and self._is_port_in_use(self._server_port):
-            try:
-                url = f"http://127.0.0.1:{self._server_port}/v1/models"
-                with urllib.request.urlopen(url, timeout=2) as resp:
-                    if resp.status == 200:
-                        running = True
-                        logger.info(
-                            "Detected orphan LLM server on port %s",
-                            self._server_port,
-                        )
-            except Exception:
-                pass
+    def _detect_stray(self) -> Optional[Dict[str, Any]]:
+        """Identify a foreign process on the default port (cached 10 s)."""
+        now = time.monotonic()
+        if now - self._stray_cache[0] < 10:
+            return self._stray_cache[1]
+        stray = None
+        if self._is_port_in_use(self._server_port):
+            pid = find_listening_pid(self._server_port)
+            stray = {"pid": pid, "name": process_name(pid) if pid else None}
+        self._stray_cache = (now, stray)
+        return stray
 
-        return {
-            "running": running,
-            "url": f"http://127.0.0.1:{self._server_port}/v1" if running else None,
-            "model_id": self._server_model_id if running else None,
-            "port": self._server_port,
+    def stop_stray_server(self) -> Dict[str, Any]:
+        """Kill the foreign process occupying the default server port.
+
+        Only called on explicit user request (e.g. a server orphaned by an
+        older KiAssist version that used llama-cpp-python).
+        """
+        pid = find_listening_pid(self._server_port)
+        if not pid:
+            self._stray_cache = (0.0, None)
+            return {"success": True, "message": "Nothing is listening on the port."}
+        if pid == os.getpid():
+            return {"success": False, "error": "Refusing to stop KiAssist itself."}
+        ok = kill_pid(pid)
+        self._stray_cache = (0.0, None)
+        return {"success": ok, "pid": pid} if ok else {
+            "success": False, "error": f"Could not stop process {pid}.",
         }
 
     # ------------------------------------------------------------------
@@ -960,8 +955,8 @@ class LocalModelManager:
 
     @property
     def server_port(self) -> int:
-        """Port the local server listens on."""
-        return self._server_port
+        """Port the local server listens on (may differ from the default)."""
+        return self._server_port_active
 
 
 # ---------------------------------------------------------------------------

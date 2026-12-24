@@ -1,152 +1,204 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue';
-import { marked } from 'marked';
-import hljs from 'highlight.js';
-import katex from 'katex';
-import 'katex/dist/katex.min.css';
-import DOMPurify from 'dompurify';
-import '../types/pywebview';
-import type { ProviderInfo, SessionInfo, ProviderModel, GemmaModelInfo, GemmaServerStatus, GemmaDownloadProgress } from '../types/pywebview';
+import { ref, computed, onMounted, onBeforeUnmount, nextTick, shallowRef, watch } from 'vue';
+import type {
+  ApprovalDecision, ApprovalRequest, BackendEvent, Correction, KiCadSelection, Plan, RunAnswer, RunPart, RunQuestion, RunState,
+  SessionInfo, SessionMessage, StreamToolEntry,
+} from '../types/backend';
+import { onEvent } from '../shared/backend';
+import { applyEvent } from '../shared/runs';
+import { addImages, imageFiles } from '../shared/images';
+import { renderMarkdown } from '../shared/markdown';
+import { clickedName, knownNames, NO_NAMES } from '../shared/names';
+import ApprovalCard from './ApprovalCard.vue';
+import AskingCard from './AskingCard.vue';
+import MessageText from './MessageText.vue';
+import PlanProgress from './PlanProgress.vue';
+import PlacedDraft from './PlacedDraft.vue';
+import ToolStep from './ToolStep.vue';
 import type ApiActivityPanel from './ApiActivityPanel.vue';
 import type { ApiActivityEntry } from './ApiActivityPanel.vue';
-import { getApi } from '../composables/useApi';
+import { getApi, normalizeError, waitForApi } from '../composables/useApi';
+import { openModelSettings, useProviders } from '../composables/useProviders';
 
 // Props: parent passes the activity panel ref
 const props = defineProps<{
   activityPanel?: InstanceType<typeof ApiActivityPanel> | null;
 }>();
 
-// Helper to log API calls to the activity panel
+// ---------------------------------------------------------------------------
+// API activity logging
+// ---------------------------------------------------------------------------
+
 function generateEntryId(): string {
-  return `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
 }
 
-function summarize(val: any, maxLen = 120): string {
+function summarize(val: unknown, maxLen = 120): string {
   if (val === undefined || val === null) return '';
   const s = typeof val === 'string' ? val : JSON.stringify(val);
   return s.length > maxLen ? s.substring(0, maxLen) + '…' : s;
 }
 
-function fullString(val: any): string {
+function fullString(val: unknown, maxLen = 20_000): string {
   if (val === undefined || val === null) return '';
-  return typeof val === 'string' ? val : JSON.stringify(val, null, 2);
+  const s = typeof val === 'string' ? val : JSON.stringify(val, null, 2);
+  return s.length > maxLen ? s.substring(0, maxLen) + '\n…(truncated)' : s;
 }
 
-async function trackedApiCall<T>(
-  method: string,
-  args: any[],
-  fn: () => Promise<T>,
-  isStreamPoll = false,
-): Promise<T> {
+function logApi(method: string, args: unknown[], result: unknown, durationMs: number, success: boolean) {
+  const entry: ApiActivityEntry = {
+    id: generateEntryId(),
+    timestamp: new Date(),
+    method,
+    requestSummary: summarize(args.length === 1 ? args[0] : args),
+    requestFull: fullString(args.length === 1 ? args[0] : args),
+    responseSummary: summarize(result),
+    responseFull: fullString(result),
+    durationMs,
+    success,
+  };
+  props.activityPanel?.addEntry(entry);
+}
+
+async function trackedApiCall<T>(method: string, args: unknown[], fn: () => Promise<T>): Promise<T> {
   const start = Date.now();
-  let result: T;
+  let result: unknown;
   let success = true;
   try {
     result = await fn();
-    return result;
+    return result as T;
   } catch (e) {
     success = false;
-    result = { error: String(e) } as any;
+    result = { error: String(e) };
     throw e;
   } finally {
-    const duration = Date.now() - start;
-    const entry: ApiActivityEntry = {
-      id: generateEntryId(),
-      timestamp: new Date(),
-      method,
-      requestSummary: summarize(args.length === 1 ? args[0] : args),
-      requestFull: fullString(args.length === 1 ? args[0] : args),
-      responseSummary: summarize(result!),
-      responseFull: fullString(result!),
-      durationMs: duration,
-      success,
-      isStreamPoll,
-    };
-    props.activityPanel?.addEntry(entry);
+    logApi(method, args, result, Date.now() - start, success);
   }
 }
 
-// Configure marked with code highlighting
-marked.use({
-  renderer: {
-    code({ text, lang }: { text: string; lang?: string }): string {
-      const validLang = lang && hljs.getLanguage(lang) ? lang : undefined;
-      const highlighted = validLang
-        ? hljs.highlight(text, { language: validLang }).value
-        : hljs.highlightAuto(text).value;
-      return `<pre><code class="hljs${validLang ? ` language-${validLang}` : ''}">${highlighted}</code></pre>`;
-    }
-  },
-  breaks: true,
-});
+// ---------------------------------------------------------------------------
+// Types & state
+// ---------------------------------------------------------------------------
 
 interface ContextQuestion {
   question: string;
   suggestions: string[];
 }
 
+/** Structured error metadata attached to an assistant message. */
+interface ErrorCard {
+  title: string;
+  body: string;
+  provider?: string;
+  model?: string;
+  logId?: string | null;
+  /** Action hint for the "Open Settings" button: which provider needs setup. */
+  openSettingsFor?: string;
+  /** Whether to show the "Retry" button. */
+  retryable?: boolean;
+}
+
 interface Message {
   id: string;
+  /** History entry id in the backend session (used to rewind). */
+  backendId?: string | null;
   text: string;
   sender: 'user' | 'assistant';
   timestamp: Date;
   isStreaming?: boolean;
+  streamId?: string;
   thinking?: string;
-  toolActivity?: string;
+  /** What the model does besides writing, and since when. */
+  activity?: string | null;
+  activitySince?: number;
+  /** Changes waiting for the user's answer. */
+  approval?: ApprovalRequest | null;
+  /** What the assistant asks, or a plan to agree to. */
+  question?: RunQuestion | null;
+  plan?: Plan | null;
+  /** Pictures sent with the message, as `data:` URLs. */
+  images?: string[];
+  /** Persistent record of tool calls executed during this turn. */
+  toolHistory?: StreamToolEntry[];
+  /** Text and tool calls in the order they came. */
+  parts?: RunPart[];
+  /** What was selected in KiCad when the user wrote this. */
+  selection?: string;
+  /** LLM log id (deep-link to the LLM panel row). */
+  logId?: string | null;
+  provider?: string;
+  model?: string;
+  usage?: Record<string, number>;
+  /** Context window (tokens) of the model that produced this message. */
+  contextWindow?: number;
+  /** Structured error card when this assistant message represents a failure. */
+  errorCard?: ErrorCard;
+  /** Original user text used for retry of an error card. */
+  retryText?: string;
+  /** The user stopped this response. */
+  cancelled?: boolean;
+  /** Display-only note (not part of the model's conversation). */
+  note?: boolean;
 }
 
-const STORAGE_KEY = 'kiassist-chat-messages';
-const PROVIDER_KEY = 'kiassist-provider';
-const MODEL_KEY = 'kiassist-model';
-const SECONDARY_PROVIDER_KEY = 'kiassist-secondary-provider';
-const SECONDARY_MODEL_KEY = 'kiassist-secondary-model';
+const LEGACY_STORAGE_KEY = 'kiassist-chat-messages';
 const SCROLL_BOTTOM_THRESHOLD = 120; // px from bottom before the scroll-to-bottom button appears
 const MAX_TEXTAREA_HEIGHT = 160; // px cap for the auto-resizing chat input
 
+/** What a message box holds. */
+interface Draft {
+  text: string;
+  images: string[];
+}
+
+const prov = useProviders();
+const {
+  selectedProvider, selectedModel, selectedSecondaryProvider, selectedSecondaryModel,
+  currentProviderInfo, secondaryProviderInfo, providerReady, providerNotReadyReason,
+  anyProviderReady, notice,
+} = prov;
+
 const rawMode = ref(false);
+/** The assistant may edit this project without asking, in this chat. */
+const editsAllowed = ref(false);
 const copiedMessageId = ref<string | null>(null);
 const copiedChatHistory = ref(false);
 const messages = ref<Message[]>([]);
 const inputMessage = ref('');
-const queuedMessage = ref<string | null>(null);
+const inputImages = ref<string[]>([]);
+const imageProblem = ref('');
+const dropping = ref(false);
+const fileInput = ref<HTMLInputElement | null>(null);
+/** Messages to send one by one after the current response. */
+const queue = ref<Draft[]>([]);
+/** What the user added to the running reply and the model has not got yet. */
+const corrections = ref<Correction[]>([]);
+/** The same with its pictures, by id, to put it back into the message box. */
+const sentCorrections = new Map<string, Draft>();
+/** Parts and nets of the project, which are buttons in the chat. */
+const names = shallowRef(NO_NAMES);
 const isConfirmingClear = ref(false);
 const isScrolledUp = ref(false);
-const selectedProvider = ref('gemma4');
-const selectedModel = ref('gemma4-e2b-q4_k_m');
-// Quick (lightweight/cheap) model
-const selectedSecondaryProvider = ref('gemma4');
-const selectedSecondaryModel = ref('gemma4-e2b-q4_k_m');
-const hasApiKey = ref(false);
-const showApiKeyPrompt = ref(false);
 const showSessionsModal = ref(false);
-const apiKeyInput = ref('');
-// Which provider's key is being configured in the settings modal
-const configuringProvider = ref('gemma4');
-const isLoading = ref(false);
-const apiKeyWarning = ref<string>('');
-const apiKeyError = ref<string>('');
+const sessions = ref<SessionInfo[]>([]);
+const currentSessionId = ref<string | null>(null);
+const sessionMessage = ref('');
 const messagesContainer = ref<HTMLElement | null>(null);
 const chatInputRef = ref<HTMLTextAreaElement | null>(null);
 const editingMessageId = ref<string | null>(null);
 const editingText = ref('');
-// Local model server
-const localBaseUrl = ref('http://localhost:11434/v1');
-const localBaseUrlInput = ref('');
-const localBaseUrlError = ref<string>('');
-const isLoadingLocalModels = ref(false);
-const detectedLocalModels = ref<ProviderModel[]>([]);
-// Gemma 4 local model state
-const gemmaModels = ref<GemmaModelInfo[]>([]);
-const gemmaServerStatus = ref<GemmaServerStatus>({ running: false, url: null, model_id: null, port: 8741 });
-const gemmaDownloadProgress = ref<GemmaDownloadProgress | null>(null);
-const gemmaDownloadPollTimer = ref<ReturnType<typeof setInterval> | null>(null);
-const gemmaError = ref('');
-const isLoadingGemmaModels = ref(false);
-const gemmaModelsLoaded = ref(false);
-const isStartingGemmaServer = ref(false);
 
-// Provider list is populated from the backend via get_providers()
-const providers = ref<ProviderInfo[]>([]);
+/** Stream currently being generated (null when idle). */
+const activeStreamId = ref<string | null>(null);
+/** A start/steer request is in flight. */
+const startingStream = ref(false);
+/** A context-lifecycle request is running. */
+const contextBusy = ref(false);
+const isLoading = computed(() => activeStreamId.value !== null || startingStream.value || contextBusy.value);
+const isStreaming = computed(() => activeStreamId.value !== null);
+
+let unmounted = false;
+let pendingSessionReload = false;
 
 // Context lifecycle Q&A mode
 const contextQAMode = ref(false);
@@ -154,119 +206,20 @@ const contextQAQuestions = ref<ContextQuestion[]>([]);
 const contextQAIndex = ref(0);
 /** Suggestions for the currently displayed question (empty if none). */
 const contextQASuggestions = ref<string[]>([]);
-
-const sessions = ref<SessionInfo[]>([]);
-
-const currentProviderInfo = computed<ProviderInfo | undefined>(() =>
-  providers.value.find(p => p.id === selectedProvider.value)
-);
-
-const configuringProviderInfo = computed<ProviderInfo | undefined>(() =>
-  providers.value.find(p => p.id === configuringProvider.value)
-);
-
-const availableModels = computed(() =>
-  currentProviderInfo.value?.models ?? []
-);
-
-const secondaryProviderInfo = computed<ProviderInfo | undefined>(() =>
-  providers.value.find(p => p.id === selectedSecondaryProvider.value)
-);
-
-const availableSecondaryModels = computed(() => {
-  const base = secondaryProviderInfo.value?.models ?? [];
-  // Merge in any locally-detected models when the secondary provider is "local"
-  if (selectedSecondaryProvider.value === 'local' && detectedLocalModels.value.length > 0) {
-    const baseIds = new Set(base.map(m => m.id));
-    const extra = detectedLocalModels.value.filter(m => !baseIds.has(m.id));
-    return [...base, ...extra];
-  }
-  return base;
-});
+let contextCancelled = false;
 
 function generateMessageId(): string {
-  return `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
 }
 
-/** Returns a status suffix for a provider dropdown option. */
-function providerWarning(p: ProviderInfo): string {
-  if (p.id === 'local') return '';
-  if (p.id === 'gemma4') {
-    if (!gemmaModelsLoaded.value) return '';  // Don't warn until we know
-    return gemmaHasDownloadedModel.value ? '' : ' (no model)';
-  }
-  return p.has_key ? '' : ' (no key)';
+function modelLabel(providerId?: string, modelId?: string): string {
+  if (!providerId || !modelId) return modelId ?? '';
+  return prov.modelName(providerId, modelId);
 }
 
-/** Whether any Gemma model has been downloaded. */
-const gemmaHasDownloadedModel = computed(() =>
-  gemmaModels.value.some(m => m.downloaded)
-);
-
-/** Whether the Gemma provider is ready (has downloaded model and server running or downloadable). */
-const gemmaReady = computed(() =>
-  gemmaHasDownloadedModel.value
-);
-
-/** Whether the currently selected primary provider is available and ready to use. */
-const providerReady = computed(() => {
-  const id = selectedProvider.value;
-  if (id === 'gemma4') return gemmaServerStatus.value.running;
-  if (id === 'local') return detectedLocalModels.value.length > 0;
-  return currentProviderInfo.value?.has_key ?? false;
-});
-
-/**
- * Render LaTeX math expressions using KaTeX.
- * Protects math blocks from the markdown parser by replacing them with
- * placeholders, running marked, then restoring the rendered KaTeX HTML.
- */
-function renderMath(html: string): { text: string; placeholders: string[] } {
-  const placeholders: string[] = [];
-  const ph = (i: number) => `\x00MATH${i}\x00`;
-
-  // Block math: $$...$$  (may span multiple lines)
-  html = html.replace(/\$\$([\s\S]+?)\$\$/g, (_match, tex: string) => {
-    try {
-      placeholders.push(katex.renderToString(tex.trim(), { displayMode: true, throwOnError: false }));
-    } catch {
-      placeholders.push(`<span class="katex-error">${tex}</span>`);
-    }
-    return ph(placeholders.length - 1);
-  });
-
-  // Inline math: $...$ (not preceded/followed by $ and not spanning newlines)
-  html = html.replace(/(?<!\$)\$(?!\$)([^\n$]+?)(?<!\$)\$(?!\$)/g, (_match, tex: string) => {
-    try {
-      placeholders.push(katex.renderToString(tex.trim(), { displayMode: false, throwOnError: false }));
-    } catch {
-      placeholders.push(`<span class="katex-error">${tex}</span>`);
-    }
-    return ph(placeholders.length - 1);
-  });
-
-  return { text: html, placeholders };
-}
-
-function restoreMath(html: string, placeholders: string[]): string {
-  return html.replace(/\x00MATH(\d+)\x00/g, (_m, idx) => placeholders[Number(idx)] ?? '');
-}
-
-function renderMarkdown(text: string, isUser: boolean = false): string {
-  if (!text) return '';
-  if (isUser) {
-    return text
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/\n/g, '<br>');
-  }
-  // Protect math from the markdown parser, render markdown, then restore math
-  const { text: protected_text, placeholders } = renderMath(text);
-  const rawHtml = marked.parse(protected_text) as string;
-  const html = DOMPurify.sanitize(rawHtml, { ADD_TAGS: ['span'], ADD_ATTR: ['class', 'style', 'aria-hidden'] });
-  return restoreMath(html, placeholders);
-}
+// ---------------------------------------------------------------------------
+// Scrolling / input helpers
+// ---------------------------------------------------------------------------
 
 function scrollToBottom() {
   nextTick(() => {
@@ -280,8 +233,7 @@ function scrollToBottom() {
 let scrollThrottleScheduled = false;
 
 function handleScroll() {
-  if (!messagesContainer.value) return;
-  if (scrollThrottleScheduled) return;
+  if (!messagesContainer.value || scrollThrottleScheduled) return;
   scrollThrottleScheduled = true;
   requestAnimationFrame(() => {
     scrollThrottleScheduled = false;
@@ -299,10 +251,65 @@ function autoResizeTextarea() {
   });
 }
 
-/** Clear the input and reset textarea height. */
 function clearInput() {
   inputMessage.value = '';
+  inputImages.value = [];
+  imageProblem.value = '';
   autoResizeTextarea();
+}
+
+const inputEmpty = computed(() => !inputMessage.value.trim() && !inputImages.value.length);
+
+/** Return what the message box holds, and empty it. */
+function takeInput(): Draft {
+  const draft = { text: inputMessage.value, images: inputImages.value };
+  clearInput();
+  return draft;
+}
+
+/** Put messages that were not sent back in front of what is in the message box. */
+function giveBack(drafts: Draft[]) {
+  const all = [...drafts, { text: inputMessage.value, images: inputImages.value }];
+  inputMessage.value = all.map(draft => draft.text).filter(text => text.trim()).join('\n\n');
+  inputImages.value = all.flatMap(draft => draft.images);
+  autoResizeTextarea();
+}
+
+async function addPictures(files: File[]) {
+  imageProblem.value = '';
+  try {
+    inputImages.value = await addImages(inputImages.value, files);
+  } catch (error) {
+    imageProblem.value = normalizeError(error);
+  }
+}
+
+function pasteOrDrop(event: ClipboardEvent | DragEvent) {
+  dropping.value = false;
+  const files = imageFiles('clipboardData' in event ? event.clipboardData : event.dataTransfer);
+  if (!files.length || contextQAMode.value) return;
+  event.preventDefault();
+  void addPictures(files);
+}
+
+function pickPictures(event: Event) {
+  const input = event.target as HTMLInputElement;
+  void addPictures([...(input.files ?? [])]);
+  input.value = '';
+}
+
+async function loadNames() {
+  const found = await getApi()?.get_design_names().catch(() => null);
+  names.value = found?.success ? knownNames(found) : NO_NAMES;
+}
+
+/** Follow a click on a part or net that is named in the chat. */
+async function followName(event: MouseEvent) {
+  const name = clickedName(event.target);
+  const api = getApi();
+  if (!name || !api) return;
+  const result = await trackedApiCall('show_in_kicad', [name.references, name.nets], () => api.show_in_kicad(name.references, name.nets));
+  prov.setNotice(result.success ? null : { kind: 'error', text: result.error ?? 'KiCad could not show this.' });
 }
 
 const examplePrompts = [
@@ -320,39 +327,97 @@ function insertExamplePrompt(prompt: string) {
   });
 }
 
-// Persistence
-function saveMessages() {
+// ---------------------------------------------------------------------------
+// Session (history lives in the backend, per project)
+// ---------------------------------------------------------------------------
+
+function fromSessionMessage(m: SessionMessage): Message {
+  const meta = m.meta || {};
+  const msg: Message = {
+    id: m.id || generateMessageId(),
+    backendId: m.id,
+    text: m.content || '',
+    sender: m.role === 'user' ? 'user' : 'assistant',
+    timestamp: m.timestamp ? new Date(m.timestamp) : new Date(),
+    thinking: meta.thinking || undefined,
+    toolHistory: meta.tool_history,
+    parts: meta.parts,
+    selection: meta.selection,
+    plan: meta.plan,
+    images: m.images,
+    logId: meta.log_id ?? null,
+    provider: meta.provider,
+    model: meta.model,
+    usage: meta.usage,
+    cancelled: meta.cancelled || undefined,
+    note: Boolean(m.ui_only && !meta.error && !meta.error_card),
+  };
+  if (meta.error_card) {
+    msg.errorCard = { ...meta.error_card, provider: meta.provider, model: meta.model, logId: meta.log_id };
+    msg.retryText = meta.retry_text;
+  } else if (meta.error) {
+    msg.errorCard = buildErrorCard(meta.error, { provider: meta.provider, model: meta.model, logId: meta.log_id });
+  }
+  return msg;
+}
+
+function mapSession(list: SessionMessage[]): Message[] {
+  const mapped = list.map(fromSessionMessage);
+  // Errors saved by the backend retry the user message that preceded them.
+  let lastUserText = '';
+  for (const m of mapped) {
+    if (m.sender === 'user' && !m.note) lastUserText = m.text;
+    else if (m.errorCard && !m.retryText) m.retryText = lastUserText;
+  }
+  return mapped;
+}
+
+/** Show the session the backend considers active (resumes the latest one). */
+async function loadActiveSession() {
+  if (startingStream.value || contextBusy.value) {
+    pendingSessionReload = true;
+    return;
+  }
+  const api = getApi();
+  if (!api) return;
   try {
-    const serializable = messages.value
-      .filter(m => !m.isStreaming)
-      .map(m => ({
-        id: m.id,
-        text: m.text,
-        sender: m.sender,
-        timestamp: m.timestamp.toISOString(),
-        ...(m.thinking ? { thinking: m.thinking } : {}),
-      }));
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(serializable));
+    const result = await api.get_active_session();
+    if (result.success) {
+      const run = liveRun && !liveRun.done ? liveRun : null;
+      // A question that was just sent, or a reply in another chat, comes first.
+      if (startingStream.value || (run && run.session_id !== result.session_id)) {
+        pendingSessionReload = true;
+        return;
+      }
+      exitContextQA();
+      currentSessionId.value = result.session_id ?? null;
+      editsAllowed.value = result.edits_allowed ?? false;
+      messages.value = mapSession(result.messages ?? []);
+      if (run) showRun(run); // only saved once it is done
+      scrollToBottom();
+    }
   } catch (e) {
-    console.error('Failed to save messages:', e);
+    console.error('[ChatBox] get_active_session failed:', e);
   }
 }
 
-function loadMessages() {
+/** Persist a display-only bubble so it survives a reload. */
+async function persistNote(msg: Message, meta?: Record<string, unknown>) {
+  const api = getApi();
+  if (!api) return;
   try {
-    const stored = localStorage.getItem(STORAGE_KEY);
-    if (stored) {
-      const parsed = JSON.parse(stored);
-      messages.value = parsed.map((m: any) => ({
-        ...m,
-        timestamp: new Date(m.timestamp),
-        isStreaming: false,
-        thinking: m.thinking || undefined,
-      }));
-    }
-  } catch (e) {
-    console.error('Failed to load messages:', e);
+    const result = await api.add_ui_note(msg.sender, msg.text, meta);
+    if (result.success) msg.backendId = result.id ?? null;
+  } catch {
+    /* display-only; ignore */
   }
+}
+
+function pushNote(sender: 'user' | 'assistant', text: string): Message {
+  const msg: Message = { id: generateMessageId(), text, sender, timestamp: new Date(), note: true };
+  messages.value.push(msg);
+  void persistNote(msg);
+  return msg;
 }
 
 function clearMessages() {
@@ -363,12 +428,12 @@ function clearMessages() {
   }
   isConfirmingClear.value = false;
   messages.value = [];
-  localStorage.removeItem(STORAGE_KEY);
-  // Start a fresh backend session so history isn't carried over
-  if (window.pywebview?.api) {
-    trackedApiCall('new_chat_session', [], () =>
-      window.pywebview!.api.new_chat_session()
-    ).catch((err) => console.error('[ChatBox] Failed to start new session:', err));
+  editsAllowed.value = false;
+  // Start a fresh backend session; the old one stays in the history list.
+  const api = getApi();
+  if (api) {
+    trackedApiCall('new_chat_session', [], () => api.new_chat_session())
+      .catch((err) => console.error('[ChatBox] Failed to start new session:', err));
   }
 }
 
@@ -376,714 +441,585 @@ function cancelClearConfirm() {
   isConfirmingClear.value = false;
 }
 
-// Provider switching
-async function onProviderChange() {
-  const info = currentProviderInfo.value;
-  if (info) {
-    // Switch to the default model for the new provider
-    selectedModel.value = info.default_model;
-  }
-  localStorage.setItem(PROVIDER_KEY, selectedProvider.value);
-  localStorage.setItem(MODEL_KEY, selectedModel.value);
-
-  if (window.pywebview?.api) {
-    const result = await trackedApiCall('set_provider', [selectedProvider.value, selectedModel.value], () =>
-      window.pywebview!.api.set_provider(selectedProvider.value, selectedModel.value)
-    );
-    if (!result.success) {
-      console.error('[UI] set_provider failed:', result.error);
-    } else if (result.warning) {
-      console.warn('[UI] set_provider warning:', result.warning);
-    }
-  }
-  // Derive hasApiKey from the in-memory providers list (no extra IPC call)
-  hasApiKey.value = (selectedProvider.value === 'local' || selectedProvider.value === 'gemma4')
-    ? true
-    : (currentProviderInfo.value?.has_key ?? false);
-}
-
-async function onModelChange() {
-  localStorage.setItem(MODEL_KEY, selectedModel.value);
-  if (window.pywebview?.api) {
-    await trackedApiCall('set_provider', [selectedProvider.value, selectedModel.value], () =>
-      window.pywebview!.api.set_provider(selectedProvider.value, selectedModel.value)
-    );
-  }
-}
-
-async function onSecondaryProviderChange() {
-  const info = secondaryProviderInfo.value;
-  if (info) {
-    selectedSecondaryModel.value = info.default_model;
-  }
-  localStorage.setItem(SECONDARY_PROVIDER_KEY, selectedSecondaryProvider.value);
-  localStorage.setItem(SECONDARY_MODEL_KEY, selectedSecondaryModel.value);
-  if (window.pywebview?.api) {
-    const result = await trackedApiCall('set_secondary_model', [selectedSecondaryProvider.value, selectedSecondaryModel.value], () =>
-      window.pywebview!.api.set_secondary_model(selectedSecondaryProvider.value, selectedSecondaryModel.value)
-    );
-    if (!result.success) {
-      console.error('[UI] set_secondary_model failed:', result.error);
-    } else if (result.warning) {
-      console.warn('[UI] set_secondary_model warning:', result.warning);
-    }
-  }
-}
-
-async function onSecondaryModelChange() {
-  localStorage.setItem(SECONDARY_MODEL_KEY, selectedSecondaryModel.value);
-  if (window.pywebview?.api) {
-    const result = await trackedApiCall('set_secondary_model', [selectedSecondaryProvider.value, selectedSecondaryModel.value], () =>
-      window.pywebview!.api.set_secondary_model(selectedSecondaryProvider.value, selectedSecondaryModel.value)
-    );
-    if (!result.success) {
-      console.error('[UI] set_secondary_model failed:', result.error);
-    } else if (result.warning) {
-      console.warn('[UI] set_secondary_model warning:', result.warning);
-    }
-  }
-}
-
-// Load provider state from backend; localStorage is the source of truth for
-// provider/model selection — backend defaults are only used when no saved
-// preference exists.
-async function loadProviders() {
-  if (!window.pywebview?.api) return;
-  try {
-    const result = await trackedApiCall('get_providers', [], () =>
-      window.pywebview!.api.get_providers()
-    );
-    if (result.success && result.providers) {
-      // Backend is the single source of truth for provider metadata
-      providers.value = result.providers;
-
-      // Sync local base URL from backend
-      const localInfo = result.providers.find((p: ProviderInfo) => p.id === 'local');
-      if (localInfo?.base_url) {
-        localBaseUrl.value = localInfo.base_url;
-        localBaseUrlInput.value = localInfo.base_url;
+async function openSessionsModal() {
+  sessionMessage.value = '';
+  const api = getApi();
+  if (api) {
+    try {
+      const result = await trackedApiCall('get_sessions', [], () => api.get_sessions());
+      if (result.success) {
+        sessions.value = result.sessions ?? [];
+        currentSessionId.value = result.current_session_id ?? currentSessionId.value;
       }
+    } catch (e) {
+      console.error('[UI] Failed to load sessions:', e);
+    }
+  }
+  showSessionsModal.value = true;
+}
 
-      // Determine which provider/model to use, honouring localStorage first
-      const storedProvider = localStorage.getItem(PROVIDER_KEY);
-      const storedModel = localStorage.getItem(MODEL_KEY);
-
-      const storedProviderInfo = storedProvider
-        ? result.providers.find((p: ProviderInfo) => p.id === storedProvider)
-        : undefined;
-
-      const nextProvider =
-        storedProviderInfo?.id ??
-        result.current_provider ??
-        selectedProvider.value;
-
-      const nextProviderInfo =
-        result.providers.find((p: ProviderInfo) => p.id === nextProvider);
-
-      const nextModel =
-        storedModel ??
-        result.current_model ??
-        nextProviderInfo?.default_model ??
-        selectedModel.value;
-
-      selectedProvider.value = nextProvider;
-      selectedModel.value = nextModel ?? selectedModel.value;
-
-      // Persist the resolved selection and sync the backend
-      localStorage.setItem(PROVIDER_KEY, selectedProvider.value);
-      localStorage.setItem(MODEL_KEY, selectedModel.value);
-      await trackedApiCall('set_provider', [selectedProvider.value, selectedModel.value], () =>
-        window.pywebview!.api.set_provider(selectedProvider.value, selectedModel.value)
-      );
-
-      // Derive hasApiKey from the providers list — no extra round-trips needed
-      const active = result.providers.find((p: ProviderInfo) => p.id === selectedProvider.value);
-      hasApiKey.value = (selectedProvider.value === 'local' || selectedProvider.value === 'gemma4') ? true : (active?.has_key ?? false);
-
-      // --- Secondary model ---
-      const storedSecondaryProvider = localStorage.getItem(SECONDARY_PROVIDER_KEY);
-      const storedSecondaryModel = localStorage.getItem(SECONDARY_MODEL_KEY);
-
-      const nextSecondaryProvider =
-        (storedSecondaryProvider &&
-          result.providers.find((p: ProviderInfo) => p.id === storedSecondaryProvider)?.id) ??
-        result.secondary_provider ??
-        selectedSecondaryProvider.value;
-
-      const nextSecondaryProviderInfo =
-        result.providers.find((p: ProviderInfo) => p.id === nextSecondaryProvider);
-
-      const nextSecondaryModel =
-        storedSecondaryModel ??
-        result.secondary_model ??
-        nextSecondaryProviderInfo?.default_model ??
-        selectedSecondaryModel.value;
-
-      selectedSecondaryProvider.value = nextSecondaryProvider;
-      selectedSecondaryModel.value = nextSecondaryModel ?? selectedSecondaryModel.value;
-
-      localStorage.setItem(SECONDARY_PROVIDER_KEY, selectedSecondaryProvider.value);
-      localStorage.setItem(SECONDARY_MODEL_KEY, selectedSecondaryModel.value);
-      await trackedApiCall('set_secondary_model', [selectedSecondaryProvider.value, selectedSecondaryModel.value], () =>
-        window.pywebview!.api.set_secondary_model(selectedSecondaryProvider.value, selectedSecondaryModel.value)
-      );
-
-      // Pre-load Gemma model info so status indicators are accurate from the start
-      loadGemmaModels();
+async function resumeSession(sessionId: string) {
+  const api = getApi();
+  if (!api || isLoading.value) return;
+  try {
+    const result = await trackedApiCall('resume_session', [sessionId], () => api.resume_session(sessionId));
+    if (result.success && result.messages) {
+      exitContextQA();
+      currentSessionId.value = sessionId;
+      editsAllowed.value = result.edits_allowed ?? false;
+      messages.value = mapSession(result.messages);
+      scrollToBottom();
     }
   } catch (e) {
-    console.error('[UI] Failed to load providers:', e);
+    console.error('[UI] Failed to resume session:', e);
+  }
+  showSessionsModal.value = false;
+}
+
+async function exportSession(sessionId: string) {
+  const api = getApi();
+  if (!api) return;
+  try {
+    const result = await trackedApiCall('save_session_export', [sessionId], () => api.save_session_export(sessionId));
+    if (result.success) sessionMessage.value = `Saved to ${result.path}`;
+    else if (!result.cancelled) sessionMessage.value = result.error || 'Export failed.';
+  } catch (e) {
+    sessionMessage.value = normalizeError(e);
   }
 }
 
-async function waitForPywebviewAndCheckApiKey() {
-  if (!window.pywebview?.api) {
-    await new Promise<void>((resolve) => {
-      const onReady = () => resolve();
-      window.addEventListener('pywebviewready', onReady, { once: true });
-      // Fallback timeout in case the event was already fired
-      setTimeout(() => {
-        window.removeEventListener('pywebviewready', onReady);
-        resolve();
-      }, 3000);
-    });
-  }
+function formatSessionDate(iso: string): string {
   try {
-    // loadProviders handles provider/model sync and derives hasApiKey
-    await loadProviders();
-  } catch (err) {
-    // Ignore stale callback errors from pywebview (e.g. during HMR reload)
-    if (String(err).includes('_returnValuesCallbacks')) {
-      console.warn('[ChatBox] Stale pywebview callback (likely HMR reload), ignoring.');
-    } else {
-      console.error('[UI] Error during initial provider load:', err);
-    }
+    return new Date(iso).toLocaleString();
+  } catch {
+    return iso;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Debug / context helpers
+// ---------------------------------------------------------------------------
+
+/** Ask App.vue to focus the LLM activity panel on a log entry. */
+function openLlmLogEntry(logId: string) {
+  if (!logId) return;
+  window.dispatchEvent(new CustomEvent('kiassist-open-llm-log', { detail: { logId } }));
 }
 
 function openSettings(provider?: string) {
-  configuringProvider.value = provider || selectedProvider.value;
-  apiKeyInput.value = '';
-  apiKeyError.value = '';
-  apiKeyWarning.value = '';
-  showApiKeyPrompt.value = true;
-  // Auto-load Gemma 4 model list when opening settings on that tab
-  if (configuringProvider.value === 'gemma4') {
-    loadGemmaModels();
-  }
+  openModelSettings(provider);
 }
 
-function selectProviderForConfig(providerId: string) {
-  configuringProvider.value = providerId;
-  apiKeyInput.value = '';
-  apiKeyError.value = '';
-  apiKeyWarning.value = '';
-  // Auto-load Gemma 4 model list when switching to that tab
-  if (providerId === 'gemma4') {
-    loadGemmaModels();
-  }
-}
+// "Show context sent" modal state + loader.
+const showContextSentModal = ref(false);
+const contextSentLoading = ref(false);
+const contextSentSystemPrompt = ref('');
+const contextSentMessages = ref<Array<{ role: string; content: string }>>([]);
+const contextSentToolNames = ref<string[]>([]);
+const contextSentProvider = ref('');
+const contextSentModel = ref('');
 
-function validateApiKeyFormat(key: string, providerInfo: ProviderInfo): string | null {
-  if (key.length < providerInfo.key_min_length) {
-    return `API key seems too short (minimum ${providerInfo.key_min_length} characters).`;
-  }
-  if (providerInfo.key_prefix && !key.startsWith(providerInfo.key_prefix)) {
-    return `This doesn't look like a valid ${providerInfo.name} API key. Keys should start with "${providerInfo.key_prefix}". Get your key from ${providerInfo.key_url}`;
-  }
-  return null;
-}
-
-async function saveApiKey() {
-  if (!apiKeyInput.value.trim()) return;
-  apiKeyError.value = '';
-  apiKeyWarning.value = '';
-  const trimmedKey = apiKeyInput.value.trim();
-  const info = configuringProviderInfo.value;
-
-  if (info) {
-    const validationError = validateApiKeyFormat(trimmedKey, info);
-    if (validationError) {
-      apiKeyError.value = validationError;
-      return;
-    }
-  }
-
+async function showContextSentFor(messageText: string) {
+  const api = getApi();
+  if (!api) return;
+  showContextSentModal.value = true;
+  contextSentLoading.value = true;
   try {
-    if (window.pywebview?.api) {
-      const result = await trackedApiCall('set_api_key', [configuringProvider.value], () =>
-        window.pywebview!.api.set_api_key(trimmedKey, configuringProvider.value)
-      );
-      if (result.success) {
-        // Update local has_key status
-        const localProvider = providers.value.find(p => p.id === configuringProvider.value);
-        if (localProvider) localProvider.has_key = true;
-
-        // If we just configured the active provider, mark as having key
-        if (configuringProvider.value === selectedProvider.value) {
-          hasApiKey.value = true;
-        }
-        showApiKeyPrompt.value = false;
-        apiKeyInput.value = '';
-        if (result.warning) {
-          apiKeyWarning.value = result.warning;
-          messages.value.push({
-            id: generateMessageId(),
-            text: `Note: ${result.warning}`,
-            sender: 'assistant',
-            timestamp: new Date(),
-          });
-        }
-      } else {
-        apiKeyError.value = result.error || 'Unknown error occurred';
-      }
-    } else {
-      apiKeyError.value = 'Application backend not available. Please restart the application.';
-    }
-  } catch (error) {
-    apiKeyError.value = 'Failed to save API key. Please try again.';
-  }
-}
-
-async function saveLocalBaseUrl() {
-  const url = localBaseUrlInput.value.trim();
-  if (!url) {
-    localBaseUrlError.value = 'Server URL cannot be empty.';
-    return;
-  }
-  localBaseUrlError.value = '';
-  if (!window.pywebview?.api) return;
-  try {
-    const result = await trackedApiCall('set_local_base_url', [url], () =>
-      window.pywebview!.api.set_local_base_url(url)
-    );
+    const result = await trackedApiCall('dry_run_message', [messageText], () => api.dry_run_message(messageText));
     if (result.success) {
-      localBaseUrl.value = url;
-      // Update the local provider entry in the providers list
-      const lp = providers.value.find(p => p.id === 'local');
-      if (lp) lp.base_url = url;
-      if (result.warning) {
-        localBaseUrlError.value = result.warning;
-      }
-    } else {
-      localBaseUrlError.value = result.error || 'Failed to save server URL.';
+      contextSentSystemPrompt.value = result.system_prompt || '';
+      contextSentMessages.value = result.messages || [];
+      contextSentToolNames.value = result.tool_names || [];
+      contextSentProvider.value = result.provider || '';
+      contextSentModel.value = result.model || '';
     }
   } catch (e) {
-    localBaseUrlError.value = 'Failed to save server URL.';
-  }
-}
-
-async function detectLocalModels() {
-  if (!window.pywebview?.api) return;
-  isLoadingLocalModels.value = true;
-  localBaseUrlError.value = '';
-  try {
-    const result = await trackedApiCall('get_local_models', [], () =>
-      window.pywebview!.api.get_local_models()
-    );
-    if (result.success) {
-      detectedLocalModels.value = result.models ?? [];
-      // Merge detected models into the local provider's model list
-      const lp = providers.value.find(p => p.id === 'local');
-      if (lp && result.models.length > 0) {
-        const existingIds = new Set(lp.models.map((m: ProviderModel) => m.id));
-        const newModels = result.models.filter((m: ProviderModel) => !existingIds.has(m.id));
-        lp.models = [...lp.models, ...newModels];
-      }
-      if (result.base_url) {
-        localBaseUrl.value = result.base_url;
-        localBaseUrlInput.value = result.base_url;
-      }
-    } else {
-      localBaseUrlError.value = result.error || 'Could not connect to local server.';
-    }
-  } catch (e) {
-    const errorMessage = e instanceof Error ? e.message : String(e);
-    localBaseUrlError.value = `Error: ${errorMessage}`;
+    console.error('[ChatBox] dry_run_message failed:', e);
   } finally {
-    isLoadingLocalModels.value = false;
+    contextSentLoading.value = false;
   }
 }
 
-// ---- Gemma 4 local model management ----
-
-async function loadGemmaModels() {
-  if (!window.pywebview?.api) return;
-  isLoadingGemmaModels.value = true;
-  try {
-    const result = await trackedApiCall('get_gemma_models', [], () =>
-      window.pywebview!.api.get_gemma_models()
-    );
-    if (result.success) {
-      gemmaModels.value = result.models ?? [];
-      gemmaServerStatus.value = result.server_status;
-    } else {
-      gemmaError.value = result.error || 'Failed to load Gemma models.';
-    }
-  } catch (e) {
-    console.error('[Gemma] Failed to load models:', e);
-    gemmaError.value = `Failed to load Gemma models: ${e instanceof Error ? e.message : String(e)}`;
-  } finally {
-    isLoadingGemmaModels.value = false;
-    gemmaModelsLoaded.value = true;
+/** Token-budget chip: most recent usage report and its model's window. */
+const lastUsageMessage = computed<Message | undefined>(() => {
+  for (let i = messages.value.length - 1; i >= 0; i--) {
+    const u = messages.value[i].usage;
+    if (u && Object.keys(u).length) return messages.value[i];
   }
-}
+  return undefined;
+});
 
-async function downloadGemmaModel(modelId: string) {
-  if (!window.pywebview?.api) return;
-  gemmaError.value = '';
-  try {
-    const result = await trackedApiCall('download_gemma_model', [modelId], () =>
-      window.pywebview!.api.download_gemma_model(modelId)
-    );
-    if (!result.success) {
-      gemmaError.value = result.error || 'Download failed.';
-      return;
-    }
-    // Start polling download progress
-    startGemmaDownloadPoll();
-  } catch (e) {
-    gemmaError.value = `Download error: ${e instanceof Error ? e.message : String(e)}`;
+const usageTotalTokens = computed(() => {
+  const u = lastUsageMessage.value?.usage ?? {};
+  return (u.total_tokens as number | undefined)
+    ?? ((u.input_tokens ?? 0) + (u.output_tokens ?? 0));
+});
+
+const contextWindowSize = computed<number>(() => {
+  const reported = lastUsageMessage.value?.contextWindow;
+  if (reported) return reported;
+  const id = lastUsageMessage.value?.provider ?? selectedProvider.value;
+  if (id === 'gemini') return 1_000_000;
+  if (id === 'claude') return 200_000;
+  if (id === 'openai') return 128_000;
+  if (id === 'gemma4') return prov.gemmaServerStatus.value.n_ctx || 32_768;
+  return 32_768;
+});
+
+const usagePercent = computed(() => {
+  const total = usageTotalTokens.value;
+  const window = contextWindowSize.value;
+  if (!total || !window) return 0;
+  return Math.min(100, Math.round((total / window) * 100));
+});
+
+// ---------------------------------------------------------------------------
+// Streaming
+// ---------------------------------------------------------------------------
+
+/**
+ * Build a structured ErrorCard from a backend error string + provider/model.
+ * Recognised patterns produce an actionable title + body.
+ */
+function buildErrorCard(
+  errorText: string,
+  opts: { provider?: string; model?: string; logId?: string | null; retryable?: boolean } = {},
+): ErrorCard {
+  const err = (errorText || '').trim();
+  const lower = err.toLowerCase();
+  const provider = opts.provider || selectedProvider.value;
+  const model = opts.model || selectedModel.value;
+  const base = { provider, model, logId: opts.logId, retryable: opts.retryable ?? true };
+
+  if (lower.includes('model not downloaded') || lower.includes('no gemma model downloaded')) {
+    return { ...base, title: 'Local model not downloaded', body: err + '\n\nDownload a model in Settings → Models & Keys.', openSettingsFor: 'gemma4' };
   }
-}
-
-function startGemmaDownloadPoll() {
-  stopGemmaDownloadPoll();
-  gemmaDownloadPollTimer.value = setInterval(async () => {
-    if (!window.pywebview?.api) return;
-    try {
-      const progress = await window.pywebview.api.get_gemma_download_progress();
-      gemmaDownloadProgress.value = progress;
-      if (progress.status === 'completed' || progress.status === 'error' || progress.status === 'cancelled' || progress.status === 'idle') {
-        stopGemmaDownloadPoll();
-        if (progress.status === 'completed') {
-          await loadGemmaModels();
-        }
-      }
-    } catch (e) {
-      stopGemmaDownloadPoll();
-    }
-  }, 500);
-}
-
-function stopGemmaDownloadPoll() {
-  if (gemmaDownloadPollTimer.value) {
-    clearInterval(gemmaDownloadPollTimer.value);
-    gemmaDownloadPollTimer.value = null;
+  if (lower.includes('inference engine') || lower.includes('llama-server')) {
+    return { ...base, title: 'Local inference engine problem', body: err, openSettingsFor: 'gemma4' };
   }
+  if (lower.includes('context window') || lower.includes('context size')) {
+    return { ...base, title: 'Prompt does not fit the context window', body: err, openSettingsFor: provider === 'gemma4' ? 'gemma4' : undefined };
+  }
+  if (lower.includes('no api key') || lower.includes('no ai provider configured')) {
+    return { ...base, title: 'No API key configured', body: err, openSettingsFor: provider };
+  }
+  if (lower.includes('not reachable') || lower.includes('connection refused') || lower.includes('could not reach')) {
+    return { ...base, title: 'Model server unreachable', body: err, openSettingsFor: provider };
+  }
+  return { ...base, title: 'Request failed', body: err || 'Unknown error' };
 }
 
-async function cancelGemmaDownload() {
-  if (!window.pywebview?.api) return;
-  await trackedApiCall('cancel_gemma_download', [], () =>
-    window.pywebview!.api.cancel_gemma_download()
+function sleep(ms: number) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/** Show the state of a run in its bubble. */
+function copyRun(msg: Message, run: RunState) {
+  msg.text = run.text;
+  msg.thinking = run.thinking;
+  msg.parts = run.parts;
+  msg.toolHistory = run.tool_history;
+  if (msg.activity !== run.activity) {
+    msg.activity = run.activity;
+    msg.activitySince = Date.now() - run.activity_ms;
+  }
+  const waits = run.approval ?? run.question;
+  const isNewQuestion = waits && (msg.approval ?? msg.question)?.id !== waits.id;
+  msg.approval = run.approval;
+  msg.question = run.question;
+  msg.plan = run.plan;
+  corrections.value = run.done ? [] : run.corrections;
+  if (isNewQuestion && !isScrolledUp.value) scrollToBottom();
+  msg.logId = run.log_id;
+  msg.contextWindow = run.context_window;
+  msg.usage = run.usage;
+}
+
+const now = ref(Date.now());
+const clock = setInterval(() => { if (isStreaming.value) now.value = Date.now(); }, 1_000);
+
+function activitySeconds(msg: Message): number {
+  return Math.max(0, Math.floor((now.value - (msg.activitySince ?? now.value)) / 1000));
+}
+
+/** What the assistant is doing besides its steps, with the time once it gets long. */
+function activityText(msg: Message): string {
+  if (!msg.activity || msg.toolHistory?.some(step => step.running)) return '';
+  const seconds = activitySeconds(msg);
+  return seconds >= 3 ? `${msg.activity}… (${seconds} s)` : `${msg.activity}…`;
+}
+
+/** A reply in order; chats of earlier versions only know its text and its tools. */
+function partsOf(msg: Message): RunPart[] {
+  if (msg.parts?.length) return msg.parts;
+  const tools = (msg.toolHistory ?? []).map((_, index) => ({ type: 'tool' as const, index }));
+  return msg.text ? [{ type: 'text', text: msg.text }, ...tools] : tools;
+}
+
+/** Drafts that this message put into the design. */
+function placedDrafts(msg: Message): string[] {
+  const placed = (msg.toolHistory ?? []).filter(entry => entry.name === 'kicad_place' && !entry.is_error);
+  return [...new Set(placed.map(entry => String(entry.arguments.draft_id ?? '')))].filter(Boolean);
+}
+
+async function answerApproval(msg: Message, decision: ApprovalDecision, reason = '') {
+  const api = getApi();
+  if (!api || !msg.approval || !msg.streamId) return;
+  const { id } = msg.approval;
+  const { streamId } = msg;
+  const result = await trackedApiCall(
+    'respond_to_approval', [streamId, id, decision, reason],
+    () => api.respond_to_approval(streamId, id, decision, reason),
   );
+  // Ask again with a fresh card when the answer did not arrive.
+  if (!result.success && msg.approval?.id === id) msg.approval = null;
 }
 
-async function deleteGemmaModel(modelId: string) {
-  if (!window.pywebview?.api) return;
-  gemmaError.value = '';
-  const result = await trackedApiCall('delete_gemma_model', [modelId], () =>
-    window.pywebview!.api.delete_gemma_model(modelId)
-  );
-  if (result.success) {
-    await loadGemmaModels();
-  } else {
-    gemmaError.value = result.error || 'Failed to delete model.';
-  }
+async function answerQuestion(msg: Message, answer: RunAnswer): Promise<boolean> {
+  const api = getApi();
+  const { question, streamId } = msg;
+  if (!api || !question || !streamId) return false;
+  const result = await trackedApiCall('answer_question', [streamId, question.id, answer], () => api.answer_question(streamId, question.id, answer));
+  if (!result.success) prov.setNotice({ kind: 'error', text: result.error ?? 'The answer did not arrive.' });
+  return result.success;
 }
 
-async function startGemmaServer(modelId: string) {
-  if (!window.pywebview?.api) return;
-  gemmaError.value = '';
-  isStartingGemmaServer.value = true;
-  try {
-    const result = await trackedApiCall('start_gemma_server', [modelId], () =>
-      window.pywebview!.api.start_gemma_server(modelId)
-    );
-    if (result.success) {
-      gemmaServerStatus.value = { running: true, url: result.url ?? null, model_id: result.model_id ?? modelId, port: 8741 };
+/** The last message that shows a plan; a plan that goes on is shown once. */
+const planShownAt = computed(() => {
+  const last = new Map<string, number>();
+  messages.value.forEach((message, index) => { if (message.plan) last.set(message.plan.title, index); });
+  return new Set(last.values());
+});
+
+async function stopAllowingEdits() {
+  const api = getApi();
+  if (!api) return;
+  const result = await trackedApiCall('set_edits_allowed', [false], () => api.set_edits_allowed(false));
+  if (result.success) editsAllowed.value = false;
+}
+
+/** Show how a run ended. */
+function finishBubble(msg: Message, run: RunState) {
+  msg.isStreaming = false;
+  msg.backendId = run.assistant_message_id;
+  if (run.error) {
+    msg.errorCard = buildErrorCard(run.error, { provider: run.provider, model: run.model, logId: run.log_id });
+    msg.retryText = run.user_text;
+  } else if (run.cancelled) {
+    msg.cancelled = true;
+  } else if (!run.text.trim()) {
+    if (run.tool_history.length) {
+      msg.parts = [...run.parts, { type: 'text', text: '_The model stopped without a closing text._' }];
+    } else if (run.thinking.trim()) {
+      msg.text = '_The model returned only reasoning — see "Thoughts" above._';
+      msg.parts = undefined;
     } else {
-      gemmaError.value = result.error || 'Failed to start server.';
+      msg.errorCard = {
+        title: 'No response received',
+        body: 'The model returned no text, no reasoning and no tool activity. This usually means the provider closed the stream early.',
+        provider: run.provider,
+        model: run.model,
+        logId: run.log_id,
+        retryable: true,
+      };
+      msg.retryText = run.user_text;
     }
-  } finally {
-    isStartingGemmaServer.value = false;
   }
 }
 
-async function stopGemmaServer() {
-  if (!window.pywebview?.api) return;
-  gemmaError.value = '';
-  const result = await trackedApiCall('stop_gemma_server', [], () =>
-    window.pywebview!.api.stop_gemma_server()
-  );
-  if (result.success) {
-    gemmaServerStatus.value = { running: false, url: null, model_id: null, port: 8741 };
-  } else {
-    gemmaError.value = result.error || 'Failed to stop server.';
+/** The run shown right now, whichever window started it. */
+let liveRun: RunState | null = null;
+
+/** Return the bubble of *run*; adds it, with the question, when it is new. */
+function bubbleOf(run: RunState): Message {
+  const known = messages.value.find(m => m.streamId === run.stream_id || (run.assistant_message_id && m.backendId === run.assistant_message_id));
+  if (known) return known;
+  if (run.replaces) {
+    const from = messages.value.findIndex(m => m.backendId === run.replaces);
+    if (from >= 0) messages.value.splice(from);
   }
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(1024));
-  return `${(bytes / Math.pow(1024, i)).toFixed(1)} ${sizes[i]}`;
-}
-
-function formatEta(seconds: number): string {
-  if (seconds <= 0) return '';
-  if (seconds < 60) return `${Math.round(seconds)}s`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`;
-  return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
-}
-
-// Streaming send
-async function sendMessageWithText(messageText: string) {
-  if (!messageText.trim()) return;
-  if (!hasApiKey.value) {
-    openSettings();
-    return;
+  let question = messages.value.find(m => m.sender === 'user' && m.backendId === run.user_message_id);
+  // This window shows its own question before the backend knows it.
+  question ??= messages.value.find(m => m.sender === 'user' && !m.backendId && !m.note && m.text === run.user_text);
+  if (!question) {
+    messages.value.push({ id: generateMessageId(), text: run.user_text, images: run.images, sender: 'user', timestamp: new Date() });
+    question = messages.value[messages.value.length - 1];
   }
-
-  isLoading.value = true;
-
-  try {
-    if (window.pywebview?.api) {
-      const startResult = await trackedApiCall('start_stream_message', [messageText, selectedModel.value, rawMode.value], () =>
-        window.pywebview!.api.start_stream_message(messageText, selectedModel.value, rawMode.value)
-      );
-
-      if (!startResult.success) {
-        messages.value.push({
-          id: generateMessageId(),
-          text: `Sorry, I encountered an error: ${startResult.error || 'Unknown error'}. Please check your API key and try again.`,
-          sender: 'assistant',
-          timestamp: new Date(),
-        });
-        isLoading.value = false;
-        return;
-      }
-
-      // Create streaming assistant message
-      messages.value.push({
-        id: generateMessageId(),
-        text: '',
-        sender: 'assistant',
-        timestamp: new Date(),
-        isStreaming: true,
-      });
-      const streamIdx = messages.value.length - 1;
-
-      // Poll for streaming chunks
-      const pollInterval = setInterval(async () => {
-        try {
-          const poll = await trackedApiCall('poll_stream', [], () =>
-            window.pywebview!.api.poll_stream(), true
-          );
-          if (poll.success && messages.value[streamIdx]) {
-            messages.value[streamIdx].text = poll.text || '';
-            if (poll.thinking) {
-              messages.value[streamIdx].thinking = poll.thinking;
-            }
-            // Show tool activity indicator (e.g. "Searching the web…")
-            messages.value[streamIdx].toolActivity = poll.tool_activity || '';
-
-            if (poll.done) {
-              clearInterval(pollInterval);
-              messages.value[streamIdx].isStreaming = false;
-              isLoading.value = false;
-
-              if (poll.error) {
-                messages.value[streamIdx].text = `Sorry, I encountered an error: ${poll.error}`;
-              } else if (!messages.value[streamIdx].text.trim()) {
-                messages.value[streamIdx].text = 'No response received.';
-              }
-              saveMessages();
-              processQueue();
-            }
-          }
-        } catch (e) {
-          clearInterval(pollInterval);
-          if (messages.value[streamIdx]) {
-            messages.value[streamIdx].isStreaming = false;
-            messages.value[streamIdx].text = `Sorry, I encountered an error: ${e}`;
-          }
-          isLoading.value = false;
-        }
-      }, 100);
-
-    } else {
-      messages.value.push({
-        id: generateMessageId(),
-        text: 'Application backend not available. Please restart the application.',
-        sender: 'assistant',
-        timestamp: new Date(),
-      });
-      isLoading.value = false;
-    }
-  } catch (error) {
-    messages.value.push({
-      id: generateMessageId(),
-      text: `Sorry, I encountered an error: ${error}. Please check your API key and try again.`,
-      sender: 'assistant',
-      timestamp: new Date(),
-    });
-    isLoading.value = false;
-  }
-}
-
-async function sendMessage() {
-  if (!inputMessage.value.trim()) return;
-
-  // If in context Q&A mode, route to context lifecycle instead of chat
-  if (contextQAMode.value) {
-    await handleContextAnswer();
-    return;
-  }
-
-  const userMessage: Message = {
-    id: generateMessageId(),
-    text: inputMessage.value,
-    sender: 'user',
-    timestamp: new Date(),
-  };
-  messages.value.push(userMessage);
-  const messageText = inputMessage.value;
-  clearInput();
-  await sendMessageWithText(messageText);
-}
-
-// Steer: interrupt the current stream and redirect the model with a new message
-async function steerMessage() {
-  if (!inputMessage.value.trim() || !isLoading.value) return;
-  if (!window.pywebview?.api) return;
-
-  const steerText = inputMessage.value;
-  clearInput();
-
-  // Show the steer message as a user message in the chat
+  question.backendId = run.user_message_id;
+  question.selection = run.selection || undefined;
   messages.value.push({
     id: generateMessageId(),
-    text: steerText,
-    sender: 'user',
+    text: '',
+    sender: 'assistant',
     timestamp: new Date(),
+    isStreaming: true,
+    streamId: run.stream_id,
+    provider: run.provider,
+    model: run.model,
   });
+  return messages.value[messages.value.length - 1];
+}
 
-  // The backend will cancel the current stream, persist partial response,
-  // and start a new stream with the steer message
-  try {
-    const result = await trackedApiCall('steer_stream', [steerText, selectedModel.value], () =>
-      window.pywebview!.api.steer_stream(steerText, selectedModel.value)
-    );
-    if (!result.success) {
-      messages.value.push({
-        id: generateMessageId(),
-        text: `Steer failed: ${result.error || 'Unknown error'}`,
-        sender: 'assistant',
-        timestamp: new Date(),
-      });
-      return;
-    }
+function showRun(run: RunState) {
+  liveRun = run;
+  currentSessionId.value = run.session_id;
+  const bubble = bubbleOf(run);
+  copyRun(bubble, run);
+  if (!run.done) {
+    activeStreamId.value = run.stream_id;
+    return;
+  }
+  finishBubble(bubble, run);
+  void afterRun(run);
+}
 
-    // Mark any current streaming message as done (partial)
-    const currentStreamMsg = messages.value.find(m => m.isStreaming);
-    if (currentStreamMsg) {
-      currentStreamMsg.isStreaming = false;
-    }
+async function afterRun(run: RunState) {
+  logApi('run', [run.stream_id], {
+    error: run.error, cancelled: run.cancelled, text_len: run.text.length, tools: run.tool_history.length, usage: run.usage,
+  }, 0, !run.error);
+  if (activeStreamId.value === run.stream_id) activeStreamId.value = null;
+  // What the model did not get any more is not lost.
+  const left = run.corrections.map(correction => sentCorrections.get(correction.id)).filter(draft => draft !== undefined);
+  sentCorrections.clear();
+  if (left.length) giveBack(left);
+  void loadNames();
+  if (isLoading.value) return;
+  if (pendingSessionReload) {
+    pendingSessionReload = false;
+    await loadActiveSession();
+  }
+  await processQueue();
+}
 
-    // Create new streaming assistant message for the steered response
+function handleEvent(event: BackendEvent) {
+  switch (event.type) {
+    case 'state':
+      // First contact, or contact again: a reply may have started or ended since.
+      editsAllowed.value = event.edits_allowed;
+      void loadNames();
+      if (event.run && (!event.run.done || activeStreamId.value === event.run.stream_id)) showRun(event.run);
+      else if (activeStreamId.value) {
+        activeStreamId.value = null;
+        void loadActiveSession();
+      }
+      break;
+    case 'run_started':
+    case 'run_finished':
+      showRun(event.run);
+      break;
+    case 'project':
+      queue.value = [];
+      void loadNames();
+      void loadActiveSession();
+      break;
+    case 'session':
+      if (event.session_id !== currentSessionId.value) void loadActiveSession();
+      break;
+    case 'edits_allowed':
+      if (event.session_id === currentSessionId.value) editsAllowed.value = event.allowed;
+      break;
+    default:
+      if (!liveRun) return;
+      applyEvent(liveRun, event);
+      if ('stream_id' in event && event.stream_id === liveRun.stream_id) copyRun(bubbleOf(liveRun), liveRun);
+  }
+}
+
+// From the start: an event that is missed does not come again.
+const stopEvents = onEvent(handleEvent);
+
+function pushErrorBubble(error: string, retryText: string, provider?: string, model?: string) {
+  messages.value.push({
+    id: generateMessageId(),
+    text: '',
+    sender: 'assistant',
+    timestamp: new Date(),
+    errorCard: buildErrorCard(error, { provider, model }),
+    retryText,
+  });
+}
+
+/**
+ * Show the user's message and stream a reply.
+ *
+ * @param replaceFromId  history entry to rewind to first (regenerate / edit /
+ *                       retry), so the model never sees superseded turns.
+ */
+async function sendUserMessage(
+  text: string, replaceFromId: string | null = null, selection: KiCadSelection | null = null, images: string[] = [],
+) {
+  if (!text.trim() && !images.length) return;
+  const userMsg: Message = { id: generateMessageId(), text, images, sender: 'user', timestamp: new Date() };
+  messages.value.push(userMsg);
+  scrollToBottom();
+
+  if (!providerReady.value) {
     messages.value.push({
       id: generateMessageId(),
       text: '',
       sender: 'assistant',
       timestamp: new Date(),
-      isStreaming: true,
+      errorCard: {
+        title: `${currentProviderInfo.value?.name ?? selectedProvider.value} is not ready`,
+        body: providerNotReadyReason.value,
+        provider: selectedProvider.value,
+        model: selectedModel.value,
+        openSettingsFor: selectedProvider.value,
+        retryable: true,
+      },
+      retryText: text,
     });
-    const streamIdx = messages.value.length - 1;
+    return;
+  }
 
-    // Poll for new streamed response
-    const pollInterval = setInterval(async () => {
-      try {
-        const poll = await trackedApiCall('poll_stream', [], () =>
-          window.pywebview!.api.poll_stream(), true
-        );
-        if (poll.success && messages.value[streamIdx]) {
-          messages.value[streamIdx].text = poll.text || '';
-          if (poll.thinking) {
-            messages.value[streamIdx].thinking = poll.thinking;
-          }
-          messages.value[streamIdx].toolActivity = poll.tool_activity || '';
-          if (poll.done) {
-            clearInterval(pollInterval);
-            messages.value[streamIdx].isStreaming = false;
-            isLoading.value = false;
-            if (poll.error) {
-              messages.value[streamIdx].text = `Sorry, I encountered an error: ${poll.error}`;
-            } else if (!messages.value[streamIdx].text.trim()) {
-              messages.value[streamIdx].text = 'No response received.';
-            }
-            saveMessages();
-            processQueue();
-          }
-        }
-      } catch (e) {
-        clearInterval(pollInterval);
-        if (messages.value[streamIdx]) {
-          messages.value[streamIdx].isStreaming = false;
-          messages.value[streamIdx].text = `Sorry, I encountered an error: ${e}`;
-        }
-        isLoading.value = false;
+  const api = getApi();
+  if (!api) {
+    pushErrorBubble('Application backend not available. Please restart the application.', text);
+    return;
+  }
+
+  startingStream.value = true;
+  try {
+    const start = await trackedApiCall(
+      'start_stream_message', [text, rawMode.value, replaceFromId, `${images.length} pictures`],
+      () => api.start_stream_message(text, null, rawMode.value, replaceFromId, selection, images),
+    );
+    if (!start.success) {
+      if (start.code === 'busy') {
+        // Another response is still finishing; send this one right after.
+        messages.value.splice(messages.value.indexOf(userMsg), 1);
+        queue.value = [{ text, images }, ...queue.value];
+        return;
       }
-    }, 100);
-
+      pushErrorBubble(start.error || 'Unknown error', text, start.provider, start.model);
+      return;
+    }
+    // The reply arrives with the "run_started" event.
   } catch (error) {
-    messages.value.push({
-      id: generateMessageId(),
-      text: `Steer error: ${error}`,
-      sender: 'assistant',
-      timestamp: new Date(),
-    });
+    pushErrorBubble(normalizeError(error), text);
+  } finally {
+    startingStream.value = false;
   }
 }
 
-// Queue: enqueue a message to be sent automatically after the current stream completes
-function queueMessage() {
-  if (!inputMessage.value.trim()) return;
-  queuedMessage.value = inputMessage.value;
+async function sendMessage() {
+  if (contextQAMode.value) {
+    if (inputMessage.value.trim()) await handleContextAnswer();
+    return;
+  }
+  if (inputEmpty.value) return;
+  const { text, images } = takeInput();
+  await sendUserMessage(text, null, null, images);
+}
+
+/** Add something to the running reply.  The model gets it with its next step. */
+async function addToReply() {
+  const api = getApi();
+  if (inputEmpty.value || !api) return;
+  const draft = takeInput();
+  const result = await trackedApiCall(
+    'correct_stream', [draft.text, `${draft.images.length} pictures`], () => api.correct_stream(draft.text, null, draft.images),
+  ).catch(error => ({ success: false, error: normalizeError(error), code: '', correction_id: '' }));
+  if (result.success) {
+    sentCorrections.set(result.correction_id ?? '', draft);
+  } else if (result.code === 'finished') {
+    queue.value = [...queue.value, draft];
+    await processQueue();
+  } else {
+    giveBack([draft]);
+    prov.setNotice({ kind: 'error', text: result.error ?? 'This could not be added.' });
+  }
+}
+
+/** Take back what the model has not got yet. */
+async function withdrawCorrection(correction: Correction) {
+  const api = getApi();
+  if (!api) return;
+  const result = await trackedApiCall('withdraw_correction', [correction.id], () => api.withdraw_correction(correction.id));
+  if (!result.success) prov.setNotice({ kind: 'info', text: 'The assistant has this message already.' });
+}
+
+/** Interrupt the current response and continue with a new instruction. */
+async function steerMessage() {
+  const text = inputMessage.value.trim();
+  const api = getApi();
+  if (!text || !isStreaming.value || !api) return;
   clearInput();
-}
+  messages.value.push({ id: generateMessageId(), text, sender: 'user', timestamp: new Date() });
 
-// Process queued messages after a stream finishes
-async function processQueue() {
-  if (queuedMessage.value && !isLoading.value) {
-    const queued = queuedMessage.value;
-    queuedMessage.value = null;
-    const userMessage: Message = {
-      id: generateMessageId(),
-      text: queued,
-      sender: 'user',
-      timestamp: new Date(),
-    };
-    messages.value.push(userMessage);
-    await sendMessageWithText(queued);
+  startingStream.value = true;
+  try {
+    const result = await trackedApiCall('steer_stream', [text], () => api.steer_stream(text));
+    if (!result.success) {
+      pushErrorBubble(result.error || 'Could not redirect the model.', text);
+      return;
+    }
+  } catch (error) {
+    pushErrorBubble(normalizeError(error), text);
+  } finally {
+    startingStream.value = false;
   }
 }
 
-// Message actions
+/** Stop the current response (the partial reply is kept). */
+async function stopStreaming() {
+  const api = getApi();
+  if (!api || !activeStreamId.value) return;
+  await trackedApiCall('cancel_stream', [activeStreamId.value], () => api.cancel_stream(activeStreamId.value));
+}
+
+function queueMessage() {
+  if (inputEmpty.value) return;
+  queue.value = [...queue.value, takeInput()];
+}
+
+async function processQueue() {
+  const [next, ...rest] = queue.value;
+  if (!next || isLoading.value) return;
+  queue.value = rest;
+  await sendUserMessage(next.text, null, null, next.images);
+}
+
+// ---------------------------------------------------------------------------
+// Regenerate / edit / retry (all rewind the backend history first)
+// ---------------------------------------------------------------------------
+
+/** Remove messages from *index* on and resend *text*, rewinding the backend. */
+async function resendFrom(index: number, text: string) {
+  const replaceFromId =
+    messages.value.slice(index).find(m => m.backendId)?.backendId ?? null;
+  const images = messages.value[index]?.images ?? [];
+  messages.value.splice(index);
+  await sendUserMessage(text, replaceFromId, null, images);
+}
+
+function precedingUserIndex(index: number): number {
+  for (let i = index - 1; i >= 0; i--) {
+    const m = messages.value[i];
+    if (m.sender === 'user' && !m.note) return i;
+  }
+  return -1;
+}
+
 async function regenerateMessage(messageIndex: number) {
   const msg = messages.value[messageIndex];
   if (!msg || msg.sender !== 'assistant' || isLoading.value) return;
-  let userText = '';
-  for (let i = messageIndex - 1; i >= 0; i--) {
-    if (messages.value[i].sender === 'user') {
-      userText = messages.value[i].text;
-      break;
-    }
+  const u = precedingUserIndex(messageIndex);
+  if (u < 0) return;
+  await resendFrom(u, messages.value[u].text);
+}
+
+async function retryFromErrorCard(messageId: string) {
+  if (isLoading.value) return;
+  const idx = messages.value.findIndex(m => m.id === messageId);
+  const msg = messages.value[idx];
+  if (!msg?.retryText) return;
+  const u = precedingUserIndex(idx);
+  if (u >= 0 && messages.value[u].text === msg.retryText) {
+    await resendFrom(u, msg.retryText);
+  } else {
+    await resendFrom(idx, msg.retryText);
   }
-  if (!userText) return;
-  messages.value.splice(messageIndex, 1);
-  await sendMessageWithText(userText);
 }
 
 function startEdit(messageId: string, text: string) {
@@ -1098,26 +1034,27 @@ function cancelEdit() {
 
 async function saveEdit(messageIndex: number) {
   const msg = messages.value[messageIndex];
-  if (!msg || msg.sender !== 'user') return;
+  if (!msg || msg.sender !== 'user' || isLoading.value) return;
   const newText = editingText.value.trim();
   if (!newText) return;
-  msg.text = newText;
-  messages.value.splice(messageIndex + 1);
   cancelEdit();
-  await sendMessageWithText(newText);
+  await resendFrom(messageIndex, newText);
 }
+
+// ---------------------------------------------------------------------------
+// Keyboard / clipboard
+// ---------------------------------------------------------------------------
 
 function handleKeyPress(event: KeyboardEvent) {
   if (event.key === 'Enter' && !event.shiftKey) {
     event.preventDefault();
-    if (isLoading.value) {
-      // While streaming: Ctrl+Enter = steer, plain Enter = queue
-      if (event.ctrlKey) {
-        steerMessage();
-      } else {
-        queueMessage();
-      }
-    } else {
+    if (contextQAMode.value) {
+      if (!contextBusy.value) sendMessage();
+    } else if (isStreaming.value) {
+      // While streaming: Ctrl+Enter = steer, plain Enter = add to the reply
+      if (event.ctrlKey) steerMessage();
+      else addToReply();
+    } else if (!isLoading.value) {
       sendMessage();
     }
   }
@@ -1125,8 +1062,8 @@ function handleKeyPress(event: KeyboardEvent) {
 
 function handleGlobalKeydown(e: KeyboardEvent) {
   if (e.key !== 'Escape') return;
-  if (showApiKeyPrompt.value) {
-    showApiKeyPrompt.value = false;
+  if (showContextSentModal.value) {
+    showContextSentModal.value = false;
     e.preventDefault();
   } else if (showSessionsModal.value) {
     showSessionsModal.value = false;
@@ -1137,13 +1074,17 @@ function handleGlobalKeydown(e: KeyboardEvent) {
   }
 }
 
-async function copyMessage(messageId: string, text: string, timestamp: Date, sender: 'user' | 'assistant') {
+function messageCopyText(m: Message): string {
+  if (!m.text.trim() && m.errorCard) return `[Error] ${m.errorCard.title}\n${m.errorCard.body}`;
+  return m.text;
+}
+
+async function copyMessage(message: Message) {
   try {
-    const timeStr = timestamp.toLocaleString();
-    const senderLabel = sender === 'user' ? 'User' : 'Assistant';
-    const formatted = `[${timeStr}] ${senderLabel}:\n${text}`;
+    const senderLabel = message.sender === 'user' ? 'User' : 'Assistant';
+    const formatted = `[${message.timestamp.toLocaleString()}] ${senderLabel}:\n${messageCopyText(message)}`;
     await navigator.clipboard.writeText(formatted);
-    copiedMessageId.value = messageId;
+    copiedMessageId.value = message.id;
     setTimeout(() => { copiedMessageId.value = null; }, 2000);
   } catch (error) {
     console.error('Failed to copy message:', error);
@@ -1153,7 +1094,7 @@ async function copyMessage(messageId: string, text: string, timestamp: Date, sen
 async function copyChatHistory() {
   try {
     const history = messages.value
-      .map(m => `[${m.timestamp.toLocaleString()}] ${m.sender === 'user' ? 'User' : 'Assistant'}:\n${m.text}`)
+      .map(m => `[${m.timestamp.toLocaleString()}] ${m.sender === 'user' ? 'User' : 'Assistant'}:\n${messageCopyText(m)}`)
       .join('\n\n---\n\n');
     await navigator.clipboard.writeText(history);
     copiedChatHistory.value = true;
@@ -1163,330 +1104,149 @@ async function copyChatHistory() {
   }
 }
 
-// Session management
-async function openSessionsModal() {
-  if (window.pywebview?.api) {
-    try {
-      const result = await trackedApiCall('get_sessions', [], () =>
-        window.pywebview!.api.get_sessions()
-      );
-      if (result.success) {
-        sessions.value = result.sessions ?? [];
-      }
-    } catch (e) {
-      console.error('[UI] Failed to load sessions:', e);
-    }
-  }
-  showSessionsModal.value = true;
-}
-
-async function resumeSession(sessionId: string) {
-  if (!window.pywebview?.api) return;
-  try {
-    const result = await trackedApiCall('resume_session', [sessionId], () =>
-      window.pywebview!.api.resume_session(sessionId)
-    );
-    if (result.success && result.messages) {
-      messages.value = result.messages.map((m: any) => ({
-        id: generateMessageId(),
-        text: m.content,
-        sender: m.role === 'user' ? 'user' : 'assistant',
-        timestamp: new Date(),
-        isStreaming: false,
-      }));
-      saveMessages();
-    }
-  } catch (e) {
-    console.error('[UI] Failed to resume session:', e);
-  }
-  showSessionsModal.value = false;
-}
-
-async function exportSession(sessionId: string) {
-  if (!window.pywebview?.api) return;
-  try {
-    const result = await trackedApiCall('export_session', [sessionId], () =>
-      window.pywebview!.api.export_session(sessionId)
-    );
-    if (result.success && result.content) {
-      const blob = new Blob([result.content], { type: 'text/plain' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `session-${sessionId.substring(0, 8)}.txt`;
-      a.click();
-      URL.revokeObjectURL(url);
-    }
-  } catch (e) {
-    console.error('[UI] Failed to export session:', e);
-  }
-}
-
-function formatSessionDate(iso: string): string {
-  try {
-    return new Date(iso).toLocaleString();
-  } catch {
-    return iso;
-  }
-}
-
-// Watchers
-watch(() => messages.value.length, () => { scrollToBottom(); });
-watch(() => {
-  const last = messages.value[messages.value.length - 1];
-  return last?.text?.length ?? 0;
-}, () => { scrollToBottom(); });
-watch(messages, () => {
-  if (!messages.value.some(m => m.isStreaming)) {
-    saveMessages();
-  }
-}, { deep: true });
-
-onMounted(() => {
-  loadMessages();
-  waitForPywebviewAndCheckApiKey();
-  scrollToBottom();
-  nextTick(() => {
-    chatInputRef.value?.focus();
-    if (messagesContainer.value) {
-      messagesContainer.value.addEventListener('scroll', handleScroll, { passive: true });
-    }
-  });
-  document.addEventListener('keydown', handleGlobalKeydown);
-});
-
-onBeforeUnmount(() => {
-  if (gemmaDownloadPollTimer.value) {
-    clearInterval(gemmaDownloadPollTimer.value);
-    gemmaDownloadPollTimer.value = null;
-  }
-  if (messagesContainer.value) {
-    messagesContainer.value.removeEventListener('scroll', handleScroll);
-  }
-  document.removeEventListener('keydown', handleGlobalKeydown);
-});
-
-/** Insert text into the chat input (called externally, e.g. from ComponentSearch). */
-function insertText(text: string) {
-  inputMessage.value = text;
-  nextTick(() => {
-    chatInputRef.value?.focus();
-  });
-}
-
-// ---- Context lifecycle Q&A via chat ----
+// ---------------------------------------------------------------------------
+// Context lifecycle Q&A via chat
+// ---------------------------------------------------------------------------
 
 /** Start context Q&A mode: inject the first question as an assistant message. */
 function startContextQA(questions: ContextQuestion[]) {
-  console.log('[ChatBox] startContextQA called with', questions.length, 'questions');
-  if (!questions.length) {
-    console.warn('[ChatBox] startContextQA: empty questions array, aborting');
-    return;
-  }
+  if (!questions.length) return;
+  contextCancelled = false;
   contextQAMode.value = true;
   contextQAQuestions.value = questions;
   contextQAIndex.value = 0;
   contextQASuggestions.value = [];
-
-  // Announce in chat
-  messages.value.push({
-    id: generateMessageId(),
-    text: `I'm building your project context. I have **${questions.length}** question${questions.length > 1 ? 's' : ''} to help me understand your project.\n\nAnswer each one, pick a suggestion, or press **Skip** to leave it out of the requirements.`,
-    sender: 'assistant',
-    timestamp: new Date(),
-  });
-
-  // Show first question
+  pushNote(
+    'assistant',
+    `I'm building your project context. I have **${questions.length}** question${questions.length > 1 ? 's' : ''} to help me understand your project.\n\nAnswer each one, pick a suggestion, or press **Skip** to leave it out of the requirements.`,
+  );
   showNextContextQuestion();
-  saveMessages();
   scrollToBottom();
 }
 
-/** Show the current context question as an assistant message. */
 function showNextContextQuestion() {
   const idx = contextQAIndex.value;
   if (idx >= contextQAQuestions.value.length) return;
   const total = contextQAQuestions.value.length;
   const q = contextQAQuestions.value[idx];
   const qText = typeof q === 'string' ? q : q.question;
-  messages.value.push({
-    id: generateMessageId(),
-    text: `**Question ${idx + 1} of ${total}:**\n\n${qText}`,
-    sender: 'assistant',
-    timestamp: new Date(),
-  });
-  // Update live suggestions for this question
+  pushNote('assistant', `**Question ${idx + 1} of ${total}:**\n\n${qText}`);
   contextQASuggestions.value = (typeof q === 'string' ? [] : q.suggestions) ?? [];
   scrollToBottom();
 }
 
-/** Skip the current context Q&A question entirely. */
 function skipContextQuestion() {
   handleContextAnswer('__SKIP__');
 }
 
-/** Handle the user's answer during context Q&A. */
+function normalizeQuestions(raw: unknown[]): ContextQuestion[] {
+  return raw.map((q: any) => (typeof q === 'string' ? { question: q, suggestions: [] } : q));
+}
+
 async function handleContextAnswer(overrideAnswer?: string) {
   const answerText = overrideAnswer ?? inputMessage.value.trim();
-  if (!answerText) return;
-
+  if (!answerText || contextBusy.value) return;
   const isSkip = answerText === '__SKIP__';
-
-  // Clear suggestions immediately so they don't linger
   contextQASuggestions.value = [];
-
-  // Show user message (show "Skipped" for skips, not the sentinel)
-  messages.value.push({
-    id: generateMessageId(),
-    text: isSkip ? '*Skipped*' : answerText,
-    sender: 'user',
-    timestamp: new Date(),
-  });
+  pushNote('user', isSkip ? '*Skipped*' : answerText);
   clearInput();
-  const answer = answerText;
 
-  isLoading.value = true;
+  contextBusy.value = true;
   try {
     const api = getApi();
     if (!api) throw new Error('Backend not available');
-
-    const result = await api.submit_context_answer(answer);
+    const result = await api.submit_context_answer(answerText);
     if (!result.success) {
-      messages.value.push({
-        id: generateMessageId(),
-        text: `Error: ${result.error || 'Failed to submit answer'}`,
-        sender: 'assistant',
-        timestamp: new Date(),
-      });
-      isLoading.value = false;
+      pushNote('assistant', `Error: ${result.error || 'Failed to submit answer'}`);
       return;
     }
-
     contextQAIndex.value = result.current_question_index ?? contextQAIndex.value + 1;
-
     if (result.state === 'questioning') {
-      // More questions — update the question list (might have new ones) and show next
-      const rawQs = result.questions ?? contextQAQuestions.value;
-      // Normalise: backend may return dicts or strings
-      contextQAQuestions.value = rawQs.map((q: any) =>
-        typeof q === 'string' ? { question: q, suggestions: [] } : q
-      );
+      contextQAQuestions.value = normalizeQuestions(result.questions ?? contextQAQuestions.value);
       showNextContextQuestion();
     } else if (result.state === 'extracting' || result.state === 'refining') {
-      // Wizard questions done — LLM is refining/generating follow-up questions
-      messages.value.push({
-        id: generateMessageId(),
-        text: 'Thanks! Analyzing your project to generate follow-up questions...',
-        sender: 'assistant',
-        timestamp: new Date(),
-      });
-      scrollToBottom();
-      // Poll until LLM questions arrive (state → questioning) or finalization
+      pushNote('assistant', 'Thanks! Analyzing your project to generate follow-up questions…');
       await pollContextFinalization();
     } else if (result.state === 'generating') {
-      messages.value.push({
-        id: generateMessageId(),
-        text: 'All questions answered! Generating requirements and synthesized context...',
-        sender: 'assistant',
-        timestamp: new Date(),
-      });
-      scrollToBottom();
-      // Poll until finalization completes
+      pushNote('assistant', 'All questions answered! Generating requirements and synthesized context…');
       await pollContextFinalization();
     } else if (result.state === 'done') {
       finishContextQA(result);
     }
-  } catch (e: any) {
-    messages.value.push({
-      id: generateMessageId(),
-      text: `Error: ${e.message || 'Unknown error'}`,
-      sender: 'assistant',
-      timestamp: new Date(),
-    });
+  } catch (e) {
+    pushNote('assistant', `Error: ${normalizeError(e)}`);
   } finally {
-    isLoading.value = false;
-    saveMessages();
+    contextBusy.value = false;
     scrollToBottom();
   }
 }
 
-/** Poll for the context lifecycle to finish after all answers submitted. */
+/** Wait for the background context step; no time limit (local models can be slow). */
 async function pollContextFinalization() {
   const api = getApi();
   if (!api) return;
-
-  // The finalization runs in the background with streaming, so poll until
-  // the state transitions to done, questioning (more Qs), or error.
-  let attempts = 0;
-  while (attempts < 120) {
-    await new Promise(r => setTimeout(r, 1000));
-    attempts++;
+  const started = Date.now();
+  const progress = pushNote('assistant', '_Working…_');
+  let failures = 0;
+  while (!unmounted && !contextCancelled) {
+    await sleep(1000);
+    progress.text = `_Working… ${Math.round((Date.now() - started) / 1000)}s_`;
+    let st;
     try {
-      const st = await api.get_context_lifecycle_state();
-      if (st.state === 'done') {
-        finishContextQA(st);
-        return;
-      }
-      if (st.state === 'questioning') {
-        // LLM asked more questions — normalise to ContextQuestion objects
-        const rawQs = st.questions ?? [];
-        contextQAQuestions.value = rawQs.map((q: any) =>
-          typeof q === 'string' ? { question: q, suggestions: [] } : q
-        );
-        contextQAIndex.value = st.current_question_index ?? 0;
-        messages.value.push({
-          id: generateMessageId(),
-          text: `The model has **${contextQAQuestions.value.length - contextQAIndex.value}** additional question(s):`,
-          sender: 'assistant',
-          timestamp: new Date(),
-        });
-        showNextContextQuestion();
-        saveMessages();
-        scrollToBottom();
-        return;
-      }
-      if (st.state === 'idle' && st.error) {
-        messages.value.push({
-          id: generateMessageId(),
-          text: `Context generation failed: ${st.error}`,
-          sender: 'assistant',
-          timestamp: new Date(),
-        });
+      st = await api.get_context_lifecycle_state();
+      failures = 0;
+    } catch {
+      if (++failures >= 10) {
+        pushNote('assistant', 'Lost contact with the backend while building the context.');
         exitContextQA();
         return;
       }
-    } catch {
-      // ignore poll errors
+      continue;
+    }
+    if (st.state === 'done') {
+      progress.text = '_Done._';
+      finishContextQA(st);
+      return;
+    }
+    if (st.state === 'questioning') {
+      progress.text = '_Done._';
+      contextQAQuestions.value = normalizeQuestions(st.questions ?? []);
+      contextQAIndex.value = st.current_question_index ?? 0;
+      pushNote('assistant', `The model has **${contextQAQuestions.value.length - contextQAIndex.value}** additional question(s):`);
+      showNextContextQuestion();
+      scrollToBottom();
+      return;
+    }
+    if (st.state === 'idle') {
+      progress.text = '_Stopped._';
+      pushNote('assistant', st.error ? `Context generation failed: ${st.error}` : 'Context generation stopped.');
+      exitContextQA();
+      return;
     }
   }
 }
 
-/** Finish context Q&A mode and display results in chat. */
+/** Abandon the context Q&A (also stops the backend step). */
+async function cancelContextQA() {
+  contextCancelled = true;
+  exitContextQA();
+  try {
+    await getApi()?.cancel_context_lifecycle();
+  } catch {
+    /* ignore */
+  }
+  pushNote('assistant', 'Context building cancelled.');
+}
+
 function finishContextQA(result: any) {
-  contextQAMode.value = false;
-  contextQAQuestions.value = [];
-  contextQAIndex.value = 0;
-  contextQASuggestions.value = [];
-
+  exitContextQA();
   let summary = '**Context generation complete!**\n\n';
-  if (result.requirements) {
-    summary += '### Requirements\n\n' + result.requirements + '\n\n';
-  }
-  if (result.synthesized_context) {
-    summary += '### Synthesized Context\n\n' + result.synthesized_context;
-  }
-
-  messages.value.push({
-    id: generateMessageId(),
-    text: summary,
-    sender: 'assistant',
-    timestamp: new Date(),
-  });
-  saveMessages();
+  if (result.requirements) summary += '### Requirements\n\n' + result.requirements + '\n\n';
+  if (result.synthesized_context) summary += '### Synthesized Context\n\n' + result.synthesized_context;
+  pushNote('assistant', summary);
   scrollToBottom();
 }
 
-/** Exit context Q&A mode without results (on error / cancel). */
 function exitContextQA() {
   contextQAMode.value = false;
   contextQAQuestions.value = [];
@@ -1494,408 +1254,99 @@ function exitContextQA() {
   contextQASuggestions.value = [];
 }
 
-/** Select a suggested answer during context Q&A. */
 function selectContextSuggestion(suggestion: string) {
   handleContextAnswer(suggestion);
 }
 
-defineExpose({ insertText, startContextQA, exitContextQA, contextQAMode });
+/** Insert text into the chat input (called externally). */
+/** Ask something from elsewhere in the window; after the running reply if there is one. */
+async function ask(text: string) {
+  exitContextQA();
+  if (isLoading.value) queue.value = [...queue.value, { text, images: [] }];
+  else await sendUserMessage(text);
+}
+
+function insertText(text: string) {
+  inputMessage.value = text;
+  nextTick(() => chatInputRef.value?.focus());
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+watch(() => messages.value.length, () => { if (!isScrolledUp.value) scrollToBottom(); });
+watch(() => {
+  const last = messages.value[messages.value.length - 1];
+  return last?.text?.length ?? 0;
+}, () => { if (!isScrolledUp.value) scrollToBottom(); });
+
+onMounted(async () => {
+  // Chat history now lives in the backend (per project); drop the old
+  // global localStorage copy so it can't resurface.
+  try { localStorage.removeItem(LEGACY_STORAGE_KEY); } catch { /* ignore */ }
+  nextTick(() => {
+    chatInputRef.value?.focus();
+    messagesContainer.value?.addEventListener('scroll', handleScroll, { passive: true });
+  });
+  document.addEventListener('keydown', handleGlobalKeydown);
+  if (await waitForApi(10_000)) {
+    await prov.loadProviders();
+    void prov.loadGemmaModels();
+    await loadActiveSession();
+  }
+});
+
+onBeforeUnmount(() => {
+  unmounted = true;
+  stopEvents();
+  messagesContainer.value?.removeEventListener('scroll', handleScroll);
+  document.removeEventListener('keydown', handleGlobalKeydown);
+  clearInterval(clock);
+});
+
+defineExpose({ ask, insertText, startContextQA, exitContextQA, contextQAMode });
 </script>
 
 <template>
   <div class="chat-container">
-    <!-- Settings Modal -->
-    <div v-if="showApiKeyPrompt" class="modal-overlay" @click.self="showApiKeyPrompt = false">
-      <div class="modal-content modal-wide settings-modal" role="dialog" aria-label="Settings">
-        <div class="modal-header-row">
-          <h3>Settings</h3>
-          <button class="modal-close-btn" @click="showApiKeyPrompt = false" title="Close">
-            <span class="material-icons">close</span>
-          </button>
-        </div>
-        <div class="settings-scroll-area">
-
-        <!-- Model Selection Section -->
-        <div class="settings-section">
-          <h4 class="settings-section-title">Model Selection</h4>
-
-          <!-- Deep provider/model -->
-          <div class="settings-model-row">
-            <label class="modal-label">Deep Model</label>
-            <p class="settings-hint">Used for complex, in-depth tasks</p>
-            <div class="settings-model-selects">
-              <select
-                v-model="selectedProvider"
-                class="model-select"
-                :class="{ 'select-warning': providers.find(p => p.id === selectedProvider)?.id !== 'local' && providers.find(p => p.id === selectedProvider)?.id !== 'gemma4' && !providers.find(p => p.id === selectedProvider)?.has_key }"
-                title="Select Deep AI Provider"
-                aria-label="Deep AI Provider"
-                @change="onProviderChange"
-              >
-                <option v-for="p in providers" :key="p.id" :value="p.id">
-                  {{ p.name }}{{ providerWarning(p) }}
-                </option>
-              </select>
-              <select
-                v-model="selectedModel"
-                class="model-select"
-                title="Select Deep Model"
-                aria-label="Deep AI Model"
-                @change="onModelChange"
-              >
-                <option v-for="model in availableModels" :key="model.id" :value="model.id">
-                  {{ model.name }}
-                </option>
-              </select>
-            </div>
-            <!-- Inline status for deep model -->
-            <div v-if="selectedProvider !== 'local' && selectedProvider !== 'gemma4' && !currentProviderInfo?.has_key" class="model-status-warning">
-              <span class="material-icons">warning_amber</span>
-              <span>No API key configured for {{ currentProviderInfo?.name }}.</span>
-              <button class="btn-link" @click="selectProviderForConfig(selectedProvider)">Add key</button>
-            </div>
-            <div v-else-if="selectedProvider === 'gemma4' && gemmaModelsLoaded && !gemmaReady" class="model-status-warning">
-              <span class="material-icons">warning_amber</span>
-              <span>No Gemma model downloaded.</span>
-              <button class="btn-link" @click="selectProviderForConfig('gemma4')">Download</button>
-            </div>
-          </div>
-
-          <!-- Quick provider/model -->
-          <div class="settings-model-row">
-            <label class="modal-label">Quick Model</label>
-            <p class="settings-hint">Used for fast, lightweight tasks</p>
-            <div class="settings-model-selects">
-              <select
-                v-model="selectedSecondaryProvider"
-                class="model-select"
-                :class="{ 'select-warning': providers.find(p => p.id === selectedSecondaryProvider)?.id !== 'local' && providers.find(p => p.id === selectedSecondaryProvider)?.id !== 'gemma4' && !providers.find(p => p.id === selectedSecondaryProvider)?.has_key }"
-                title="Select Quick AI Provider"
-                aria-label="Quick AI Provider"
-                @change="onSecondaryProviderChange"
-              >
-                <option v-for="p in providers" :key="p.id" :value="p.id">
-                  {{ p.name }}{{ providerWarning(p) }}
-                </option>
-              </select>
-              <select
-                v-model="selectedSecondaryModel"
-                class="model-select"
-                title="Select Quick Model"
-                aria-label="Quick AI Model"
-                @change="onSecondaryModelChange"
-              >
-                <option v-for="model in availableSecondaryModels" :key="model.id" :value="model.id">
-                  {{ model.name }}
-                </option>
-              </select>
-            </div>
-            <!-- Inline status for quick model -->
-            <div v-if="selectedSecondaryProvider !== 'local' && selectedSecondaryProvider !== 'gemma4' && !secondaryProviderInfo?.has_key" class="model-status-warning">
-              <span class="material-icons">warning_amber</span>
-              <span>No API key configured for {{ secondaryProviderInfo?.name }}.</span>
-              <button class="btn-link" @click="selectProviderForConfig(selectedSecondaryProvider)">Add key</button>
-            </div>
-            <div v-else-if="selectedSecondaryProvider === 'gemma4' && gemmaModelsLoaded && !gemmaReady" class="model-status-warning">
-              <span class="material-icons">warning_amber</span>
-              <span>No Gemma model downloaded.</span>
-              <button class="btn-link" @click="selectProviderForConfig('gemma4')">Download</button>
-            </div>
-          </div>
-        </div>
-
-        <!-- API Key Configuration Section -->
-        <div class="settings-section">
-          <h4 class="settings-section-title">API Keys</h4>
-
-          <div class="modal-provider-selector">
-            <label class="modal-label">Configure provider:</label>
-            <div class="provider-tabs">
-              <button
-                v-for="p in providers"
-                :key="p.id"
-                :class="['provider-tab', {
-                  active: configuringProvider === p.id,
-                  'has-key': p.id === 'local' || (p.id === 'gemma4' && gemmaReady) || (p.id !== 'local' && p.id !== 'gemma4' && p.has_key),
-                  'needs-attention': (p.id !== 'local' && p.id !== 'gemma4' && !p.has_key) || (p.id === 'gemma4' && !gemmaReady)
-                }]"
-                @click="selectProviderForConfig(p.id)"
-              >
-                {{ p.name }}
-                <span v-if="p.id === 'local'" class="key-indicator key-local" title="Local server">&#11044;</span>
-                <span v-else-if="p.id === 'gemma4' && gemmaReady" class="key-indicator key-ok" title="Model downloaded">&#10003;</span>
-                <span v-else-if="p.id === 'gemma4'" class="key-indicator key-missing" title="No model downloaded">&#10007;</span>
-                <span v-else-if="p.has_key" class="key-indicator key-ok" title="Key configured">&#10003;</span>
-                <span v-else class="key-indicator key-missing" title="No API key">&#10007;</span>
-              </button>
-            </div>
-          </div>
-
-        <!-- Cloud provider: API key input -->
-        <template v-if="configuringProvider !== 'local' && configuringProvider !== 'gemma4'">
-          <p class="modal-description" v-if="configuringProviderInfo">
-            Enter your {{ configuringProviderInfo.name }} API key.
-            <template v-if="configuringProviderInfo.key_url">
-              Get your key from
-              <a :href="configuringProviderInfo.key_url" target="_blank">{{ configuringProviderInfo.key_url }}</a>.
-            </template>
-          </p>
-          <input
-            v-model="apiKeyInput"
-            type="password"
-            :placeholder="`Enter your ${configuringProviderInfo?.name ?? ''} API key...`"
-            class="api-key-input"
-            @keypress.enter="saveApiKey"
-          />
-          <div v-if="apiKeyError" class="error-banner">
-            <span class="material-icons error-icon">warning</span>
-            <span>{{ apiKeyError }}</span>
-          </div>
-          <div class="modal-actions">
-            <button @click="saveApiKey" class="btn-primary" :disabled="!apiKeyInput.trim()">
-              Save API Key
-            </button>
-          </div>
-        </template>
-
-        <!-- Gemma 4 provider: local model management -->
-        <template v-else-if="configuringProvider === 'gemma4'">
-          <p class="modal-description">
-            Gemma 4 models run entirely on your machine. Download a model variant
-            below, then start the inference server. No API key or internet required
-            for inference.
-          </p>
-
-          <!-- Server status -->
-          <div class="gemma-server-status" :class="{ 'server-running': gemmaServerStatus.running, 'server-starting': isStartingGemmaServer }">
-            <span v-if="isStartingGemmaServer" class="material-icons status-icon spinning">sync</span>
-            <span v-else class="material-icons status-icon">{{ gemmaServerStatus.running ? 'check_circle' : 'radio_button_unchecked' }}</span>
-            <span v-if="isStartingGemmaServer">
-              Starting server&hellip; This may take a moment while the model loads.
-            </span>
-            <span v-else-if="gemmaServerStatus.running">
-              Server running &mdash; <code>{{ gemmaServerStatus.url }}</code>
-              (model: <strong>{{ gemmaServerStatus.model_id }}</strong>)
-            </span>
-            <span v-else>Server not running</span>
-            <button
-              v-if="gemmaServerStatus.running && !isStartingGemmaServer"
-              class="btn-secondary btn-sm gemma-stop-btn"
-              @click="stopGemmaServer"
-            >Stop Server</button>
-          </div>
-
-          <!-- Download progress -->
-          <div v-if="gemmaDownloadProgress && gemmaDownloadProgress.status === 'downloading'" class="gemma-download-progress">
-            <div class="progress-info">
-              <span>Downloading <strong>{{ gemmaDownloadProgress.filename }}</strong></span>
-              <span>{{ gemmaDownloadProgress.percent.toFixed(1) }}%</span>
-            </div>
-            <div class="progress-bar-bg">
-              <div class="progress-bar-fill" :style="{ width: gemmaDownloadProgress.percent + '%' }"></div>
-            </div>
-            <div class="progress-details">
-              <span>{{ formatBytes(gemmaDownloadProgress.downloaded_bytes) }} / {{ formatBytes(gemmaDownloadProgress.total_bytes) }}</span>
-              <span v-if="gemmaDownloadProgress.speed_bytes_per_sec > 0">
-                {{ formatBytes(gemmaDownloadProgress.speed_bytes_per_sec) }}/s
-              </span>
-              <span v-if="gemmaDownloadProgress.eta_seconds > 0">
-                ETA: {{ formatEta(gemmaDownloadProgress.eta_seconds) }}
-              </span>
-              <button class="btn-secondary btn-sm" @click="cancelGemmaDownload">Cancel</button>
-            </div>
-          </div>
-          <div v-else-if="gemmaDownloadProgress && gemmaDownloadProgress.status === 'completed'" class="gemma-download-done success-banner">
-            <span class="material-icons">check_circle</span>
-            <span><strong>{{ gemmaDownloadProgress.filename }}</strong> downloaded successfully.</span>
-          </div>
-          <div v-else-if="gemmaDownloadProgress && gemmaDownloadProgress.status === 'cancelled'" class="gemma-download-done warning-banner">
-            <span class="material-icons">cancel</span>
-            <span>Download of <strong>{{ gemmaDownloadProgress.filename }}</strong> was cancelled.</span>
-          </div>
-          <div v-else-if="gemmaDownloadProgress && gemmaDownloadProgress.status === 'error'" class="error-banner">
-            <span class="material-icons error-icon">warning</span>
-            <span>Download failed: {{ gemmaDownloadProgress.error }}</span>
-          </div>
-
-          <!-- Error banner -->
-          <div v-if="gemmaError" class="error-banner">
-            <span class="material-icons error-icon">warning</span>
-            <span>{{ gemmaError }}</span>
-          </div>
-
-          <!-- Loading state -->
-          <div v-if="isLoadingGemmaModels" class="gemma-loading">
-            <span class="material-icons spinning">sync</span>
-            <span>Loading available models…</span>
-          </div>
-
-          <!-- Empty state: no models found -->
-          <div v-else-if="gemmaModelsLoaded && gemmaModels.length === 0 && !gemmaError" class="gemma-empty-state">
-            <span class="material-icons">cloud_off</span>
-            <p>No model variants found.</p>
-            <p class="settings-hint">Check your internet connection and try refreshing.</p>
-            <button @click="loadGemmaModels" class="btn-primary btn-sm">
-              <span class="material-icons btn-icon">refresh</span>
-              Retry
-            </button>
-          </div>
-
-          <!-- Model cards -->
-          <div v-else class="gemma-models-grid">
-            <div
-              v-for="model in gemmaModels"
-              :key="model.id"
-              class="gemma-model-card"
-              :class="{ 'downloaded': model.downloaded, 'active': gemmaServerStatus.model_id === model.id }"
-            >
-              <div class="gemma-model-header">
-                <strong>{{ model.name }}</strong>
-                <span class="gemma-size-badge">{{ model.size_label }}</span>
-              </div>
-              <p class="gemma-model-desc">{{ model.description }}</p>
-              <div class="gemma-model-actions">
-                <template v-if="!model.downloaded">
-                  <button
-                    class="btn-primary btn-sm"
-                    @click="downloadGemmaModel(model.id)"
-                    :disabled="gemmaDownloadProgress?.status === 'downloading'"
-                  >
-                    <span class="material-icons btn-icon">download</span>
-                    Download
-                  </button>
-                </template>
-                <template v-else>
-                  <button
-                    v-if="gemmaServerStatus.model_id !== model.id"
-                    class="btn-primary btn-sm"
-                    @click="startGemmaServer(model.id)"
-                    :disabled="gemmaServerStatus.running || isStartingGemmaServer"
-                  >
-                    <span v-if="isStartingGemmaServer" class="material-icons btn-icon spinning">sync</span>
-                    <span v-else class="material-icons btn-icon">play_arrow</span>
-                    {{ isStartingGemmaServer ? 'Starting…' : 'Start' }}
-                  </button>
-                  <span
-                    v-else
-                    class="gemma-active-label"
-                  >
-                    <span class="material-icons btn-icon">check</span>
-                    Active
-                  </span>
-                  <button
-                    class="btn-secondary btn-sm btn-danger"
-                    @click="deleteGemmaModel(model.id)"
-                    :disabled="gemmaServerStatus.model_id === model.id"
-                    title="Delete downloaded model"
-                  >
-                    <span class="material-icons btn-icon">delete</span>
-                  </button>
-                </template>
-              </div>
-            </div>
-          </div>
-
-          <!-- Hint when no models downloaded -->
-          <div v-if="gemmaModels.length > 0 && !gemmaHasDownloadedModel && !isLoadingGemmaModels" class="gemma-no-model-hint">
-            <span class="material-icons">info</span>
-            <span>Download at least one model above to use the Gemma 4 provider.</span>
-          </div>
-
-          <div class="modal-actions">
-            <button @click="loadGemmaModels" class="btn-secondary">
-              <span class="material-icons btn-icon">refresh</span>
-              Refresh
-            </button>
-          </div>
-        </template>
-
-        <!-- Local provider: server URL + model detection -->
-        <template v-else>
-          <p class="modal-description">
-            Configure the URL of your local OpenAI-compatible server.
-            Supported servers: <strong>Ollama</strong> (default <code>http://localhost:11434/v1</code>)
-            and <strong>LM Studio</strong> (default <code>http://localhost:1234/v1</code>).
-            No API key is required. Model detection uses the OpenAI-compatible
-            <code>/v1/models</code> endpoint (works with both servers) and falls back
-            to Ollama's <code>/api/tags</code> endpoint.
-          </p>
-          <div class="local-url-row">
-            <input
-              v-model="localBaseUrlInput"
-              type="text"
-              placeholder="http://localhost:11434/v1"
-              class="api-key-input"
-              @keypress.enter="saveLocalBaseUrl"
-            />
-            <button @click="saveLocalBaseUrl" class="btn-primary btn-sm" :disabled="!localBaseUrlInput.trim()">
-              Save
-            </button>
-          </div>
-          <div v-if="localBaseUrlError" class="error-banner">
-            <span class="material-icons error-icon">warning</span>
-            <span>{{ localBaseUrlError }}</span>
-          </div>
-          <div class="local-detect-row">
-            <button
-              @click="detectLocalModels"
-              class="btn-secondary"
-              :disabled="isLoadingLocalModels"
-            >
-              <span class="material-icons btn-icon">search</span>
-              {{ isLoadingLocalModels ? 'Detecting…' : 'Detect Models' }}
-            </button>
-            <span v-if="detectedLocalModels.length > 0" class="local-models-found">
-              {{ detectedLocalModels.length }} model{{ detectedLocalModels.length !== 1 ? 's' : '' }} found
-            </span>
-          </div>
-          <div v-if="detectedLocalModels.length > 0" class="local-models-list">
-            <span
-              v-for="m in detectedLocalModels"
-              :key="m.id"
-              class="local-model-chip"
-            >{{ m.name }}</span>
-          </div>
-          <div class="modal-actions"></div>
-        </template>
-        </div>
-        </div><!-- end settings-scroll-area -->
-      </div>
-    </div>
-
     <!-- Sessions Modal -->
     <div v-if="showSessionsModal" class="modal-overlay" @click.self="showSessionsModal = false">
       <div class="modal-content modal-wide" role="dialog" aria-label="Conversation Sessions">
         <div class="modal-header-row">
-          <h3>Conversation Sessions</h3>
+          <h3>Conversations</h3>
           <button class="modal-close-btn" @click="showSessionsModal = false" title="Close">
             <span class="material-icons">close</span>
           </button>
         </div>
+        <p class="settings-hint">Conversations are saved with the selected project.</p>
         <div v-if="sessions.length === 0" class="sessions-empty">
-          No saved sessions found.
+          No saved conversations yet.
         </div>
         <div v-else class="sessions-list">
           <div
             v-for="session in sessions"
             :key="session.session_id"
-            class="session-item"
+            :class="['session-item', { 'session-current': session.session_id === currentSessionId }]"
           >
             <div class="session-info">
-              <span class="session-id">{{ session.session_id.substring(0, 8) }}…</span>
-              <span class="session-date">{{ formatSessionDate(session.started_at) }}</span>
-              <span class="session-count">{{ session.message_count }} messages</span>
+              <span class="session-title">{{ session.title || session.session_id.substring(0, 8) + '…' }}</span>
+              <span class="session-date">
+                {{ formatSessionDate(session.last_at || session.started_at) }} · {{ session.message_count }} messages
+                <template v-if="session.session_id === currentSessionId"> · current</template>
+              </span>
             </div>
             <div class="session-actions">
-              <button @click="resumeSession(session.session_id)" class="btn-primary btn-sm">
-                Resume
-              </button>
-              <button @click="exportSession(session.session_id)" class="btn-secondary btn-sm">
-                Export
-              </button>
+              <button
+                @click="resumeSession(session.session_id)"
+                class="btn-primary btn-sm"
+                :disabled="isLoading || session.session_id === currentSessionId"
+              >Open</button>
+              <button @click="exportSession(session.session_id)" class="btn-secondary btn-sm">Export</button>
             </div>
           </div>
         </div>
+        <p v-if="sessionMessage" class="settings-hint">{{ sessionMessage }}</p>
         <div class="modal-actions">
           <button @click="showSessionsModal = false" class="btn-secondary">Close</button>
         </div>
@@ -1910,7 +1361,19 @@ defineExpose({ insertText, startContextQA, exitContextQA, contextQAMode });
           <span class="material-icons model-summary-icon">smart_toy</span>
           <span class="model-summary-text">
             {{ currentProviderInfo?.name ?? 'AI' }}
-            <span class="model-summary-name">{{ availableModels.find(m => m.id === selectedModel)?.name ?? selectedModel }}</span>
+            <span class="model-summary-name">{{ modelLabel(selectedProvider, selectedModel) }}</span>
+          </span>
+        </button>
+        <button
+          v-if="secondaryProviderInfo && (selectedSecondaryProvider !== selectedProvider || selectedSecondaryModel !== selectedModel)"
+          class="model-summary-btn secondary-model-summary"
+          @click="openSettings(selectedSecondaryProvider)"
+          :title="`Quick model: ${secondaryProviderInfo?.name} / ${selectedSecondaryModel}`"
+        >
+          <span class="provider-status-dot" :class="secondaryProviderInfo?.ready ? 'ready' : 'unavailable'"></span>
+          <span class="model-summary-text">
+            <span class="secondary-label">Quick</span>
+            <span class="model-summary-name">{{ modelLabel(selectedSecondaryProvider, selectedSecondaryModel) }}</span>
           </span>
         </button>
         <div class="header-spacer"></div>
@@ -1919,19 +1382,19 @@ defineExpose({ insertText, startContextQA, exitContextQA, contextQAMode });
         </button>
         <template v-if="messages.length > 0 && !isLoading">
           <template v-if="isConfirmingClear">
-            <span class="clear-confirm-label">Clear chat?</span>
-            <button @click="clearMessages" class="icon-btn icon-btn-danger" title="Confirm clear" aria-label="Confirm clear chat">
+            <span class="clear-confirm-label">Start a new chat?</span>
+            <button @click="clearMessages" class="icon-btn icon-btn-danger" title="Confirm" aria-label="Confirm new chat">
               <span class="material-icons">check</span>
             </button>
-            <button @click="cancelClearConfirm" class="icon-btn" title="Cancel" aria-label="Cancel clear">
+            <button @click="cancelClearConfirm" class="icon-btn" title="Cancel" aria-label="Cancel">
               <span class="material-icons">close</span>
             </button>
           </template>
-          <button v-else @click="clearMessages" class="icon-btn" title="Clear chat" aria-label="Clear chat">
-            <span class="material-icons">delete_sweep</span>
+          <button v-else @click="clearMessages" class="icon-btn" title="New chat (the current one stays in history)" aria-label="New chat">
+            <span class="material-icons">add_comment</span>
           </button>
         </template>
-        <button @click="openSessionsModal" class="icon-btn" title="Conversation sessions" aria-label="Conversation sessions">
+        <button @click="openSessionsModal" class="icon-btn" title="Conversation history" aria-label="Conversation history">
           <span class="material-icons">history</span>
         </button>
         <button @click="openSettings()" class="icon-btn" title="Settings" aria-label="Settings">
@@ -1941,73 +1404,174 @@ defineExpose({ insertText, startContextQA, exitContextQA, contextQAMode });
     </div>
 
     <div class="messages-wrapper">
-      <div class="chat-messages" ref="messagesContainer">
+      <div class="chat-messages" ref="messagesContainer" @click="followName">
       <div v-if="messages.length === 0" class="welcome-message">
         <span class="material-icons welcome-icon">smart_toy</span>
         <p>Welcome to KiAssist!</p>
-        <p class="hint">Ask me anything about KiCAD or PCB design. Powered by {{ currentProviderInfo?.name ?? 'AI' }}.</p>
-        <div class="example-prompts">
-          <p class="example-prompts-label">Try asking:</p>
-          <button
-            v-for="prompt in examplePrompts"
-            :key="prompt"
-            class="example-prompt-btn"
-            @click="insertExamplePrompt(prompt)"
-          >{{ prompt }}</button>
-        </div>
+        <template v-if="!anyProviderReady">
+          <p class="hint">No AI provider is ready yet. Choose how you'd like to get started:</p>
+          <div class="onboarding-actions">
+            <button class="btn-primary onboarding-btn" @click="openSettings('gemma4')">
+              <span class="material-icons">download</span>
+              Run a model on this computer
+            </button>
+            <button class="btn-secondary onboarding-btn" @click="openSettings('gemini')">
+              <span class="material-icons">key</span>
+              Add a cloud API key
+            </button>
+            <button class="btn-secondary onboarding-btn" @click="openSettings('local')">
+              <span class="material-icons">dns</span>
+              Connect to Ollama / LM Studio
+            </button>
+          </div>
+        </template>
+        <template v-else>
+          <p class="hint">Ask me anything about KiCAD or PCB design. Powered by {{ currentProviderInfo?.name ?? 'AI' }}.</p>
+          <div class="example-prompts">
+            <p class="example-prompts-label">Try asking:</p>
+            <button
+              v-for="prompt in examplePrompts"
+              :key="prompt"
+              class="example-prompt-btn"
+              @click="insertExamplePrompt(prompt)"
+            >{{ prompt }}</button>
+          </div>
+        </template>
       </div>
 
       <div
         v-for="(message, index) in messages"
         :key="message.id"
-        :class="['message', message.sender]"
+        :class="['message', message.sender, { 'message-note': message.note }]"
       >
         <div class="message-content">
           <!-- Editing mode -->
           <div v-if="editingMessageId === message.id" class="edit-area">
-            <textarea v-model="editingText" class="edit-textarea" rows="3"></textarea>
+            <textarea v-model="editingText" class="edit-textarea" rows="3" aria-label="Edit message"></textarea>
             <div class="edit-actions">
-              <button @click="saveEdit(index)" class="btn-primary btn-sm">Save &amp; Resend</button>
+              <button @click="saveEdit(index)" class="btn-primary btn-sm" :disabled="isLoading">Save &amp; Resend</button>
               <button @click="cancelEdit" class="btn-secondary btn-sm">Cancel</button>
             </div>
           </div>
           <!-- Normal display -->
           <template v-else>
-            <!-- Thinking/reasoning block (collapsible) -->
             <details
               v-if="message.thinking && message.sender === 'assistant'"
               class="thinking-block"
-              :open="message.isStreaming"
+              :open="message.isStreaming || !(message.text || '').trim()"
             >
               <summary class="thinking-summary">
                 <span class="material-icons thinking-icon">psychology</span>
-                <span>{{ message.isStreaming ? 'Thinking...' : 'Thought process' }}</span>
+                <span>{{ message.isStreaming ? 'Thinking...' : 'Thoughts' }}</span>
                 <span v-if="message.isStreaming" class="thinking-pulse"></span>
               </summary>
               <div class="thinking-content" v-html="renderMarkdown(message.thinking)"></div>
             </details>
+
             <div
-              v-if="message.sender === 'assistant'"
-              class="message-text markdown-content"
-              v-html="renderMarkdown(message.text)"
-            ></div>
-            <div v-else class="message-text" v-html="renderMarkdown(message.text, true)"></div>
+              v-if="message.errorCard && message.sender === 'assistant'"
+              class="error-card"
+              role="alert"
+            >
+              <div class="error-card-header">
+                <span class="material-icons error-card-icon">error_outline</span>
+                <span class="error-card-title">{{ message.errorCard.title }}</span>
+              </div>
+              <div v-if="message.errorCard.provider || message.errorCard.model" class="error-card-meta">
+                {{ message.errorCard.provider }} / {{ message.errorCard.model }}
+              </div>
+              <div class="error-card-body" v-html="renderMarkdown(message.errorCard.body)"></div>
+              <div class="error-card-actions">
+                <button
+                  v-if="message.errorCard.openSettingsFor"
+                  class="btn-primary btn-sm"
+                  @click="openSettings(message.errorCard.openSettingsFor)"
+                >Open Settings</button>
+                <button
+                  v-if="message.errorCard.retryable && message.retryText"
+                  class="btn-secondary btn-sm"
+                  @click="retryFromErrorCard(message.id)"
+                  :disabled="isLoading"
+                >Retry</button>
+                <button
+                  v-if="message.errorCard.logId"
+                  class="btn-secondary btn-sm"
+                  @click="openLlmLogEntry(message.errorCard.logId!)"
+                >View log</button>
+              </div>
+            </div>
+
+            <div
+              v-if="message.sender === 'assistant' && message.isStreaming && !partsOf(message).length && !message.errorCard"
+              class="streaming-stub"
+            >
+              <span v-if="message.provider" class="model-badge">
+                {{ message.provider }} / {{ modelLabel(message.provider, message.model) || '?' }}
+              </span>
+              <span v-if="activityText(message)" class="tool-activity-label">{{ activityText(message) }}</span>
+              <span v-else class="tool-activity-label muted">Waiting for response…</span>
+            </div>
+
+            <template v-if="message.sender === 'assistant'">
+              <template v-for="(part, partIndex) in partsOf(message)" :key="partIndex">
+                <MessageText v-if="part.type === 'text'" class="markdown-content" :text="part.text" :names="names" />
+                <div v-else-if="part.type === 'user'" class="added-text">You added: {{ part.text }}</div>
+                <div v-else-if="part.type === 'note'" class="added-note">{{ part.text }}</div>
+                <ToolStep
+                  v-else-if="part.type === 'tool' && message.toolHistory?.[part.index]"
+                  :step="message.toolHistory[part.index]" :seconds="activitySeconds(message)"
+                />
+              </template>
+            </template>
+            <template v-else>
+              <div v-if="message.images?.length" class="pictures">
+                <img v-for="(image, imageIndex) in message.images" :key="imageIndex" :src="image" :alt="`Picture ${imageIndex + 1}`">
+              </div>
+              <MessageText v-if="message.text" :text="message.text" user />
+              <div v-if="message.selection" class="message-selection">Selected in KiCad: {{ message.selection }}</div>
+            </template>
+
+            <PlacedDraft v-for="id in placedDrafts(message)" :key="id" :draft-id="id" />
+
+            <ApprovalCard
+              v-if="message.isStreaming && message.approval"
+              :request="message.approval"
+              @answer="(decision, reason) => answerApproval(message, decision, reason)"
+            />
+            <AskingCard
+              v-if="message.isStreaming && message.question"
+              :key="message.question.id" :question="message.question" :send="answer => answerQuestion(message, answer)"
+            />
+            <PlanProgress v-if="message.plan?.agreed && planShownAt.has(index)" :plan="message.plan" />
+
             <div class="message-footer">
               <span class="message-time">{{ message.timestamp.toLocaleTimeString() }}</span>
+              <span v-if="message.cancelled" class="cancelled-badge" title="You stopped this response">stopped</span>
+              <span
+                v-if="message.sender === 'assistant' && message.provider && !message.isStreaming"
+                class="model-badge"
+                :title="`Generated by ${message.provider} / ${message.model}`"
+              >{{ message.provider }} / {{ modelLabel(message.provider, message.model) }}</span>
+              <button
+                v-if="message.sender === 'assistant' && message.logId && !message.isStreaming"
+                class="log-link"
+                @click="openLlmLogEntry(message.logId!)"
+                title="Open in LLM log"
+              >🪵 log</button>
               <span v-if="message.isStreaming" class="streaming-indicator">
                 <span class="streaming-dot"></span>
-                <span v-if="message.toolActivity" class="tool-activity-label">{{ message.toolActivity }}</span>
+                <span v-if="activityText(message)" class="tool-activity-label">{{ activityText(message) }}</span>
               </span>
-              <div class="message-actions">
+              <div class="message-actions" v-if="!message.note">
                 <button
-                  @click="copyMessage(message.id, message.text, message.timestamp, message.sender)"
+                  @click="copyMessage(message)"
                   class="action-btn"
                   :title="copiedMessageId === message.id ? 'Copied!' : 'Copy'"
                 >
                   <span class="material-icons">{{ copiedMessageId === message.id ? 'check' : 'content_copy' }}</span>
                 </button>
                 <button
-                  v-if="message.sender === 'assistant' && !message.isStreaming"
+                  v-if="message.sender === 'assistant' && !message.isStreaming && !message.errorCard"
                   @click="regenerateMessage(index)"
                   class="action-btn"
                   title="Regenerate"
@@ -2019,10 +1583,18 @@ defineExpose({ insertText, startContextQA, exitContextQA, contextQAMode });
                   v-if="message.sender === 'user'"
                   @click="startEdit(message.id, message.text)"
                   class="action-btn"
-                  title="Edit"
+                  title="Edit and resend"
                   :disabled="isLoading"
                 >
                   <span class="material-icons">edit</span>
+                </button>
+                <button
+                  v-if="message.sender === 'user'"
+                  @click="showContextSentFor(message.text)"
+                  class="action-btn"
+                  title="Show context that would be sent for this message"
+                >
+                  <span class="material-icons">insights</span>
                 </button>
               </div>
             </div>
@@ -2030,7 +1602,7 @@ defineExpose({ insertText, startContextQA, exitContextQA, contextQAMode });
         </div>
       </div>
 
-      <div v-if="isLoading && !messages.some(m => m.isStreaming)" class="loading-indicator">
+      <div v-if="startingStream && !messages.some(m => m.isStreaming)" class="loading-indicator">
         <div class="typing-dots">
           <span></span>
           <span></span>
@@ -2050,15 +1622,50 @@ defineExpose({ insertText, startContextQA, exitContextQA, contextQAMode });
     </button>
     </div>
 
-    <div v-if="queuedMessage" class="queued-banner">
-      <span class="material-icons queued-icon">schedule</span>
-      <span class="queued-text">Queued: {{ queuedMessage.length > 60 ? queuedMessage.substring(0, 60) + '…' : queuedMessage }}</span>
-      <button class="queued-cancel" @click="queuedMessage = null" title="Cancel queued message">
+    <div v-if="notice" :class="['notice-banner', `notice-${notice.kind}`]" role="status">
+      <span class="material-icons">{{ notice.kind === 'error' ? 'error_outline' : 'info' }}</span>
+      <span class="notice-text">{{ notice.text }}</span>
+      <button class="notice-close" @click="prov.setNotice(null)" title="Dismiss">
         <span class="material-icons">close</span>
       </button>
     </div>
 
-    <div class="chat-input">
+    <div v-for="correction in corrections" :key="correction.id" class="queued-banner">
+      <span class="material-icons queued-icon">subdirectory_arrow_right</span>
+      <span class="queued-text">With the next step: {{ correction.text || 'Picture' }}</span>
+      <button class="queued-cancel" @click="withdrawCorrection(correction)" title="Take it back" aria-label="Take it back">
+        <span class="material-icons">close</span>
+      </button>
+    </div>
+    <div v-for="(queued, queuedIndex) in queue" :key="`queued-${queuedIndex}`" class="queued-banner">
+      <span class="material-icons queued-icon">schedule</span>
+      <span class="queued-text">After this response: {{ queued.text || 'Picture' }}</span>
+      <button
+        class="queued-cancel" title="Remove from the queue" aria-label="Remove from the queue"
+        @click="queue = queue.filter(entry => entry !== queued)"
+      >
+        <span class="material-icons">close</span>
+      </button>
+    </div>
+
+    <div
+      class="chat-input" :class="{ dropping }"
+      @paste="pasteOrDrop" @drop="pasteOrDrop" @dragover.prevent="dropping = !contextQAMode" @dragleave="dropping = false"
+    >
+      <div
+        v-if="usageTotalTokens > 0"
+        class="usage-chip"
+        :class="{ warn: usagePercent >= 80 }"
+        :title="`Last turn used ${usageTotalTokens.toLocaleString()} of ${contextWindowSize.toLocaleString()} tokens`"
+      >
+        <span class="usage-chip-bar">
+          <span class="usage-chip-bar-fill" :style="{ width: usagePercent + '%' }"></span>
+        </span>
+        <span class="usage-chip-label">
+          {{ usageTotalTokens.toLocaleString() }} / {{ contextWindowSize.toLocaleString() }} tok ({{ usagePercent }}%)
+          <span v-if="usagePercent >= 80"> — context near limit</span>
+        </span>
+      </div>
       <!-- Context Q&A answer card (suggestions + custom input in one area) -->
       <div v-if="contextQAMode" class="context-answer-card">
         <div v-if="contextQASuggestions.length > 0" class="context-suggestions">
@@ -2066,7 +1673,7 @@ defineExpose({ insertText, startContextQA, exitContextQA, contextQAMode });
             v-for="(suggestion, i) in contextQASuggestions"
             :key="i"
             class="suggestion-chip"
-            :disabled="isLoading"
+            :disabled="contextBusy"
             @click="selectContextSuggestion(suggestion)"
             :title="suggestion"
           >{{ suggestion }}</button>
@@ -2078,41 +1685,67 @@ defineExpose({ insertText, startContextQA, exitContextQA, contextQAMode });
             @keypress="handleKeyPress"
             @input="autoResizeTextarea"
             placeholder="Type your own answer..."
+            aria-label="Your answer"
             rows="2"
           />
-          <button @click="skipContextQuestion" :disabled="isLoading" class="skip-btn" title="Skip this question">
+          <button @click="skipContextQuestion" :disabled="contextBusy" class="skip-btn" title="Skip this question">
             <span class="material-icons">skip_next</span>
           </button>
-          <button @click="sendMessage" :disabled="!inputMessage.trim() || isLoading" class="send-btn" title="Send answer">
+          <button @click="sendMessage" :disabled="!inputMessage.trim() || contextBusy" class="send-btn" title="Send answer">
             <span class="material-icons">send</span>
+          </button>
+          <button @click="cancelContextQA" class="skip-btn" title="Stop building the project context">
+            <span class="material-icons">close</span>
           </button>
         </div>
       </div>
+      <div v-if="inputImages.length && !contextQAMode" class="pictures added">
+        <span v-for="(image, imageIndex) in inputImages" :key="imageIndex">
+          <img :src="image" :alt="`Picture ${imageIndex + 1}`">
+          <button
+            :aria-label="`Remove picture ${imageIndex + 1}`" title="Remove"
+            @click="inputImages = inputImages.filter((_, other) => other !== imageIndex)"
+          >×</button>
+        </span>
+      </div>
+      <p v-if="imageProblem" class="picture-problem" role="alert">{{ imageProblem }}</p>
       <!-- Normal chat input -->
-      <div v-else class="input-row">
+      <div v-if="!contextQAMode" class="input-row">
         <textarea
           ref="chatInputRef"
           v-model="inputMessage"
           @keypress="handleKeyPress"
           @input="autoResizeTextarea"
-          :placeholder="isLoading ? 'Enter to queue · Ctrl+Enter to steer' : 'Type your message here... (Press Enter to send)'"
+          :placeholder="isStreaming ? 'Add something. The assistant gets it with its next step' : 'Type your message here... (Press Enter to send)'"
+          aria-label="Message"
           rows="2"
         />
-        <div v-if="!isLoading" class="send-actions">
-          <button @click="sendMessage" :disabled="!inputMessage.trim()" class="send-btn" title="Send message">
+        <div v-if="!isStreaming" class="send-actions">
+          <button @click="sendMessage" :disabled="inputEmpty || isLoading" class="send-btn" title="Send message">
             <span class="material-icons">send</span>
           </button>
         </div>
-        <div v-else class="send-actions">
-          <button @click="steerMessage()" :disabled="!inputMessage.trim()" class="send-btn steer-btn" title="Steer: interrupt and redirect the model (Ctrl+Enter)">
-            <span class="material-icons">alt_route</span>
+        <div v-else class="send-actions two">
+          <button @click="stopStreaming" class="send-btn stop-btn" title="Stop generating (keeps the partial reply)">
+            <span class="material-icons">stop</span>
           </button>
-          <button @click="queueMessage()" :disabled="!inputMessage.trim()" class="send-btn queue-btn" title="Queue: send after current response finishes (Enter)">
-            <span class="material-icons">queue</span>
+          <button @click="addToReply" :disabled="inputEmpty" class="send-btn" title="Add to this response (Enter)" aria-label="Add to this response">
+            <span class="material-icons">subdirectory_arrow_right</span>
+          </button>
+          <button @click="queueMessage" :disabled="inputEmpty" class="send-btn queue-btn" title="Send after this response" aria-label="Send after this response">
+            <span class="material-icons">schedule_send</span>
+          </button>
+          <button @click="steerMessage" :disabled="!inputMessage.trim()" class="send-btn steer-btn" title="Stop this response and go on with the message (Ctrl+Enter)" aria-label="Stop and go on with the message">
+            <span class="material-icons">alt_route</span>
           </button>
         </div>
       </div>
       <div class="input-toolbar">
+        <input ref="fileInput" type="file" accept="image/*" multiple hidden @change="pickPictures">
+        <button class="raw-mode-btn" title="Add a picture. You can also paste one." :disabled="contextQAMode" @click="fileInput?.click()">
+          <span class="material-icons">image</span>
+          <span class="raw-label">Picture</span>
+        </button>
         <button
           class="raw-mode-btn"
           :class="{ active: rawMode }"
@@ -2122,6 +1755,46 @@ defineExpose({ insertText, startContextQA, exitContextQA, contextQAMode });
           <span class="material-icons">{{ rawMode ? 'code_off' : 'code' }}</span>
           <span class="raw-label">Raw</span>
         </button>
+        <button
+          v-if="editsAllowed"
+          class="raw-mode-btn active"
+          title="The assistant edits this project without asking. Click to be asked again."
+          @click="stopAllowingEdits"
+        >
+          <span class="material-icons">edit</span>
+          <span class="raw-label">Edits allowed</span>
+          <span class="material-icons">close</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- "Show context sent" modal -->
+    <div v-if="showContextSentModal" class="modal-overlay" @click.self="showContextSentModal = false">
+      <div class="modal-card context-sent-modal">
+        <div class="modal-header">
+          <span class="material-icons">insights</span>
+          <h3>Context that would be sent</h3>
+          <button class="icon-btn" @click="showContextSentModal = false" title="Close" aria-label="Close">
+            <span class="material-icons">close</span>
+          </button>
+        </div>
+        <div class="modal-body">
+          <p v-if="contextSentLoading" class="muted">Building context…</p>
+          <template v-else>
+            <p class="muted">Provider: {{ contextSentProvider }} / {{ contextSentModel }}</p>
+            <h4>System prompt ({{ contextSentSystemPrompt.length }} chars)</h4>
+            <pre class="context-sent-block">{{ contextSentSystemPrompt || '(empty)' }}</pre>
+            <h4>Conversation messages ({{ contextSentMessages.length }})</h4>
+            <ul class="context-sent-msg-list">
+              <li v-for="(m, mi) in contextSentMessages" :key="mi" class="context-sent-msg">
+                <strong>{{ m.role }}</strong>
+                <pre>{{ m.content || '(no content)' }}</pre>
+              </li>
+            </ul>
+            <h4>Tools available ({{ contextSentToolNames.length }})</h4>
+            <p class="context-sent-tools">{{ contextSentToolNames.join(', ') || '(none)' }}</p>
+          </template>
+        </div>
       </div>
     </div>
   </div>
@@ -2383,6 +2056,12 @@ defineExpose({ insertText, startContextQA, exitContextQA, contextQAMode });
   color: var(--text-primary);
   border: 1px solid var(--border-color);
   border-bottom-left-radius: var(--radius-sm);
+}
+
+.message-selection {
+  margin-top: 0.25rem;
+  font-size: 0.75rem;
+  opacity: 0.8;
 }
 
 .message-text {
@@ -2870,12 +2549,107 @@ button:disabled {
   gap: 0.375rem;
 }
 
+.send-actions.two {
+  display: grid;
+  grid-template-columns: auto auto;
+  align-content: start;
+}
+
+.input-row textarea {
+  align-self: flex-start; /* or its height would follow the buttons */
+}
+
 .steer-btn {
   background: linear-gradient(135deg, #e67e22 0%, #d35400 100%);
 }
 
 .queue-btn {
   background: linear-gradient(135deg, #27ae60 0%, #1e8449 100%);
+}
+
+.added-text,
+.added-note {
+  margin: 0.5rem 0;
+  color: var(--text-secondary);
+  font-size: 0.875rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.added-text {
+  padding-left: 0.625rem;
+  border-left: 3px solid var(--accent-color);
+  color: var(--text-primary);
+}
+
+.message-text :deep(.name) {
+  padding: 0;
+  border: 0;
+  border-bottom: 1px dotted currentcolor;
+  background: none;
+  color: var(--accent-color);
+  font: inherit;
+  cursor: pointer;
+}
+
+.message-text :deep(.name:hover) {
+  border-bottom-style: solid;
+}
+
+.message-text :deep(.name:focus-visible) {
+  outline: 2px solid var(--accent-color);
+  outline-offset: 2px;
+}
+
+.pictures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 0.375rem;
+}
+
+.pictures img {
+  display: block;
+  max-width: 14rem;
+  max-height: 10rem;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+}
+
+.pictures.added span {
+  position: relative;
+}
+
+.pictures.added img {
+  width: 3.5rem;
+  height: 3.5rem;
+  object-fit: cover;
+}
+
+.pictures.added button {
+  position: absolute;
+  top: -0.375rem;
+  right: -0.375rem;
+  width: 1.25rem;
+  height: 1.25rem;
+  padding: 0;
+  border: 1px solid var(--border-color);
+  border-radius: 50%;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.picture-problem {
+  margin: 0 0 0.375rem;
+  color: #c4522b;
+  font-size: 0.8125rem;
+}
+
+.chat-input.dropping {
+  outline: 2px dashed var(--accent-color);
+  outline-offset: -4px;
 }
 
 .queued-banner {
@@ -3729,4 +3503,264 @@ code {
   color: var(--accent-color);
   background-color: rgba(88, 101, 242, 0.05);
 }
+
+/* === Onboarding inline card (P1.6) === */
+.onboarding-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 1rem;
+  align-items: stretch;
+  max-width: 320px;
+  margin-left: auto;
+  margin-right: auto;
+}
+.onboarding-btn {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  justify-content: flex-start;
+  padding: 0.5rem 0.75rem;
+}
+
+/* === Per-message badges + log link (P1.9 / P1.11) === */
+.model-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.7rem;
+  padding: 0.1rem 0.4rem;
+  border-radius: 999px;
+  background-color: var(--bg-tertiary, rgba(127, 127, 127, 0.15));
+  color: var(--text-secondary, inherit);
+  border: 1px solid var(--border-color, transparent);
+  white-space: nowrap;
+}
+.secondary-model-summary {
+  opacity: 0.85;
+}
+.secondary-label {
+  font-size: 0.65rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  margin-right: 0.25rem;
+  opacity: 0.7;
+}
+.log-link {
+  background: none;
+  border: none;
+  color: var(--text-secondary, inherit);
+  cursor: pointer;
+  font-size: 0.75rem;
+  padding: 0 0.25rem;
+}
+.log-link:hover {
+  color: var(--accent-color);
+}
+
+/* === Streaming stub (P1.19) === */
+.streaming-stub {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 0;
+  font-size: 0.85rem;
+  color: var(--text-secondary, inherit);
+}
+.streaming-stub .tool-activity-label.muted {
+  opacity: 0.6;
+  font-style: italic;
+}
+
+/* === Tool history strip (P1.13) === */
+
+/* === Inline error card (P1.12) === */
+.error-card {
+  border: 1px solid var(--error-color, #d33);
+  border-radius: 6px;
+  padding: 0.75rem;
+  margin: 0.5rem 0;
+  background-color: rgba(220, 50, 50, 0.05);
+}
+.error-card-header {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-weight: 600;
+  color: var(--error-color, #d33);
+}
+.error-card-icon {
+  font-size: 1.2rem;
+}
+.error-card-meta {
+  font-size: 0.75rem;
+  opacity: 0.7;
+  margin: 0.25rem 0;
+}
+.error-card-body {
+  margin: 0.5rem 0;
+  font-size: 0.9rem;
+}
+.error-card-actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-top: 0.5rem;
+}
+
+/* === Usage / context-budget chip (P1.15) === */
+.usage-chip {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0.5rem;
+  font-size: 0.7rem;
+  color: var(--text-secondary, inherit);
+  border-top: 1px solid var(--border-color, rgba(127, 127, 127, 0.15));
+}
+.usage-chip.warn {
+  color: #c0822f;
+}
+.usage-chip-bar {
+  flex: 0 0 80px;
+  height: 4px;
+  background-color: var(--bg-tertiary, rgba(127, 127, 127, 0.2));
+  border-radius: 2px;
+  overflow: hidden;
+}
+.usage-chip-bar-fill {
+  display: block;
+  height: 100%;
+  background-color: var(--accent-color, #5865f2);
+  transition: width 200ms ease;
+}
+.usage-chip.warn .usage-chip-bar-fill {
+  background-color: #c0822f;
+}
+.usage-chip-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* === Show context sent modal (P1.16) === */
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+}
+.modal-card {
+  background-color: var(--bg-primary, #fff);
+  border-radius: 8px;
+  max-width: 720px;
+  width: 90%;
+  max-height: 80vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
+}
+.context-sent-modal {
+  font-size: 0.85rem;
+}
+.context-sent-modal .modal-header {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.75rem 1rem;
+  border-bottom: 1px solid var(--border-color, rgba(127, 127, 127, 0.15));
+}
+.context-sent-modal .modal-header h3 {
+  margin: 0;
+  flex: 1;
+  font-size: 1rem;
+}
+.context-sent-modal .modal-body {
+  padding: 0.75rem 1rem;
+  overflow-y: auto;
+}
+.context-sent-modal h4 {
+  margin: 0.75rem 0 0.25rem;
+  font-size: 0.85rem;
+}
+.context-sent-block {
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  background-color: var(--bg-secondary, rgba(127, 127, 127, 0.05));
+  padding: 0.5rem;
+  border-radius: 4px;
+  max-height: 240px;
+  overflow-y: auto;
+  font-size: 0.75rem;
+}
+.context-sent-msg-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.context-sent-msg {
+  border: 1px solid var(--border-color, rgba(127, 127, 127, 0.15));
+  border-radius: 4px;
+  padding: 0.4rem;
+  margin-bottom: 0.4rem;
+}
+.context-sent-msg pre {
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  margin: 0.25rem 0 0;
+  font-size: 0.75rem;
+}
+.context-sent-tools {
+  font-family: monospace;
+  font-size: 0.75rem;
+  background-color: var(--bg-secondary, rgba(127, 127, 127, 0.05));
+  padding: 0.5rem;
+  border-radius: 4px;
+}
+.muted {
+  opacity: 0.7;
+  font-style: italic;
+}
+
+/* ---- Added: stop button, notices, notes, sessions ---- */
+.stop-btn {
+  background: #ef4444 !important;
+}
+.notice-banner {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0 1rem 0.5rem;
+  padding: 0.4rem 0.75rem;
+  border-radius: var(--radius-sm);
+  font-size: 0.8125rem;
+}
+.notice-banner .material-icons { font-size: 1rem; }
+.notice-text { flex: 1; }
+.notice-close { background: none; border: none; cursor: pointer; color: inherit; display: flex; }
+.notice-error { background: rgba(220, 38, 38, 0.08); border: 1px solid rgba(220, 38, 38, 0.25); color: #ef4444; }
+.notice-warning { background: rgba(251, 188, 4, 0.08); border: 1px solid rgba(251, 188, 4, 0.3); color: #f9a825; }
+.notice-info { background: rgba(88, 101, 242, 0.08); border: 1px solid rgba(88, 101, 242, 0.25); color: var(--accent-color); }
+.cancelled-badge {
+  font-size: 0.6875rem;
+  padding: 0 0.375rem;
+  border-radius: 999px;
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+}
+.message-note .message-content { opacity: 0.92; }
+.session-title {
+  font-size: 0.8125rem;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 360px;
+}
+.session-current { border-color: var(--accent-color); }
+.settings-hint { font-size: 0.75rem; color: var(--text-secondary); margin: 0 0 0.5rem 0; }
 </style>

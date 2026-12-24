@@ -1,0 +1,227 @@
+"""What each tool may do, and when the user is asked first.
+
+Every tool is listed here as reading, writing or deleting.  From that follow:
+
+* reads run straight away;
+* writes need the user's approval, unless the user allowed edits for the chat;
+* deletes, and writes that replace something, always need approval;
+* writes are refused outside the open project and the user's own libraries.
+
+The MCP server publishes the same facts as tool annotations, so other
+assistants that connect to it can ask in the same way.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+
+from .datasheet_sites import address_of, is_known, site_of
+from .kicad.drafts import Draft, drafts
+from .kicad.session import KiCadError
+
+
+class Access(str, Enum):
+    READ = "read"
+    WRITE = "write"
+    DELETE = "delete"
+
+
+@dataclass(frozen=True)
+class ToolRule:
+    """Rule for one tool.
+
+    Attributes:
+        access:  The most the tool can do.
+        summary: What it does, for the approval card.  ``{name}`` fields are
+                 filled from the arguments.
+        paths:   Arguments that name what is written.
+        new_place: The tool makes something new outside the open project, so
+                 the project limit does not apply and the user is always asked.
+    """
+
+    access: Access
+    summary: str = ""
+    paths: Tuple[str, ...] = ("path",)
+    new_place: bool = False
+
+
+def _read(*names: str) -> Dict[str, ToolRule]:
+    return {name: ToolRule(Access.READ, paths=()) for name in names}
+
+
+def _write(summary: str, *paths: str) -> ToolRule:
+    return ToolRule(Access.WRITE, summary, paths or ("path",))
+
+
+def _delete(summary: str, *paths: str) -> ToolRule:
+    return ToolRule(Access.DELETE, summary, paths or ("path",))
+
+
+RULES: Dict[str, ToolRule] = {
+    **_read(
+        "schematic_open", "schematic_list_symbols", "schematic_get_symbol", "schematic_get_nets",
+        "schematic_find_pins", "schematic_get_power_pins", "schematic_search", "schematic_query",
+        "schematic_lint", "schematic_run_erc",
+        "symbol_lib_open", "symbol_lib_get_symbol", "symbol_lib_list_libraries",
+        "footprint_open", "footprint_get_details", "footprint_list_libraries",
+        "pcb_open", "pcb_get_layer_stackup", "pcb_list_nets", "pcb_list_footprints",
+        "pcb_get_footprint", "pcb_list_tracks", "pcb_list_vias", "pcb_run_drc",
+        "kicad_status", "kicad_get_project_info", "kicad_draft", "kicad_show", "kicad_picture",
+        "project_get_context", "project_read_memory",
+        "library_search", "part_lookup", "web_search", "block_list", "block_draft",
+        "design_check", "design_power_tree", "design_pinout", "design_bom", "design_compare",
+        "order_check", "simulate_circuit", "datasheet_read", "calculate",
+    ),
+    # Schematics and boards.  What a draft does is only known from the draft
+    # itself, see _review_draft.
+    "kicad_place": _delete("Place the draft {draft_id}", "draft_id"),
+    "kicad_undo": _write("Take back the draft {draft_id}", "draft_id"),
+    # Symbol libraries
+    "symbol_lib_create_symbol": _write("Create the symbol {name}"),
+    "symbol_lib_modify_symbol": _write("Change the symbol {name}"),
+    "symbol_lib_add_pin": _write("Add pin {pin_number} {pin_name} to the symbol {symbol_name}"),
+    "symbol_lib_bulk_update": _write("Change every symbol in the library"),
+    "symbol_lib_delete_symbol": _delete("Delete the symbol {name}"),
+    # Footprints
+    "footprint_create": _write("Create the footprint {name}"),
+    "footprint_modify": _write("Change the footprint"),
+    "footprint_add_pad": _write("Add pad {number} to the footprint"),
+    "footprint_renumber_pads": _write("Renumber all pads of the footprint from {start}"),
+    "footprint_remove_pad": _delete("Remove pad {number} from the footprint"),
+    # Project
+    "project_create": ToolRule(
+        Access.WRITE, "Create the project {name} in {directory}", ("directory",), new_place=True
+    ),
+    "order_files": _write("Make the files to order the board"),
+    "block_save": _write("Keep the circuit block {block}", "project_path"),
+    "project_write_memory": _write("Replace the project notes (KIASSIST.md)", "project_path"),
+    "project_requirement": _write("Change the requirements: {action} {text}{requirement_id}", "project_path"),
+    "part_import": _write(
+        "Import {mpn}{lcsc}{spn} into your libraries", "target_sym_lib", "target_fp_lib_dir"
+    ),
+}
+
+#: A tool nobody classified may do anything, so it is treated as the worst case.
+_UNKNOWN = ToolRule(Access.DELETE, "Run {_tool}", ("path", "file_path", "project_path", "directory"))
+
+
+class _Blank(dict):
+    def __missing__(self, key: str) -> str:
+        return ""
+
+
+@dataclass(frozen=True)
+class CallReview:
+    """What one tool call would do."""
+
+    name: str
+    access: Access
+    summary: str
+    paths: Tuple[str, ...]
+    new_place: bool = False
+    #: The draft that would be placed.
+    draft: Optional[Draft] = None
+    #: For the user to decide each time, whatever they allowed before.
+    each_time: bool = False
+
+    @property
+    def always_ask(self) -> bool:
+        """True when "allow edits for this chat" does not cover the call."""
+        return self.access is Access.DELETE or self.new_place or self.each_time
+
+
+def review(name: str, arguments: Mapping[str, Any]) -> CallReview:
+    """Work out what calling *name* with *arguments* would do."""
+    if name in ("kicad_place", "kicad_undo"):
+        return _review_draft(name, str(arguments.get("draft_id", "")))
+    if name == "datasheet_read" and arguments.get("unknown_site") and (address := address_of(arguments.get("source"))):
+        if not is_known(address):
+            summary = f"Load a datasheet from {site_of(address)}, which is no maker or distributor KiAssist knows: {address}"
+            return CallReview(name, Access.READ, summary, (), each_time=True)
+    rule = RULES.get(name, _UNKNOWN)
+    paths = tuple(
+        str(arguments[key]) for key in rule.paths
+        if isinstance(arguments.get(key), str) and arguments[key]
+    )
+    access = rule.access
+    if name == "part_import" and not paths:
+        access = Access.READ  # without a target it only looks the part up
+    if name == "project_requirement" and arguments.get("action") == "list":
+        access = Access.READ
+    if access is Access.WRITE and arguments.get("overwrite") is True:
+        access = Access.DELETE  # replaces what is there
+    # What stands in the way of an order is for the user to accept.
+    accepted = arguments.get("accepted") if name == "order_files" else None
+
+    shown = dict(arguments)
+    if isinstance(shown.get("block"), Mapping):
+        shown["block"] = shown["block"].get("name", "")
+    fields = _Blank({key: _short(value) for key, value in shown.items()}, _tool=name)
+    summary = " ".join(rule.summary.format_map(fields).replace("()", "").split())
+    if isinstance(accepted, dict):
+        summary += "".join(f"; although {id_}: {_short(reason)}" for id_, reason in accepted.items())
+    return CallReview(name, access, summary or name, paths, rule.new_place, each_time=bool(accepted))
+
+
+def _review_draft(name: str, draft_id: str) -> CallReview:
+    try:
+        draft = drafts.get(draft_id)
+    except KiCadError:
+        # Without a draft the tool does nothing but say so.
+        return CallReview(name, Access.READ, f"Look for the draft {draft_id}", ())
+    paths = (str(draft.design.root),)
+    if name == "kicad_undo":
+        return CallReview(name, Access.WRITE, f"Take back: {draft.summary}", paths)
+    access = Access.DELETE if draft.removes_parts else Access.WRITE
+    return CallReview(name, access, draft.summary, paths, draft=draft)
+
+
+def _short(value: Any) -> str:
+    text = f"{value:g}" if isinstance(value, float) else str(value)
+    return text if len(text) <= 60 else text[:57] + "\u2026"
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def path_problem(call: CallReview, roots: Iterable[Path]) -> Optional[str]:
+    """Return why *call* may not write where it wants to, or ``None``.
+
+    Paths are resolved first, so links and ``..`` cannot lead out of a root.
+    """
+    if call.access is Access.READ or call.new_place:
+        return None
+    resolved_roots: List[Path] = [Path(root).resolve() for root in roots]
+    if not resolved_roots:
+        return (
+            "No project is open, so nothing can be changed. "
+            "Ask the user to open or create a project first."
+        )
+    for raw in call.paths:
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            return f"{raw!r} is not an absolute path. Use the full path of the file."
+        if not any(_is_within(path.resolve(), root) for root in resolved_roots):
+            return (
+                f"{raw} is outside the open project, so it was not changed. "
+                f"Files can be changed in: {', '.join(str(r) for r in resolved_roots)}"
+            )
+    return None
+
+
+def annotations(name: str) -> Dict[str, bool]:
+    """Return the MCP tool annotations for *name*.
+
+    Raises:
+        KeyError: When the tool has no rule.  Every tool must have one.
+    """
+    rule = RULES[name]
+    return {
+        "readOnlyHint": rule.access is Access.READ,
+        "destructiveHint": rule.access is Access.DELETE,
+        "openWorldHint": name in ("web_search", "part_lookup", "part_import", "datasheet_read", "design_bom", "order_check"),
+    }

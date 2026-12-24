@@ -1,0 +1,33 @@
+{
+  "name": "kiassist",
+  "displayName": "KiAssist",
+  "description": "Reads and edits KiCad 11 schematics, boards and libraries. Every change is drafted and checked on a copy first, and lands in the open KiCad as one undo step.",
+  "author": {
+    "name": "KiAssist Contributors",
+    "url": "https://github.com/mylonics/KiAssist"
+  },
+  "homepage": "https://github.com/mylonics/KiAssist",
+  "repository": "https://github.com/mylonics/KiAssist",
+  "license": "Apache-2.0",
+  "keywords": [
+    "kicad",
+    "pcb",
+    "schematic",
+    "electronics",
+    "eda"
+  ],
+  "skills": [
+    "./public/agents/skills/"
+  ],
+  "mcpServers": {
+    "kiassist": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--no-project",
+        "--script",
+        "${CLAUDE_PLUGIN_ROOT}/plugin/server.py"
+      ]
+    }
+  }
+}

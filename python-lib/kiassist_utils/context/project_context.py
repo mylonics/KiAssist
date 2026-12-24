@@ -24,6 +24,10 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from ..kicad.design import current_file
+from ..kicad.editor import read_nets
+from ..kicad.session import KiCadError
+
 logger = logging.getLogger(__name__)
 
 # Maximum characters for raw context text.  Gemma 4 supports 32 768 tokens;
@@ -108,6 +112,13 @@ def get_raw_context(project_path: str | Path) -> str:
             logger.debug("Failed to parse main schematic hierarchy: %s", exc)
             lines.append(f"\n*(Error parsing hierarchy: {exc})*")
 
+        # KiCad knows the nets across all sheets; the file reader only guesses.
+        try:
+            if (nets := read_nets(str(main_schematic))) is not None:
+                all_nets = nets
+        except KiCadError as exc:
+            logger.debug("KiCad could not list the nets: %s", exc)
+
         # Identify unreferenced sheets
         for sf in all_schematics:
             if sf.resolve() not in referenced_sheets:
@@ -121,7 +132,7 @@ def get_raw_context(project_path: str | Path) -> str:
                 # Still parse them for components
                 try:
                     from ..kicad_parser.schematic import Schematic
-                    sch = Schematic.load(uf)
+                    sch = Schematic.load(current_file(uf))
                     if sch.symbols:
                         lines.append(f"  ({len(sch.symbols)} symbol(s))")
                 except Exception:
@@ -165,13 +176,13 @@ def get_raw_context(project_path: str | Path) -> str:
     for board_path in all_boards:
         try:
             from ..kicad_parser.pcb import PCBBoard
-            board = PCBBoard.load(board_path)
+            board = PCBBoard.load(current_file(board_path))
             lines.append(f"\n## PCB Board: `{board_path.relative_to(project_dir)}`")
             lines.append(f"- Footprints: {len(board.footprints)}")
             lines.append(f"- Nets: {len(board.nets)}")
             lines.append(f"- Tracks: {len(board.tracks)}")
             lines.append(f"- Vias: {len(board.vias)}")
-            stackup = board.get_layer_stackup()
+            stackup = board.layers
             if stackup:
                 lines.append(f"- Layer stackup: {len(stackup)} layers")
                 for layer in stackup[:8]:
@@ -753,7 +764,7 @@ def _collect_hierarchy(
     rel_path = schematic_path.relative_to(project_dir)
 
     try:
-        sch = Schematic.load(schematic_path)
+        sch = Schematic.load(current_file(schematic_path))
     except Exception as exc:
         lines.append(f"{indent}- `{rel_path}` *(parse error: {exc})*")
         return
@@ -794,16 +805,7 @@ def _collect_hierarchy(
 
     # Recurse into sub-sheets
     for sheet in sch.sheets:
-        sheet_filename = None
-        for prop in sheet.properties:
-            if prop.key.lower() in ("sheetfile", "sheet file"):
-                sheet_filename = prop.value
-                break
-            # Also check "Sheetfile" (KiCad 8+ capitalisation)
-            if prop.key == "Sheetfile":
-                sheet_filename = prop.value
-                break
-
+        sheet_filename = sheet.file
         if not sheet_filename:
             continue
 

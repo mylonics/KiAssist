@@ -1,0 +1,148 @@
+"""ERC and DRC on a design that is open through the API."""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import Any, Dict, FrozenSet, List, Tuple
+
+from ..cancellation import Cancelled, is_cancelled
+from .changeset import Snapshot, is_schematic, sheet_key
+from .geometry import mm, symbol_pins
+from .session import KiCadError
+
+_TIMEOUT_S = 180.0
+
+
+@dataclass(frozen=True)
+class Issue:
+    """One finding of ERC or DRC."""
+
+    severity: str  #: ``"error"`` or ``"warning"``
+    message: str
+    items: Tuple[str, ...]  #: what it is about, for example ``"R5 pin 1"``
+    ids: Tuple[str, ...]
+    x: float
+    y: float
+    sheet: str = ""
+    #: The same for the same finding in a later run.
+    key: Tuple[int, FrozenSet[str]] = (0, frozenset())
+
+    def __str__(self) -> str:
+        about = f": {', '.join(self.items)}" if self.items else ""
+        return f"{self.message}{about}"
+
+    def to_dict(self) -> Dict[str, Any]:
+        found = {"severity": self.severity, "message": self.message, "items": list(self.items), "ids": list(self.ids), "x": self.x, "y": self.y}
+        if self.sheet:
+            found["sheet"] = self.sheet
+        return found
+
+
+def _run_task(client: Any, start: Any, result_request: Any, result_type: Any) -> Any:
+    from kipy.proto.common import tasks_pb2
+
+    token = client.send(start, tasks_pb2.StartTaskResponse).token
+    status = tasks_pb2.GetTaskStatus()
+    status.token.CopyFrom(token)
+    deadline = time.monotonic() + _TIMEOUT_S
+    while (answer := client.send(status, tasks_pb2.TaskStatusResponse)).state == tasks_pb2.TS_RUNNING:
+        if is_cancelled():
+            raise Cancelled("Stopped by the user.")
+        if time.monotonic() > deadline:
+            raise KiCadError("KiCad's check took too long.")
+        time.sleep(0.03)
+    if answer.state != tasks_pb2.TS_COMPLETED:
+        raise KiCadError(f"KiCad could not finish the check: {answer.error_message}")
+    result_request.token.CopyFrom(token)
+    return client.send(result_request, result_type)
+
+
+def item_names(snapshot: Snapshot) -> Dict[str, str]:
+    """Return a readable name for every item and pin, by id."""
+    names: Dict[str, str] = {}
+    for item in snapshot.values():
+        wrapper, kind = item.wrapper, item.kind
+        if kind == "SchematicSymbolInstance":
+            if wrapper.reference.startswith("#"):
+                # A power symbol: its reference means nothing to anyone.
+                names[item.id] = f"{wrapper.value} symbol"
+                names.update((pin.id, names[item.id]) for pin in symbol_pins(wrapper))
+                continue
+            names[item.id] = wrapper.reference
+            for pin in symbol_pins(wrapper):
+                shown = f" ({pin.name})" if pin.name and pin.name not in ("~", pin.number) else ""
+                names[pin.id] = f"{wrapper.reference} pin {pin.number}{shown}"
+        elif kind == "FootprintInstance":
+            reference = wrapper.reference_field.text.value
+            names[item.id] = reference
+            for pad in wrapper.definition.pads:
+                names[pad.id.value] = f"{reference} pad {pad.number}"
+        elif kind.endswith("Label"):
+            names[item.id] = f"label {wrapper.text.value}"
+        elif kind in ("Track", "ArcTrack", "Via", "Zone") and getattr(wrapper, "net", None):
+            names[item.id] = f"{kind.replace('ArcTrack', 'Track').lower()} on {wrapper.net.name or 'no net'}"
+        else:
+            names[item.id] = {"SchematicLine": "wire", "NoConnectMarker": "no-connect mark", "SheetSymbol": "sheet"}.get(kind, kind.lower())
+    return names
+
+
+def run_checks(document: Any, snapshot: Snapshot) -> List[Issue]:
+    """Run ERC on a schematic or DRC on a board.
+
+    Findings the user excluded are left out.  A board is checked without
+    comparing it with its schematic.
+    """
+    from kipy.proto.common.types import RuleSeverity
+
+    if is_schematic(document):
+        from kipy.proto.schematic import schematic_tasks_pb2 as tasks
+
+        start = tasks.StartErcTask()
+        start.document.CopyFrom(document.document)
+        found = _run_task(document.client, start, tasks.GetErcTaskResult(), tasks.ErcTaskResult)
+        sheets = {sheet_key(sheet): sheet.path.path_human_readable for sheet in document.iter_sheets()}
+    else:
+        from kipy.proto.board import board_tasks_pb2 as tasks
+
+        start = tasks.StartDrcTask()
+        start.board.CopyFrom(document.document)
+        found = _run_task(document.client, start, tasks.GetDrcTaskResult(), tasks.DrcTaskResult)
+        sheets = {}
+
+    def stays(item: str, place: str) -> str:
+        """Return something that still stands for *item* after an edit."""
+        # A pad gets a new id with every change of its part, a teardrop always.
+        if " pad " in names.get(item, ""):
+            return names[item]
+        return item if item in names else place
+
+    severities = {RuleSeverity.RS_ERROR: "error", RuleSeverity.RS_WARNING: "warning"}
+    names = item_names(snapshot)
+    issues = []
+    for marker in found.violations:
+        if marker.excluded or marker.severity not in severities:
+            continue
+        ids = tuple(item.value for item in marker.items)
+        sheet = ""
+        if sheets:
+            for name in ("sheet_specific_path", "main_item_sheet_path"):
+                if marker.HasField(name):
+                    sheet = sheets.get("/".join(part.value for part in getattr(marker, name).path), "")
+                    break
+        issues.append(Issue(
+            severity=severities[marker.severity], message=marker.description,
+            items=tuple(dict.fromkeys(names[i] for i in ids if i in names)), ids=ids,
+            x=mm(marker.position.x_nm), y=mm(marker.position.y_nm), sheet=sheet,
+            key=(marker.error_type, frozenset(
+                stays(i, f"{marker.position.x_nm},{marker.position.y_nm}") for i in ids
+            )),
+        ))
+    issues.sort(key=lambda issue: (issue.severity != "error", issue.sheet, issue.message))
+    return issues
+
+
+def new_and_fixed(before: List[Issue], after: List[Issue]) -> Tuple[List[Issue], List[Issue]]:
+    """Return the issues that an edit added, and those it solved."""
+    old, new = {i.key for i in before}, {i.key for i in after}
+    return [i for i in after if i.key not in old], [i for i in before if i.key not in new]

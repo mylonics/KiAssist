@@ -67,6 +67,9 @@ from enum import Enum
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from ..config_store import project_store
+from ..kicad.design import current_file
+
 logger = logging.getLogger(__name__)
 
 
@@ -439,7 +442,7 @@ class RequirementsManager:
         Args:
             req: The :class:`ProjectRequirements` to persist.
         """
-        self._state_dir.mkdir(parents=True, exist_ok=True)
+        project_store(self._project_dir)
         req.updated_at = datetime.now(timezone.utc).isoformat()
         tmp_path = self._state_path.with_suffix(".json.tmp")
         tmp_path.write_text(
@@ -639,7 +642,7 @@ class RequirementsManager:
 
         for sch_path in sorted(self._project_dir.rglob("*.kicad_sch")):
             try:
-                sch = Schematic.load(sch_path)
+                sch = Schematic.load(current_file(sch_path))
                 for sym in sch.symbols:
                     ref = sym.reference
                     if not ref or ref.endswith("?"):

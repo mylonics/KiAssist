@@ -2,10 +2,20 @@
 import { ref, onMounted } from 'vue';
 import { useAppSettings, type FieldDefault, FIELD_DESCRIPTIONS } from '../composables/useAppSettings';
 import { getApi } from '../composables/useApi';
+import KiCadSetup from './KiCadSetup.vue';
+import ModelSettings from './ModelSettings.vue';
 
 // -----------------------------------------------------------------------
 // Props & Emits
 // -----------------------------------------------------------------------
+
+type SettingsTab = 'models' | 'kicad' | 'fields' | 'libraries' | 'variants';
+
+const props = defineProps<{
+  initialTab?: SettingsTab;
+  /** Provider to show in the Models tab's setup section. */
+  initialProvider?: string;
+}>();
 
 const emit = defineEmits<{
   (e: 'close'): void;
@@ -24,7 +34,7 @@ const {
 // Tabs
 // -----------------------------------------------------------------------
 
-const activeTab = ref<'fields' | 'libraries' | 'variants'>('fields');
+const activeTab = ref<SettingsTab>(props.initialTab ?? 'models');
 
 // -----------------------------------------------------------------------
 // Field defaults (local working copy)
@@ -370,6 +380,20 @@ onMounted(async () => {
       <!-- Tabs -->
       <div class="dialog-tabs">
         <button
+          :class="['dialog-tab', { active: activeTab === 'models' }]"
+          @click="activeTab = 'models'"
+        >
+          <span class="material-icons tab-icon">smart_toy</span>
+          Models &amp; Keys
+        </button>
+        <button
+          :class="['dialog-tab', { active: activeTab === 'kicad' }]"
+          @click="activeTab = 'kicad'"
+        >
+          <span class="material-icons tab-icon">memory</span>
+          KiCad
+        </button>
+        <button
           :class="['dialog-tab', { active: activeTab === 'fields' }]"
           @click="activeTab = 'fields'"
         >
@@ -394,6 +418,11 @@ onMounted(async () => {
 
       <!-- Content -->
       <div class="dialog-body">
+        <!-- ===== Models & Keys Tab ===== -->
+        <ModelSettings v-if="activeTab === 'models'" :initial-provider="initialProvider" />
+
+        <KiCadSetup v-if="activeTab === 'kicad'" />
+
         <!-- ===== Symbol Field Defaults Tab ===== -->
         <div v-if="activeTab === 'fields'" class="tab-content">
           <p class="settings-hint">
@@ -707,7 +736,7 @@ onMounted(async () => {
 }
 
 .settings-dialog {
-  width: 540px;
+  width: 760px;
   max-width: 90vw;
   max-height: 85vh;
   background-color: var(--bg-primary);

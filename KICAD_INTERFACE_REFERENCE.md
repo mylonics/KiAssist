@@ -1,303 +1,162 @@
-# KiAssist — KiCad Interface Reference
+# How KiAssist works with KiCad
 
-This document lists every KiCad-related MCP tool implemented in KiAssist. All 55 tools
-are exposed via the **MCP interface** (FastMCP in `mcp_server.py`) and are callable by any
-MCP-compatible AI client (e.g. Claude Desktop, Cursor) or via `in_process_call()`.
+KiAssist reads KiCad's files itself. It never writes a schematic or board itself: KiCad 11
+does that, either in the open editor or without a window. The code is in
+`python-lib/kiassist_utils/kicad/`, and the tools for the model are in `mcp_server.py`.
 
-The majority of tools work via the **custom S-expression parser** (`kicad_parser/`) —
-reading or writing KiCad files directly on disk with no live KiCad instance needed.
-Tools that require a running KiCad instance are grouped separately in the
-[KiCad IPC Bridge](#4-kicad-ipc-bridge) section below.
+## What needs which KiCad
 
----
+| | Without KiCad 11 | With KiCad 11 |
+|---|---|---|
+| Read schematics, boards and libraries | yes, formats of KiCad 6 to 11 | yes, with changes that are not saved |
+| Nets | what one sheet shows | KiCad's own netlist, across sheets |
+| Edit symbols and footprints | yes | yes, and KiCad has to load the result before it is saved |
+| Edit schematics and boards, new projects | no | yes |
+| ERC and DRC | with `kicad-cli` of KiCad 8 or later | yes |
 
-## 1. Schematic Editor Tools (`.kicad_sch`)
+KiAssist finds KiCad in its usual folders. `KICAD_CLI=/path/to/kicad-cli` picks another one.
+To work in an open editor, **Preferences > Plugins > Enable KiCad API** has to be on. It is off
+after a new installation; `setup.py` turns it on, see [The dock](#the-dock-in-kicad). If a design is open and KiCad does not answer, KiAssist refuses to
+touch its files.
 
-All schematic tools operate via the **custom S-expression parser** (`kicad_parser/schematic.py`).
-Writes use `_safe_save()` (atomic write with `.bak` backup).
+## Edits are drafts
 
-| Tool | Description | Read / Write |
-|---|---|:---:|
-| `schematic_open` | Load a schematic file and return a summary (component count, wire count, sheet count, page size, title) | read |
-| `schematic_list_symbols` | List all placed symbols with reference, value, footprint, lib ID, and position | read |
-| `schematic_get_symbol` | Get detailed info for a specific symbol: properties, pin positions, and net connections | read |
-| `schematic_add_symbol` | Place a symbol from a library at a given position with specified properties; saves the schematic | write |
-| `schematic_remove_symbol` | Remove a symbol by reference designator and save | write |
-| `schematic_modify_symbol` | Update properties (value, footprint, custom fields) on a placed symbol and save | write |
-| `schematic_add_wire` | Add a wire segment between two coordinates and save | write |
-| `schematic_connect_pins` | Auto-route a straight wire between two pin references (e.g. `"R1:1"` → `"U1:VCC"`) and save | write |
-| `schematic_add_label` | Add a net label or global label at a position and save | write |
-| `schematic_get_nets` | List all nets and their connected pins | read |
-| `schematic_find_pins` | Find pins matching a reference designator or pin name pattern | read |
-| `schematic_get_power_pins` | Get all power pins for a specific symbol (useful for decoupling cap placement) | read |
-| `schematic_add_junction` | Add a junction marker at a coordinate and save | write |
-| `schematic_add_no_connect` | Add a no-connect marker at a coordinate and save | write |
-| `schematic_search` | Fuzzy search for symbols across references, values, and properties | read |
+1. **`kicad_draft`** copies the design, with changes that are not saved, into a temporary
+   folder. KiCad opens the copy without a window, makes the changes and runs ERC or DRC.
+   The answer says which pins changed their net, which findings are new and which are gone.
+   A picture with the changes marked is drawn for the user.
+2. **`kicad_place`** puts exactly that into the design, after the user agreed.
+   - The design is open: it changes there as one commit. It is not saved, and one Undo in
+     KiCad takes it back.
+   - The design is closed: its files are replaced, all or none, in the format of KiCad 11.
+   - The design changed since the draft: it is refused, and the model makes a new draft.
+3. **`kicad_undo`** takes a placed draft back, unless the same items were changed since.
 
----
-
-## 2. Symbol Library Tools (`.kicad_sym`)
-
-All symbol library tools operate via the **custom S-expression parser** (`kicad_parser/symbol_lib.py`).
-
-| Tool | Description | Read / Write |
-|---|---|:---:|
-| `symbol_lib_open` | Open a symbol library and list all symbol names | read |
-| `symbol_lib_get_symbol` | Get the full definition of a symbol: pins, graphics, properties | read |
-| `symbol_lib_create_symbol` | Create a new symbol with specified pins, graphics, and properties; saves the library | write |
-| `symbol_lib_modify_symbol` | Modify an existing symbol's properties (description, keywords, datasheet, custom fields) and save | write |
-| `symbol_lib_delete_symbol` | Remove a symbol from a library and save | write |
-| `symbol_lib_add_pin` | Add a pin to an existing symbol and save | write |
-| `symbol_lib_bulk_update` | Apply a property update to every symbol in a library (e.g. add/overwrite a field) and save | write |
-| `symbol_lib_list_libraries` | Discover all available symbol libraries by scanning `sym-lib-table` files (project + global) | read |
-
----
-
-## 3. Footprint Tools (`.kicad_mod`)
-
-All footprint tools operate via the **custom S-expression parser** (`kicad_parser/footprint.py`).
-
-| Tool | Description | Read / Write |
-|---|---|:---:|
-| `footprint_open` | Open a footprint file and return a summary (pad count, layer, description, tags) | read |
-| `footprint_get_details` | Get the full footprint definition: all pads, graphics primitives, 3D models | read |
-| `footprint_create` | Create a new footprint file with specified pads and properties | write |
-| `footprint_modify` | Modify footprint top-level properties (description, tags, attributes) and save | write |
-| `footprint_add_pad` | Add a pad (SMD, through-hole, NPTH, etc.) to an existing footprint and save | write |
-| `footprint_remove_pad` | Remove a pad by pad number and save | write |
-| `footprint_renumber_pads` | Renumber all pads sequentially starting from a given number and save | write |
-| `footprint_list_libraries` | Discover all available footprint libraries by scanning `fp-lib-table` files (project + global) | read |
-
----
-
-## 4. KiCad IPC Bridge
-
-The IPC bridge connects KiAssist to a **live running KiCad instance** via the KiCad IPC API,
-implemented in `kicad_ipc.py` and `ipc_workflow.py` using the `kicad-python` (`kipy`) library.
-This requires KiCad 9+ with the API server enabled (Preferences → Plugins → Enable API server).
-
-### How it works
-
-Communication happens over a platform-specific socket (`/tmp/kicad/api*.sock` on Linux/macOS,
-or a Windows named pipe). KiAssist discovers all running KiCad instances by scanning for these
-socket files and probing each one. The IPC API exposes three operations that KiAssist uses:
-
-- **`SaveDocument`** — flush KiCad's in-memory state to disk (used before a file edit)
-- **`RevertDocument`** — discard in-memory changes and re-read the file from disk
-- **`RefreshEditor`** — force a UI redraw after a revert (used after a file edit)
-
-### IPC Bridge MCP Tools
-
-| Tool | Description |
+| Module | What it does |
 |---|---|
-| `kicad_list_instances` | Detect all running KiCad instances and return socket paths, project names, and version strings |
-| `kicad_get_project_info` | Get schematics, PCB files, library paths, and live-open status for a `.kicad_pro` project |
-| `kicad_save_schematic` | Trigger `SaveDocument` via the IPC API to flush unsaved KiCad changes to disk |
-| `kicad_reload_schematic` | Trigger `RevertDocument` + `RefreshEditor` via the IPC API to reload the on-disk file into KiCad |
-| `kicad_get_board_info` | Read board summary (net count, footprint count, track count, layer stackup) from a PCB file |
-| `kicad_check_file_status` | Check whether a KiCad file is currently open in a live KiCad instance and report its mtime/backup state |
-| `kicad_edit_file_pipeline` | Orchestrate the full pipeline: IPC save → direct file edit (custom parser) → IPC reload; rolls back on error |
+| `cli.py` | finds and runs `kicad-cli` |
+| `session.py` | connects to open editors, starts KiCad without a window |
+| `design.py` | which files belong to a design; copies and replaces them |
+| `schematic_edits.py`, `board_edits.py` | the edits a model can ask for |
+| `layout.py`, `legibility.py` | where the parts of a new circuit go; what is hard to read |
+| `changeset.py` | the difference between two states, applied as one commit |
+| `checks.py` | ERC and DRC, before and after |
+| `pictures.py` | pictures with the changes marked |
+| `drafts.py`, `saved_drafts.py` | make, place, undo; placed drafts can be taken back after a restart |
+| `board_making.py`, `repeat_layout.py` | outline, mounting holes, zones; the same layout for copies of a sheet |
+| `circuit.py`, `values.py`, `kinds.py` | parts, pins and nets of a design, and what they mean |
+| `rules.py`, `requirements_check.py`, `findings.py` | electrical rules, the user's requirements, what was found and dismissed |
+| `power_tree.py`, `calculator.py` | supplies and pinouts; formulas with standard values |
+| `simulation.py`, `ngspice_worker.py` | small analog circuits in KiCad's ngspice, in a process of its own |
+| `bom.py`, `order_check.py`, `fabrication.py` | parts to buy, what stands in the way of an order, the files for it |
+| `versions.py` | what changed since a commit or since the last save |
+| `libraries.py` | lets KiCad load a library before it is saved |
+| `editor.py` | status, nets, showing parts, new projects |
+| `selection.py` | what is open and selected, for the dock and the model |
+| `setup.py` | turns on KiCad's API and adds the dock |
 
-### `kicad_edit_file_pipeline` — Combined Workflow
+In the review window the user can leave out single changes. That makes a new draft without them
+(`DraftStore.without`), which is checked again. `kicad_place` then places the new one and tells
+the model what is missing.
 
-`kicad_edit_file_pipeline` is the recommended way to edit any KiCad file that may be open in a
-live KiCad instance. It ties the IPC bridge and the custom parser together:
+### Limits
 
-1. **IPC detection** — checks whether the file is currently open in KiCad
-2. **IPC save** (if open) — calls `SaveDocument` to flush KiCad's state to disk
-3. **File lock** — acquires an OS advisory lock to prevent concurrent modifications
-4. **Custom parser edit** — invokes the specified tool to modify the file on disk
-5. **Rollback** — restores the `.bak` backup automatically if the edit fails
-6. **IPC reload** (if open and edit succeeded) — calls `RevertDocument` + `RefreshEditor`
+- Projects with several top-level sheets, and sheets outside the project folder, are refused.
+- Tracks and wires do not follow a part that moves.
+- There is no autorouter.
+- An open board can only be updated from its schematic when both are open in the same KiCad.
+  That update can only be undone in KiCad.
 
----
+## Tools
 
-## 5. PCB Editor Tools (`.kicad_pcb`)
+`tool_catalog.py` decides which tools the model gets. It starts with the core tools and gets
+the others with `load_tools`, by group. Skills are read with `load_skill`; see
+`public/agents/skills/README.md`.
 
-All PCB tools operate via the **custom S-expression parser** (`kicad_parser/pcb.py`).
+| | Tools |
+|---|---|
+| Core | `schematic_open` `schematic_search` `schematic_get_symbol` `schematic_get_nets` `schematic_run_erc` `pcb_open` `pcb_get_footprint` `pcb_run_drc` `library_search` `design_check` `datasheet_read` `calculate` `kicad_status` `kicad_draft` `kicad_place` `kicad_undo` `kicad_show` `kicad_picture` |
+| `blocks` | `block_list` `block_draft` `block_save` |
+| `schematic_details` | `design_power_tree` `design_pinout` `schematic_list_symbols` `schematic_find_pins` `schematic_get_power_pins` `schematic_query` `schematic_lint` |
+| `board_details` | `pcb_get_layer_stackup` `pcb_list_nets` `pcb_list_footprints` `pcb_list_tracks` `pcb_list_vias` |
+| `symbol_library` | `symbol_lib_…`: list, open, get, create, modify, add pin, bulk update, delete |
+| `footprint_library` | `footprint_…`: list, open, get, create, modify, add, remove and renumber pads |
+| `part_import` | `part_lookup` `part_import` |
+| `order` | `design_bom` `order_check` `order_files` `design_compare` |
+| `simulation` | `simulate_circuit` |
+| `project` | `project_requirement` `project_get_context` `project_read_memory` `project_write_memory` `project_create` `kicad_get_project_info` |
+| `web` | `web_search` |
 
-| Tool | Description | Read / Write |
-|---|---|:---:|
-| `pcb_open` | Open a PCB file and return a full board summary (nets, footprints, tracks, vias, layer stackup) | read |
-| `pcb_new` | Create a new, empty PCB file and write it to disk | write |
-| `pcb_get_layer_stackup` | Get the ordered list of copper layers in a PCB file | read |
-| `pcb_list_nets` | List all nets defined in a PCB file | read |
-| `pcb_add_net` | Add a new named net to a PCB file and save | write |
-| `pcb_list_footprints` | List all footprint instances placed on the board | read |
-| `pcb_get_footprint` | Get detailed information for a specific board footprint (pads, nets, layer, position) | read |
-| `pcb_add_footprint` | Place a footprint on the board and save | write |
-| `pcb_remove_footprint` | Remove a footprint from the board by reference designator and save | write |
-| `pcb_move_footprint` | Move and/or rotate a footprint to a new position and save | write |
-| `pcb_list_tracks` | List all copper track segments in a PCB file | read |
-| `pcb_add_track` | Add a copper track segment (start/end/layer/width) to a PCB file and save | write |
-| `pcb_list_vias` | List all vias in a PCB file | read |
-| `pcb_add_via` | Add a copper via (position/size/drill/layers) to a PCB file and save | write |
+Every tool answers `{"status": "ok", "data": …}` or `{"status": "error", "message": "…"}`.
+Large answers are cut and can be read on with `tool_result_page`.
 
----
+The same tools work in other MCP clients: `kiassist-mcp` starts the server on stdin and
+stdout. It offers all of them at once, and the client asks for permission instead of KiAssist.
+Such a question only shows the arguments of the call. There `kicad_place` therefore needs the
+list of changes too, and refuses a list that differs from the draft.
 
-## 6. Project Context Tools
+`plugin/server.py` starts it for the Claude Code plugin, without the packages of the app's
+window and AI models. `uv` cannot read the version numbers of `kicad-python-nightly`, so the
+script installs that package with pip on the first start.
 
-These tools provide project-level context and AI memory persistence via the
-**custom parser** and file system access.
+### What may change what
 
-| Tool | Description | Read / Write |
-|---|---|:---:|
-| `project_get_context` | Aggregate a project summary: BOM from all schematics, symbol/footprint library paths, design-rule files, KIASSIST.md presence | read |
-| `project_read_memory` | Read the `KIASSIST.md` project memory file (design decisions, preferred components, naming conventions) | read |
-| `project_write_memory` | Write or update the `KIASSIST.md` project memory file | write |
+`tool_policy.py` has a rule for every tool: read, write or delete, a sentence for the user,
+and the arguments that hold paths. KiAssist asks before every change. "Allow edits in this
+chat" covers later edits, but not removals. Changes outside the project and the chosen
+libraries are refused.
 
----
+Datasheets load without a question from the makers and distributors in `datasheet_sites.py`.
+From any other site `datasheet_read` refuses and says where to look first. If the model finds
+nothing better, KiAssist shows the address and asks. It also asks before it reads a PDF outside
+the project.
 
-## Summary
+### Adding a tool
 
-| Category | Total Tools | Custom Parser |
-|---|:---:|:---:|
-| Schematic Editor | 15 | 15 |
-| Symbol Library | 8 | 8 |
-| Footprint | 8 | 8 |
-| KiCad IPC Bridge | 7 | 3 |
-| PCB Editor | 14 | 14 |
-| Project Context | 3 | 3 |
-| **Total** | **55** | **51** |
+1. Write the function in `mcp_server.py` with `@_tool`. Check paths with `_validate_path`,
+   and answer with `_ok` or `_err`.
+2. Add a rule to `RULES` in `tool_policy.py`. Without one, the import fails.
+3. Add it to the core tools or a group in `tool_catalog.py`. A test checks this.
+4. Say in `tool_texts.py` what the chat shows while it runs, and its result in a few words.
+5. Test it in `tests/test_mcp_server.py`, or in `tests/test_kicad_live.py` if it needs KiCad.
 
-All 55 tools are exposed via the MCP interface. The 4 IPC-only bridge tools
-(`kicad_list_instances`, `kicad_save_schematic`, `kicad_reload_schematic`, and the
-live-status part of `kicad_check_file_status`) require a running KiCad 9+ instance
-and do not use the custom parser.
+### Adding an edit
 
----
+Add it to `EDITS` in `schematic_edits.py` or `board_edits.py`, write the method with the same
+name, and describe it in the docstring of `kicad_draft`. The model reads that docstring.
 
-## Architecture Overview
+## Windows and events
 
-```
-AI Client (Claude Desktop, Cursor, etc.)
-        │
-        │ MCP protocol (stdio)
-        ▼
- ┌─────────────────────────────────────────────┐
- │            KiAssist MCP Server              │
- │          (mcp_server.py / FastMCP)          │
- │                                             │
- │  ┌──────────────────┐  ┌─────────────────┐ │
- │  │  Custom S-Expr   │  │   KiCad IPC     │ │
- │  │  Parser          │  │   Bridge        │ │
- │  │  (kicad_parser/) │  │   (kicad_ipc.py)│ │
- │  └────────┬─────────┘  └───────┬─────────┘ │
- └───────────┼────────────────────┼────────────┘
-             │                    │
-             │ direct file I/O    │ IPC socket
-             ▼                    ▼
-   .kicad_sch / .kicad_sym    KiCad 9+ (live)
-   .kicad_mod / .kicad_pcb    via kicad-python
-   files on disk              (kipy / kicad-api)
-```
+Every window is a page of the local server in `server.py`: the main window (`index.html`), the
+dock and the review window (`dock.html` with `place=window`, `panel` or `review`). They share
+one chat and show the same running reply.
 
----
+- `POST /api/<method>` calls a public method of `KiAssistAPI` with a JSON list of arguments.
+- `/events` is a WebSocket. A window sends `{"key": …}`, gets the current `state`, and from
+  then on everything that happens (`events.py`). With `"kicad": true` it also gets what is
+  open and selected in KiCad; KiCad is asked once a second.
+- `runs.py` keeps the running reply: text and tool calls in order, and the question that waits
+  for an answer. `src/shared/runs.ts` applies the same events in the window.
 
-## Agent Contract — How the AI uses these tools
+The server listens on `127.0.0.1` only. Calls and events need a key, which a page gets in its
+address after the `#`. Requests that name another host or come from another web page are refused.
 
-This section documents the **contract** the streaming chat agent expects every
-MCP tool to honour, plus the canonical "tool flows" for the most common user
-intents.  When you add or modify an `@mcp.tool()`, update this section so
-future agents (and reviewers) understand the expected behaviour.
+## The dock in KiCad
 
-### Tool envelope
+KiCad 11 can show a web page in the **Remote Symbols** panel of the Schematic Editor. KiAssist
+uses it for the dock. The PCB Editor has no such panel.
 
-Every MCP tool returns a JSON dict:
+- The panel's address is `http://127.0.0.1:42001/<key>`. KiCad turns it into lower case and asks
+  `<address>/.well-known/kicad-remote-provider` for the page to show.
+- `setup.py` writes the address into `eeschema.json` and the API switch into
+  `kicad_common.json`. KiCad writes both files when it closes, so this only works while it is
+  closed, and after its first start.
+- macOS stops the timers of a page nobody can see, for example behind the lock screen. The dock
+  connects again when it becomes visible.
 
-```json
-{ "status": "ok",    "data": { ... } }
-{ "status": "error", "message": "human-readable reason" }
-```
+## Reference project for tests
 
-The streaming dispatch (`KiAssistAPI._execute_mcp_tool`) JSON-encodes this
-envelope and forwards it back to the model with the `is_error` flag set when
-`status == "error"`.
-
-### Focused-agent tool filtering
-
-The `set_focused_agent("schematic-agent" | "pcb-agent" | …)` API filters which
-tools the model sees on each turn:
-
-| `focused_agent`        | Tool prefixes exposed                                 |
-| ---------------------- | ----------------------------------------------------- |
-| `None` / unspecified   | All tools                                             |
-| `schematic-agent`      | `schematic_*`, `kicad_*`, `library_*`, `part_*`, `web_search` |
-| `symbol-agent`         | `symbol_*`, `library_*`, `part_*`                     |
-| `footprint-agent`      | `footprint_*`, `library_*`, `part_*`                  |
-| `pcb-agent`            | `pcb_*`, `kicad_*`, `library_*`                       |
-| `requirements-agent`   | `project_*`, `web_search`                             |
-
-Smaller tool surfaces dramatically improve tool-selection accuracy on smaller
-models.
-
-### Mutating-tool round-trip
-
-Tools in `KiAssistAPI._MUTATING_SCHEMATIC_TOOLS` (e.g. `schematic_add_symbol`,
-`schematic_add_wire`, `schematic_save`) are wrapped in
-`SchematicEditPipeline` when called with a `path` argument:
-
-1. If the file is open in KiCad, `kicad_save_schematic` is invoked first.
-2. An advisory file lock is acquired.
-3. The MCP tool runs.
-4. On error, the `.bak` backup is restored.
-5. The lock is released.
-6. If the file is still open in KiCad, `kicad_reload_schematic` triggers a UI refresh.
-
-`_safe_save` writes both a canonical `<file>.bak` and a timestamped
-`<file>.bak.<unix-ms>` rotation; only the most recent
-`_BAK_RETENTION_COUNT` (5) rotations are kept.
-
-### Canonical agent flows
-
-#### "Add a 100 nF decoupling cap on U1's VCC pin"
-
-```
-schematic_open(path)
-  → schematic_get_power_pins(path, reference="U1")
-  → library_search(query="cap", kind="symbol")
-  → schematic_add_symbol(path, lib_id="Device:C", reference="C?", value="100nF", at=...)
-  → schematic_connect_pins(path, ref_a="U1", pin_a="VCC", ref_b="C?", pin_b="1")
-  → kicad_save_schematic(path)   # auto-injected by SchematicEditPipeline
-```
-
-#### "Build a blank schematic for an STM32 dev board"
-
-```
-project_create(directory="…", name="stm32-devboard")
-  → library_search(query="stm32", kind="symbol")
-  → schematic_add_symbol(path, lib_id="MCU_ST_STM32F4:STM32F407VETx", …)
-  → schematic_add_symbol(path, lib_id="Device:C", …)            # decoupling caps
-  → schematic_add_symbol(path, lib_id="Connector:USB_C_Receptacle_USB2.0", …)
-  → schematic_save(path)
-```
-
-#### "Tell me about U1"
-
-```
-schematic_query(path, question="U1 pinout")     # one tool, not five
-```
-
-#### "What's in this project?"
-
-The streaming chat injects the tiny project header automatically (project
-name, sheet count, BOM size, KIASSIST.md memory).  For deeper detail:
-
-```
-project_get_context(project_path)               # full synthesized blob
-schematic_query(path, question="summary")       # per-sheet stats
-```
-
-### Adding a new MCP tool — checklist
-
-1. Decorate the function with `@mcp.tool()` so FastMCP exports its schema.
-2. Validate the file path with `_validate_path(...)` before reading.
-3. Return the standard envelope via `_ok(data)` or `_err(msg)`.
-4. If the tool **mutates** a `.kicad_sch`, add it to
-   `KiAssistAPI._MUTATING_SCHEMATIC_TOOLS` so the live KiCad save/reload
-   round-trip is automatic.
-5. If the tool is agent-specific, add its prefix to
-   `KiAssistAPI._AGENT_TOOL_PREFIXES`.
-6. Add a unit test in `tests/test_mcp_server.py` that calls it via the
-   `_call(...)` helper (which exercises `in_process_call`).
-7. Document the canonical flow above when it unlocks a new user intent.
+`tests/fixtures/kicad11/` was made by KiCad 11, together with KiCad's own answers for every
+pin, pad and net. The readers are compared with it. `tests/fixtures/make_kicad11.py` makes it
+again when KiCad's file formats change. Tests marked `kicad` run the installed KiCad 11 with
+their own settings folder, and are skipped without it.

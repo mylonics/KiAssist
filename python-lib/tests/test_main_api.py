@@ -9,6 +9,8 @@ Covers Phase 7.1 additions:
 
 from __future__ import annotations
 
+import asyncio
+import json
 import sys
 import time
 from pathlib import Path
@@ -42,6 +44,9 @@ class _FakeProvider:
 
     def __init__(self, response_text: str = "Hello from AI"):
         self._response = response_text
+
+    def supports_images(self) -> bool:
+        return False
 
     def chat(self, messages, tools=None, system_prompt=None) -> AIResponse:  # type: ignore[override]
         return AIResponse(content=self._response, tool_calls=[], usage={})
@@ -80,13 +85,33 @@ def api(tmp_path, monkeypatch):
     mock_recent = MagicMock()
     mock_recent.get_recent_projects.return_value = []
 
+    # Keep every per-user file (config, models, engine, logs, history) in a
+    # temporary KiAssist home so tests never read or write ~/.kiassist.
+    home = tmp_path / "kiassist-home"
+    monkeypatch.setenv("KIASSIST_HOME", str(home))
+    monkeypatch.delenv("KIASSIST_MODELS_DIR", raising=False)
+    monkeypatch.delenv("KIASSIST_ENGINE_DIR", raising=False)
+    monkeypatch.delenv("KIASSIST_LLAMA_SERVER", raising=False)
+
     # Patch at the module level using sys.modules reference
     monkeypatch.setattr(_main_mod, "ApiKeyStore", lambda: mock_store)
     monkeypatch.setattr(_main_mod, "RecentProjectsStore", lambda: mock_recent)
+    # No background scan of the machine's KiCad libraries, and no probing
+    # of a real Ollama server.
+    from kiassist_utils.importer.library_index import LibraryIndex
+    monkeypatch.setattr(LibraryIndex, "build_async", lambda self: None)
+    monkeypatch.setattr(LibraryIndex, "rebuild_async", lambda self: None)
+    monkeypatch.setattr(
+        KiAssistAPI, "get_local_models",
+        lambda self: {"success": False, "models": [], "error": "offline (test)"},
+    )
 
+    project = tmp_path / "project"
+    project.mkdir()
     instance = KiAssistAPI()
-    instance._current_project_path = str(tmp_path)
-    return instance
+    instance._current_project_path = str(project)
+    yield instance
+    instance.shutdown()
 
 
 # ===========================================================================
@@ -308,7 +333,7 @@ class TestSendMessage:
 
 
 # ===========================================================================
-# Tests: start_stream_message / poll_stream
+# Tests: start_stream_message
 # ===========================================================================
 
 class TestStreaming:
@@ -324,7 +349,7 @@ class TestStreaming:
         # Wait for streaming to complete
         deadline = time.time() + 5.0
         while time.time() < deadline:
-            poll = api.poll_stream()
+            poll = api._run.snapshot()
             if poll["done"]:
                 break
             time.sleep(0.05)
@@ -369,7 +394,7 @@ class TestStreaming:
         # Wait for streaming to complete
         deadline = time.time() + 5.0
         while time.time() < deadline:
-            if api.poll_stream()["done"]:
+            if api._run.done:
                 break
             time.sleep(0.05)
 
@@ -766,59 +791,26 @@ class TestShutdown:
         assert not thread.is_alive()
 
 
-# ===========================================================================
-# Tests: focused agent + MCP tool wiring (Phase 1)
-# ===========================================================================
+class TestToolList:
+    def test_every_mcp_tool_is_there_once(self, api):
+        from kiassist_utils.tool_catalog import CHAT_TOOLS
+        from kiassist_utils.tool_policy import RULES
 
-class TestFocusedAgent:
-    def test_default_focused_agent_is_none(self, api):
-        result = api.get_focused_agent()
-        assert result["success"] is True
-        assert result["focused_agent"] is None
+        names = [tool["name"] for tool in api._get_tool_list()]
+        assert len(names) == len(set(names))
+        assert set(RULES) | set(CHAT_TOOLS) == set(names)
 
-    def test_set_focused_agent(self, api):
-        result = api.set_focused_agent("schematic-agent")
-        assert result["success"] is True
-        assert result["focused_agent"] == "schematic-agent"
-        assert api.get_focused_agent()["focused_agent"] == "schematic-agent"
+    def test_it_is_read_once(self, api):
+        assert api._get_tool_list() is api._get_tool_list()
 
-    def test_clear_focused_agent(self, api):
-        api.set_focused_agent("pcb-agent")
-        result = api.set_focused_agent(None)
-        assert result["success"] is True
-        assert result["focused_agent"] is None
+    def test_a_failure_is_not_remembered(self, api, monkeypatch):
+        async def fail():
+            raise RuntimeError("server is starting")
 
-    def test_set_focused_agent_rejects_non_string(self, api):
-        result = api.set_focused_agent(42)
-        assert result["success"] is False
-
-
-class TestMCPToolSchemaCache:
-    def test_unfiltered_schema_list_includes_schematic_tools(self, api):
-        schemas = api._get_mcp_tool_schemas(focused_agent=None)
-        names = [s["name"] for s in schemas]
-        assert "schematic_open" in names
-        assert "web_search" in names
-        assert "pcb_add_track" in names
-
-    def test_schematic_agent_filter_drops_pcb_tools(self, api):
-        schemas = api._get_mcp_tool_schemas(focused_agent="schematic-agent")
-        names = {s["name"] for s in schemas}
-        assert "schematic_open" in names
-        # pcb_* tools must be filtered out for the schematic agent
-        assert not any(n.startswith("pcb_") for n in names)
-
-    def test_pcb_agent_filter_drops_schematic_tools(self, api):
-        schemas = api._get_mcp_tool_schemas(focused_agent="pcb-agent")
-        names = {s["name"] for s in schemas}
-        assert "pcb_add_track" in names
-        assert not any(n.startswith("schematic_") for n in names)
-
-    def test_schemas_are_cached(self, api):
-        first = api._get_mcp_tool_schemas(focused_agent=None)
-        second = api._get_mcp_tool_schemas(focused_agent=None)
-        # Must return the same cached list object on second call.
-        assert first is second
+        monkeypatch.setattr(api, "_fetch_mcp_tool_schemas_async", fail)
+        assert api._get_tool_list() == []
+        monkeypatch.undo()
+        assert api._get_tool_list()
 
 
 # ===========================================================================
@@ -901,7 +893,7 @@ class TestConversationHistoryTokenAware:
 
         store = ConversationStore(tmp_path)
         sid = store.new_session()
-        # Three tool turns with very different token costs.
+        # Three tool turns of very different size (about 4 characters a token).
         store.append(sid, AIMessage(role="user", content="hi"), token_count=10)
         for cid, big_tokens in [("c1", 9000), ("c2", 100), ("c3", 9000)]:
             store.append(sid, AIMessage(
@@ -911,9 +903,9 @@ class TestConversationHistoryTokenAware:
             store.append(sid, AIMessage(
                 role="tool",
                 tool_results=[AIToolResult(
-                    tool_call_id=cid, content="x", is_error=False,
+                    tool_call_id=cid, content="x" * 4 * big_tokens, is_error=False,
                 )],
-            ), token_count=big_tokens)
+            ))
         store.append(sid, AIMessage(role="assistant", content="ok"), token_count=20)
 
         # Tiny window forces aggressive trim.
@@ -937,12 +929,7 @@ class TestProjectHeader:
         # Make a tiny mock project: a .kicad_pro and one schematic file.
         pro = tmp_path / "demo.kicad_pro"
         pro.write_text("{}", encoding="utf-8")
-        from kiassist_utils.kicad_parser.schematic import Schematic
-        sch = Schematic()
-        sch.version = 20231120
-        sch.generator = "eeschema"
-        sch.paper = "A4"
-        sch.save(tmp_path / "demo.kicad_sch")
+        (tmp_path / "demo.kicad_sch").write_text("(kicad_sch (version 20231120))", encoding="utf-8")
 
         header = api._build_project_header(str(pro))
         assert "Active Project" in header
@@ -969,31 +956,6 @@ class TestProjectHeader:
         # (1500 cap + framing).
         assert len(header) < 3500
         assert "truncated" in header.lower()
-
-
-class TestProjectMtimeSignature:
-    def test_signature_changes_when_file_changes(self, tmp_path, api):
-        pro = tmp_path / "demo.kicad_pro"
-        pro.write_text("{}", encoding="utf-8")
-        sig1 = api._project_mtime_signature(str(pro))
-        # Write again with a fresh mtime.
-        import time
-        time.sleep(0.02)
-        pro.write_text("{}\n", encoding="utf-8")
-        os = __import__("os")
-        # Force a distinct mtime even on coarse-grained filesystems.
-        st = pro.stat()
-        os.utime(pro, (st.st_atime, st.st_mtime + 1))
-        sig2 = api._project_mtime_signature(str(pro))
-        assert sig1 != sig2
-
-    def test_signature_stable_when_unchanged(self, tmp_path, api):
-        pro = tmp_path / "demo.kicad_pro"
-        pro.write_text("{}", encoding="utf-8")
-        assert (
-            api._project_mtime_signature(str(pro))
-            == api._project_mtime_signature(str(pro))
-        )
 
 
 class TestRawContextDiskCache:
@@ -1027,219 +989,184 @@ class TestSecondaryProvider:
         assert result is None or hasattr(result, "chat_stream")
 
 
-# ===========================================================================
-# Tests: Phase 5 — mutating tools route through SchematicEditPipeline
-# ===========================================================================
+class TestToolDispatch:
+    """Calls the real MCP tools the way the chat does."""
 
-class TestMutatingToolsRouteThroughPipeline:
-    def test_mutating_set_membership(self, api):
-        # Sanity — common mutating tools must be flagged so the pipeline
-        # wraps them.  Read-only tools must NOT be in the set.
-        s = api._MUTATING_SCHEMATIC_TOOLS
-        assert "schematic_add_symbol" in s
-        assert "schematic_add_wire" in s
-        assert "schematic_open" not in s
-        assert "schematic_query" not in s
+    def _run(self, api, tool, /, **arguments):
+        content, is_error = asyncio.run(api._execute_mcp_tool(tool, arguments))
+        return json.loads(content), is_error
 
-    def test_non_mutating_tool_dispatches_via_in_process_call(
-        self, api, monkeypatch, tmp_path,
-    ):
-        """Read-only tools must NOT be wrapped — they call straight into
-        in_process_call so they don't trigger the KiCad save dance."""
-        called = {"in_process": 0, "pipeline": 0}
+    def test_library_from_creation_to_reading(self, api, tmp_path):
+        library = str(tmp_path / "mine.kicad_sym")
+        for name, more in (
+            ("symbol_lib_create_symbol", {"name": "REG"}),
+            ("symbol_lib_add_pin", {
+                "symbol_name": "REG", "pin_number": "1", "pin_name": "IN", "electrical_type": "power_in",
+                "x": -5.08, "y": 0,
+            }),
+        ):
+            result, is_error = self._run(api, name, path=library, **more)
+            assert not is_error, result
+        result, _ = self._run(api, "symbol_lib_get_symbol", path=library, name="REG")
+        assert [pin["name"] for pin in result["data"]["pins"]] == ["IN"]
 
-        async def _fake_ipc(name, args):
-            called["in_process"] += 1
-            return {"status": "ok", "data": {"x": 1}}
+    def test_error_of_a_tool_reaches_the_model(self, api):
+        result, is_error = self._run(api, "schematic_open", path="/nonexistent/a.kicad_sch")
+        assert is_error and result["status"] == "error"
 
-        class _FakePipeline:
-            def __init__(self, *a, **k): pass
-            async def run(self, *a, **k):
-                called["pipeline"] += 1
-                return {"status": "ok", "data": {}}
-
-        monkeypatch.setattr(
-            "kiassist_utils.mcp_server.in_process_call", _fake_ipc,
-        )
-        monkeypatch.setattr(
-            "kiassist_utils.ipc_workflow.SchematicEditPipeline", _FakePipeline,
-        )
-        import asyncio as _asyncio
-        content, is_error = _asyncio.run(api._execute_mcp_tool(
-            "schematic_open", {"path": str(tmp_path / "foo.kicad_sch")}
-        ))
-        assert called["in_process"] == 1
-        assert called["pipeline"] == 0
-        assert is_error is False
-        assert "x" in content
-
-    def test_mutating_tool_with_path_routes_through_pipeline(
-        self, api, monkeypatch, tmp_path,
-    ):
-        called = {"in_process": 0, "pipeline_args": None}
-
-        async def _fake_ipc(name, args):
-            called["in_process"] += 1
-            return {"status": "ok"}
-
-        class _FakePipeline:
-            def __init__(self, file_path):
-                called["pipeline_args"] = file_path
-            async def run(self, name, args):
-                return {"status": "ok", "data": {"name": name}}
-
-        monkeypatch.setattr(
-            "kiassist_utils.mcp_server.in_process_call", _fake_ipc,
-        )
-        monkeypatch.setattr(
-            "kiassist_utils.ipc_workflow.SchematicEditPipeline", _FakePipeline,
-        )
-        target = str(tmp_path / "my.kicad_sch")
-        import asyncio as _asyncio
-        content, is_error = _asyncio.run(api._execute_mcp_tool(
-            "schematic_add_symbol", {"path": target, "lib_id": "Device:R"}
-        ))
-        # The pipeline path must be the file we passed in.
-        assert called["pipeline_args"] == target
-        assert called["in_process"] == 0
-        assert is_error is False
-
-    def test_mutating_tool_without_path_falls_back_to_in_process_call(
-        self, api, monkeypatch,
-    ):
-        """If a mutating tool is called without a path arg, we must NOT
-        try to wrap it in the pipeline (which requires a file path)."""
-        called = {"in_process": 0}
-
-        async def _fake_ipc(name, args):
-            called["in_process"] += 1
-            return {"status": "ok"}
-
-        monkeypatch.setattr(
-            "kiassist_utils.mcp_server.in_process_call", _fake_ipc,
-        )
-        import asyncio as _asyncio
-        _asyncio.run(api._execute_mcp_tool("schematic_save", {}))
-        assert called["in_process"] == 1
-
-    def test_pipeline_exception_returns_error_tuple(
-        self, api, monkeypatch, tmp_path,
-    ):
-        class _FakePipeline:
-            def __init__(self, *a, **k): pass
-            async def run(self, *a, **k):
-                raise RuntimeError("boom")
-        monkeypatch.setattr(
-            "kiassist_utils.ipc_workflow.SchematicEditPipeline", _FakePipeline,
-        )
-        import asyncio as _asyncio
-        content, is_error = _asyncio.run(api._execute_mcp_tool(
-            "schematic_add_symbol",
-            {"path": str(tmp_path / "x.kicad_sch")},
-        ))
-        assert is_error is True
-        assert "boom" in content
+    def test_unknown_tool(self, api):
+        content, is_error = asyncio.run(api._execute_mcp_tool("no_such_tool", {}))
+        assert is_error and "no_such_tool" in content
 
 
-# ===========================================================================
-# Phase 7 — End-to-end smoke test
-# ===========================================================================
+@pytest.mark.parametrize("chosen", ["", "board.kicad_pro"])
+def test_project_libraries_are_found_by_folder_and_by_file(api, tmp_path, monkeypatch, chosen):
+    """KiCad reports a project's folder, the list of recent projects its file."""
+    from kiassist_utils.importer import kicad_lib_importer
 
-class _ScriptedProvider:
-    """A stub provider that replays a canned sequence of tool calls.
-
-    Each call to ``chat_stream`` pops the next pre-canned response from a
-    list.  The sequence ends with a plain text response (no tool calls),
-    which terminates the agent's tool-execution loop.  This lets us
-    verify the full agent loop end-to-end without a real LLM.
-    """
-
-    def __init__(self, scripted_responses):
-        # Each response is a list of (tool_name, args) tuples or a string.
-        self._script = list(scripted_responses)
-
-    def get_context_window(self): return 128_000
-    def get_max_output_tokens(self): return 4_096
-    def supports_tool_calling(self): return True
-
-    async def chat_stream(self, messages, tools=None, system_prompt=None):
-        from kiassist_utils.ai.base import AIChunk, AIToolCall
-        if not self._script:
-            yield AIChunk(text="done.", is_final=False)
-            yield AIChunk(text="", is_final=True, tool_calls=[],
-                          usage={"input_tokens": 1, "output_tokens": 1})
-            return
-        step = self._script.pop(0)
-        if isinstance(step, str):
-            yield AIChunk(text=step, is_final=False)
-            yield AIChunk(text="", is_final=True, tool_calls=[],
-                          usage={"input_tokens": 5, "output_tokens": 5})
-            return
-        # Otherwise it's a list of tool calls.
-        calls = [
-            AIToolCall(id=f"call-{i}", name=name, arguments=args)
-            for i, (name, args) in enumerate(step)
-        ]
-        yield AIChunk(text="", is_final=True, tool_calls=calls,
-                      usage={"input_tokens": 5, "output_tokens": 5})
+    project = tmp_path / "board"
+    project.mkdir()
+    (project / "board.kicad_pro").write_text("{}")
+    assert api.set_project_path(str(project / chosen))["success"]
+    seen = {}
+    monkeypatch.setattr(
+        kicad_lib_importer, "add_variant", lambda **arguments: seen.update(arguments) or {"success": True},
+    )
+    api.importer_add_variant("Device", "R", "R_new", {}, "")
+    assert seen["project_dir"] == str(project)
+    assert api._library_index._project_dir == str(project)
 
 
-class TestAgentSmoke:
-    """End-to-end: stub provider drives a "create → add → save" sequence
-    purely through the MCP tool registry.  This is the single test that
-    would have caught the original "agent loop never wired up" bug."""
+class TestReviewAndShow:
+    @pytest.fixture
+    def opened(self, api, tmp_path, monkeypatch):
+        """The API with a project whose circuit has two parts."""
+        from kiassist_utils.kicad.circuit import Circuit, Part, Pin
 
-    def test_scripted_create_then_save_via_mcp(self, api, tmp_path, monkeypatch):
-        import asyncio as _asyncio
-        # Build a scripted plan: project_create → schematic_save → done.
-        sch_path = tmp_path / "Smoke" / "Smoke.kicad_sch"
-        provider = _ScriptedProvider([
-            [("project_create", {
-                "directory": str(tmp_path), "name": "Smoke",
-            })],
-            [("schematic_save", {"path": str(sch_path)})],
-            "Schematic created and saved.",
+        for name in ("board.kicad_pro", "board.kicad_sch", "board.kicad_pcb"):
+            (tmp_path / name).write_text("")
+        circuit = Circuit([
+            Part("R1", pins=[Pin("R1", "1", net="/SDA"), Pin("R1", "2", net="+3V3")]),
+            Part("U1", pins=[Pin("U1", "4", net="/SDA"), Pin("U1", "5", net="Net-(U1-FB)"), Pin("U1", "6")]),
         ])
+        monkeypatch.setattr("kiassist_utils.design_api.read_circuit", lambda path: circuit)
+        assert api.set_project_path(str(tmp_path))["success"]
+        return api
 
-        # Drive _execute_mcp_tool calls directly to verify each step
-        # works end-to-end.  We don't need the streaming loop here — the
-        # streaming loop is a separate concern; the contract under test
-        # is that the in-process MCP dispatch chain works.
-        loop = _asyncio.new_event_loop()
-        try:
-            content1, err1 = loop.run_until_complete(
-                api._execute_mcp_tool("project_create", {
-                    "directory": str(tmp_path), "name": "Smoke",
-                })
-            )
-            assert err1 is False, content1
-            assert sch_path.exists()
+    def test_names_to_click_on(self, api, opened):
+        names = opened.get_design_names()
+        assert names["references"] == ["R1", "U1"] and sorted(names["nets"]) == ["+3V3", "/SDA"]
 
-            content2, err2 = loop.run_until_complete(
-                api._execute_mcp_tool("schematic_save", {"path": str(sch_path)})
-            )
-            assert err2 is False, content2
-            # Re-open round-trip: the file must still parse cleanly.
-            content3, err3 = loop.run_until_complete(
-                api._execute_mcp_tool("schematic_open", {"path": str(sch_path)})
-            )
-            assert err3 is False, content3
-            import json as _json
-            data = _json.loads(content3)
-            assert data["status"] == "ok"
-            assert data["data"]["component_count"] == 0
-        finally:
-            loop.close()
+    def test_no_project_is_open(self, api):
+        assert not api.start_review()["success"] and not api.show_in_kicad(["R1"])["success"]
+        assert api.get_design_names()["references"] == [] and api.get_review()["review"]["path"] == ""
 
-    def test_focused_agent_filters_tools_for_streaming(self, api):
-        # Verify the schemas pipeline returns *only* schematic-related
-        # tools when focused_agent=schematic-agent — the real check the
-        # streaming dispatch performs each turn.
-        api.set_focused_agent("schematic-agent")
-        schemas = api._get_mcp_tool_schemas("schematic-agent")
-        names = {s["name"] for s in schemas}
-        assert "schematic_open" in names
-        assert "schematic_create" in names
-        assert "schematic_save" in names
-        # PCB tools must not be visible to the schematic agent.
-        assert not any(n.startswith("pcb_") for n in names)
+    def test_show_looks_in_the_schematic_first(self, opened, tmp_path, monkeypatch):
+        from kiassist_utils.kicad.session import KiCadError
+
+        asked = []
+
+        def show(path, references, ids, nets):
+            asked.append(Path(path).suffix)
+            if path.endswith(".kicad_sch"):
+                raise KiCadError("The schematic is not open.")
+            return {"shown": 1}
+
+        monkeypatch.setattr("kiassist_utils.design_api.kicad_editor.show", show)
+        assert opened.show_in_kicad(["R1"]) == {"success": True, "shown": 1}
+        assert opened.show_in_kicad(["R1"], board=False) == {"success": False, "error": "The schematic is not open."}
+        assert asked == [".kicad_sch", ".kicad_pcb", ".kicad_sch"]
+
+    def test_parts_list(self, opened, tmp_path, monkeypatch):
+        from kiassist_utils.kicad.bom import bill_of_materials
+        from kiassist_utils.kicad.circuit import Circuit, Part
+
+        parts = [Part("R1", value="10k", lib_id="Device:R", fields={"LCSC": "C1"})]
+
+        def read(path, boards, prices=False, cancel=None, progress=None):
+            bom = bill_of_materials(Circuit(parts), boards)
+            bom.has_offers = prices
+            return bom
+
+        written = []
+        monkeypatch.setattr("kiassist_utils.design_api.read_bom", read)
+        monkeypatch.setattr("kiassist_utils.design_api.to_csv", lambda bom, style: written.append(bom.has_offers) or "10k\r\n")
+        assert opened.get_bom(5, True)["bom"]["lines"][0]["needed"] == 5
+        assert opened.save_bom(5) == {"success": True, "path": str(tmp_path / "board-parts.csv")}
+        assert (tmp_path / "board-parts.csv").read_bytes().endswith(b"10k\r\n")
+        parts.append(Part("R2", value="1k", lib_id="Device:R"))
+        assert opened.save_bom(5, "jlcpcb")["path"].endswith("board-parts-jlcpcb.csv")
+        assert written == [True, False]  # prices of an older design are not used
+
+    def test_order(self, opened, tmp_path, monkeypatch):
+        from kiassist_utils.kicad.fabrication import NotReady
+        from kiassist_utils.kicad.order_check import STANDARD_LIMITS, Gate, GateItem
+
+        gate = Gate("board", "", [GateItem("x", "blocker", "Not routed.")], [], STANDARD_LIMITS[2], "11.0.0", "")
+
+        def make(path, options):
+            raise NotReady(gate, gate.blockers)
+
+        monkeypatch.setattr("kiassist_utils.design_api.check_for_order", lambda path, bom: gate)
+        monkeypatch.setattr("kiassist_utils.design_api.make_package", make)
+        assert opened.check_order()["check"]["items"][0]["message"] == "Not routed."
+        refused = opened.make_order_files()
+        assert not refused["success"] and refused["check"]["items"][0]["id"] == "x"
+
+    def test_only_folders_of_the_project_are_opened(self, opened, tmp_path, monkeypatch):
+        started = []
+        monkeypatch.setattr("kiassist_utils.design_api.subprocess.Popen", started.append)
+        (tmp_path / "fabrication").mkdir()
+        assert opened.open_order_folder(str(tmp_path / "fabrication"))["success"]
+        assert not opened.open_order_folder(str(tmp_path.parent))["success"]
+        assert not opened.open_order_folder(str(tmp_path / "board.kicad_pcb"))["success"]
+        assert len(started) == 1 and started[0][-1] == str((tmp_path / "fabrication").resolve())
+
+    def test_one_job_at_a_time_and_it_can_be_stopped(self, opened, monkeypatch):
+        import threading
+
+        from kiassist_utils.cancellation import Cancelled, is_cancelled
+
+        started = threading.Event()
+
+        def slow(path):
+            started.set()
+            while not is_cancelled():
+                time.sleep(0.01)
+            raise Cancelled("Stopped by the user.")
+
+        monkeypatch.setattr("kiassist_utils.design_api.list_versions", slow)
+        answers = []
+        thread = threading.Thread(target=lambda: answers.append(opened.list_design_versions()))
+        thread.start()
+        assert started.wait(5)
+        assert "still working" in opened.check_order()["error"]
+        opened.cancel_design_job()
+        thread.join(5)
+        assert not answers[0]["success"] and answers[0]["cancelled"]
+
+    def test_supplies_pins_and_requirements(self, opened):
+        from kiassist_utils.kicad.requirements_check import Requirements
+
+        tree = opened.get_power_tree()
+        assert [rail["net"] for rail in tree["tree"]["rails"]] == ["+3V3"]
+        assert [part["reference"] for part in tree["parts"]] == ["U1"]
+        assert opened.get_pinout("U1")["pins"][0]["net"] == "/SDA"
+        assert not opened.get_pinout("U9")["success"]
+        requirements = Requirements(opened._current_project_path)
+        assert opened.get_requirements()["requirements"] == []
+        assert not opened.remove_requirement("nope")["success"]
+        assert requirements.load() == []
+
+    def test_the_reviewer_stays_in_the_project(self, opened, tmp_path):
+        schematic = str(tmp_path / "board.kicad_sch")
+        sheet = str(tmp_path / "power.kicad_sch")
+        assert opened._in_project({"path": sheet, "query": "U1"}) == {"path": sheet, "query": "U1"}
+        for outside in ("/etc/passwd", str(tmp_path) + "2/a.kicad_sch", str(tmp_path / ".." / "a.kicad_sch")):
+            assert opened._in_project({"path": outside}) == {"path": schematic}
+
+    def test_review_needs_a_model_with_tools(self, opened, monkeypatch):
+        provider = _FakeProvider()
+        provider.supports_tool_calling = lambda: False
+        monkeypatch.setattr(opened, "_get_or_create_provider", lambda model: provider)
+        assert "can use tools" in opened.start_review(True)["error"]

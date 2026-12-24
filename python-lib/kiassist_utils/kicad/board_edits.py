@@ -1,0 +1,313 @@
+"""The edits a model can ask for on a board.
+
+They work like the ones in :mod:`~kiassist_utils.kicad.schematic_edits`: small
+dictionaries, made one after the other on a copy of the board.  Positions are
+in millimetres from the corner of the page, as KiCad shows them.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from ..cancellation import Cancelled, is_cancelled
+from .board_making import add_mounting_holes, add_outline, add_zone
+from .circuit import reference_key
+from .geometry import MM, mm
+from .repeat_layout import repeat_layout
+from .schematic_edits import EditError, check_edit
+
+#: ``action: (required, optional)`` keys.
+EDITS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
+    "move_footprint": (("reference",), ("x", "y", "rotation", "side")),
+    "add_footprint": (("lib_id", "x", "y"), ("rotation", "side", "reference")),
+    "add_track": (("points",), ("layer", "net", "width")),
+    "add_via": (("net", "x", "y"), ("diameter", "drill")),
+    "add_outline": (("width", "height"), ("x", "y", "corner_radius", "replace")),
+    "add_mounting_holes": ((), ("screw", "positions", "inset")),
+    "add_zone": (("net",), ("layers", "points", "clearance", "min_width", "solid", "priority")),
+    "repeat_layout": (("source",), ("targets", "dx", "dy")),
+    "remove": ((), ("references", "ids")),
+}
+
+#: Brings a board in line with its schematic.  It has to be the only change,
+#: because KiCad does it itself, as its own undo step.
+SYNC = "update_from_schematic"
+_SYNC_EDIT = {SYNC: ((), ("delete_extra",))}
+
+_SIDES = ("front", "back")
+
+
+class BoardEditor:
+    """Makes edits on the copy of a board that is open without a window."""
+
+    def __init__(self, board: Any) -> None:
+        self._board = board
+        #: Things the user should know that are not errors.
+        self.notes: List[str] = []
+        self._handlers: Dict[str, Callable[..., str]] = {name: getattr(self, f"_{name}") for name in EDITS}
+
+    def run(self, edits: Sequence[Dict[str, Any]]) -> List[str]:
+        """Make *edits* in order and return a sentence for each."""
+        from kipy.errors import KiCadError as KipyError
+
+        done = []
+        for number, edit in enumerate(edits, start=1):
+            if is_cancelled():
+                raise Cancelled("Stopped by the user.")
+            try:
+                arguments = check_edit(edit, EDITS)
+                done.append(self._handlers[edit["action"]](**arguments))
+            except (EditError, KipyError) as exc:
+                action = edit.get("action", "?") if isinstance(edit, dict) else "?"
+                reason = getattr(exc, "raw_message", "") or str(exc)
+                raise EditError(f"Change {number} ({action}): {reason}") from None
+        return done
+
+    # ------------------------------------------------------------- finding
+
+    def _footprint(self, reference: str) -> Any:
+        footprints = self._board.get_footprints()
+        found = [f for f in footprints if _reference(f) == reference]
+        if len(found) > 1:
+            raise EditError(f"The board has {len(found)} footprints called {reference}.")
+        if found:
+            return found[0]
+        prefix = reference_key(reference)[0]
+        close = sorted({_reference(f) for f in footprints if reference_key(_reference(f))[0] == prefix}, key=reference_key)
+        hint = f" Parts with that prefix: {', '.join(close[:30])}." if close else ""
+        raise EditError(
+            f"There is no part {reference!r} on the board.{hint} A part that is only in the schematic "
+            f"comes onto the board with the action {SYNC}."
+        )
+
+    def _pad(self, name: str) -> Any:
+        """Resolve ``"U1.5"``."""
+        reference, dot, number = name.replace(":", ".").rpartition(".")
+        if not dot:
+            raise EditError(f'Write a pad as REFERENCE.PAD, for example "U1.5", not {name!r}.')
+        pads = self._footprint(reference).definition.pads
+        found = [pad for pad in pads if pad.number == number]
+        if not found:
+            numbers = ", ".join(dict.fromkeys(pad.number for pad in pads if pad.number))
+            raise EditError(f"{reference} has no pad {number!r}. Its pads are {numbers[:400]}.")
+        return found[0]
+
+    def _net(self, name: str) -> Any:
+        nets = {net.name: net for net in self._board.get_nets() if net.name}
+        # Local nets are listed with their sheet in front.
+        for candidate in (name, f"/{name}"):
+            if candidate in nets:
+                return nets[candidate]
+        close = [n for n in nets if name.lower().strip("/") in n.lower()]
+        hint = f" Did you mean {', '.join(sorted(close)[:10])}?" if close else ""
+        raise EditError(f"The board has no net {name!r}.{hint}")
+
+    def _layer(self, name: str) -> Any:
+        from kipy.util.board_layer import canonical_name, is_copper_layer
+
+        copper = {
+            alias: layer
+            for layer in self._board.get_enabled_layers() if is_copper_layer(layer)
+            for alias in (canonical_name(layer), self._board.get_layer_name(layer))
+        }
+        if name not in copper:
+            raise EditError(f"There is no copper layer {name!r}. Use one of {', '.join(dict.fromkeys(copper))}.")
+        return copper[name]
+
+    def _net_class(self, net: Any) -> Any:
+        return self._board.get_netclass_for_nets(net).get(net.name)
+
+    # --------------------------------------------------------------- edits
+
+    def _move_footprint(
+        self, reference: str, x: Optional[float] = None, y: Optional[float] = None,
+        rotation: Optional[float] = None, side: Optional[str] = None,
+    ) -> str:
+        from kipy.geometry import Angle, Vector2
+
+        if x is None and y is None and rotation is None and side is None:
+            raise EditError("Nothing to change was given.")
+        footprint = self._footprint(reference)
+        if footprint.locked:
+            raise EditError(f"{reference} is locked. The user has to unlock it in KiCad first.")
+        attached = self._attached(footprint)
+        if side is not None and side != _side(footprint):
+            _check_side(side)
+            footprint = (self._board.flip_items(footprint) or [footprint])[0]
+        if x is not None or y is not None:
+            old = footprint.position
+            footprint.position = Vector2.from_xy(
+                round(x * MM) if x is not None else old.x, round(y * MM) if y is not None else old.y,
+            )
+        if rotation is not None:
+            footprint.orientation = Angle.from_degrees(rotation)
+        self._board.update_items(footprint)
+        if attached:
+            ends = "1 track end" if attached == 1 else f"{attached} track ends"
+            self.notes.append(f"Tracks do not follow {reference}; {ends} stayed where its pads were.")
+        now = self._footprint(reference)
+        turned = f", turned to {now.orientation.degrees:g}°" if rotation is not None else ""
+        flipped = f", on the {_side(now)}" if side is not None else ""
+        return f"Move {reference} to {mm(now.position.x)}, {mm(now.position.y)}{turned}{flipped}"
+
+    def _attached(self, footprint: Any) -> int:
+        """Return how many track ends are at the pads of *footprint*."""
+        pads = {(pad.position.x, pad.position.y) for pad in footprint.definition.pads}
+        return sum(
+            (end.x, end.y) in pads for track in self._board.get_tracks() for end in (track.start, track.end)
+        )
+
+    def _add_footprint(
+        self, lib_id: str, x: float, y: float, rotation: float = 0, side: str = "front", reference: str = "",
+    ) -> str:
+        from kipy.errors import ApiError
+        from kipy.geometry import Angle, Vector2
+        from kipy.proto.board.board_types_pb2 import BoardLayer
+
+        if ":" not in lib_id:
+            raise EditError(f"lib_id must be LIBRARY:FOOTPRINT, not {lib_id!r}.")
+        _check_side(side)
+        if reference and any(_reference(f) == reference for f in self._board.get_footprints()):
+            raise EditError(f"{reference} is already on the board.")
+        try:
+            footprint = self._board.place_footprint_from_library(
+                lib_id, Vector2.from_xy(round(x * MM), round(y * MM)), Angle.from_degrees(rotation),
+                BoardLayer.BL_F_Cu if side == "front" else BoardLayer.BL_B_Cu,
+            )
+        except ApiError as exc:
+            raise EditError(f"The footprint {lib_id!r} was not found. Use library_search to find the right one.") from exc
+        if reference:
+            field = footprint.reference_field
+            text = field.text
+            text.value = reference
+            field.text = text
+            footprint.reference_field = field
+            self._board.update_items(footprint)
+        self.notes.append(
+            f"{reference or lib_id} is not in the schematic, so updating the board from the schematic can remove it."
+        )
+        return f"Add {reference + ' from ' if reference else ''}{lib_id} at {x:g}, {y:g}"
+
+    def _add_track(
+        self, points: Sequence[Any], layer: str = "F.Cu", net: str = "", width: Optional[float] = None,
+    ) -> str:
+        from kipy.board_types import Track
+        from kipy.geometry import Vector2
+
+        if isinstance(points, str) or len(points) < 2:
+            raise EditError('points must be a list of at least two, each [x, y] or a pad such as "R1.2".')
+        pads = [self._pad(point) for point in points if isinstance(point, str)]
+        if net:
+            on = self._net(net)
+        elif pads:
+            on = pads[0].net
+        else:
+            raise EditError("Give the net of the track.")
+        if other := next((pad for pad in pads if pad.net.name != on.name), None):
+            raise EditError(f"Pad {other.number} is on {other.net.name or 'no net'}, not on {on.name or 'no net'}.")
+        target = self._layer(layer)
+        if width is None:
+            width_nm = getattr(self._net_class(on), "track_width", None) or round(0.2 * MM)
+        else:
+            width_nm = round(width * MM)
+        path = [(p.position.x, p.position.y) if not isinstance(p, tuple) else p for p in map(self._place, points)]
+        tracks = []
+        for start, end in zip(path, path[1:]):
+            track = Track()
+            track.start, track.end = Vector2.from_xy(*start), Vector2.from_xy(*end)
+            track.width, track.layer, track.net = width_nm, target, on
+            tracks.append(track)
+        self._board.create_items(tracks)
+        route = " to ".join(p if isinstance(p, str) else f"{mm(q[0])}, {mm(q[1])}" for p, q in zip(points, path))
+        return f"Draw a {mm(width_nm):g} mm track for {on.name or 'no net'} on {layer}, {route}"
+
+    def _place(self, point: Any) -> Any:
+        """Return a pad, or a point in nanometres."""
+        if isinstance(point, str):
+            return self._pad(point)
+        try:
+            x, y = (round(float(part) * MM) for part in point)
+        except (TypeError, ValueError):
+            raise EditError(f"A point must be [x, y] in millimetres, not {point!r}.") from None
+        return x, y
+
+    def _add_via(
+        self, net: str, x: float, y: float, diameter: Optional[float] = None, drill: Optional[float] = None,
+    ) -> str:
+        from kipy.board_types import Via
+        from kipy.geometry import Vector2
+
+        on = self._net(net)
+        rules = self._net_class(on)
+        via = Via()
+        via.position = Vector2.from_xy(round(x * MM), round(y * MM))
+        via.net = on
+        size = round(diameter * MM) if diameter else getattr(rules, "via_diameter", None)
+        hole = round(drill * MM) if drill else getattr(rules, "via_drill", None)
+        if size:
+            via.diameter = size
+        if hole:
+            via.drill_diameter = hole
+        if size and hole and hole >= size:
+            raise EditError("The drill must be smaller than the via.")
+        self._board.create_items(via)
+        return f"Add a via for {on.name} at {x:g}, {y:g}"
+
+    def _add_outline(self, **more: Any) -> str:
+        return add_outline(self._board, notes=self.notes, **more)
+
+    def _add_mounting_holes(self, **more: Any) -> str:
+        return add_mounting_holes(self._board, **more)
+
+    def _add_zone(self, net: str, layers: Sequence[str] = ("F.Cu",), **more: Any) -> str:
+        if isinstance(layers, str):
+            layers = [layers]
+        return add_zone(self._board, self._net(net), [self._layer(name) for name in layers], **more)
+
+    def _repeat_layout(self, **more: Any) -> str:
+        return repeat_layout(self._board, notes=self.notes, **more)
+
+    def _remove(self, references: Sequence[str] = (), ids: Sequence[str] = ()) -> str:
+        if isinstance(references, str) or isinstance(ids, str):
+            raise EditError("references and ids must be lists.")
+        if not references and not ids:
+            raise EditError("Give the references of parts to remove, or the ids of other items.")
+        items = [self._footprint(reference) for reference in references]
+        found = {item.id.value: item for item in self._board.get_items()} if ids else {}
+        if missing := [i for i in ids if i not in found]:
+            raise EditError(f"There is no item with id {missing[0]}.")
+        items += [found[i] for i in dict.fromkeys(ids)]
+        if locked := next((item for item in items if getattr(item, "locked", False)), None):
+            name = _reference(locked) if hasattr(locked, "reference_field") else locked.id.value
+            raise EditError(f"{name} is locked. The user has to unlock it in KiCad first.")
+        self._board.remove_items(items)
+        if references:
+            self.notes.append("A part that is still in the schematic comes back when the board is updated from it.")
+        count = f"{len(ids)} item{'s' if len(ids) != 1 else ''}" if ids else ""
+        return "Remove " + " and ".join(filter(None, [", ".join(references), count]))
+
+
+def sync_settings(edit: Dict[str, Any]) -> Any:
+    """Return the options for updating the board, as KiCad's own dialog has them."""
+    from kipy.annotation import ForwardAnnotationSettings
+
+    settings = ForwardAnnotationSettings()
+    settings.update_footprints = True
+    settings.update_fields = True
+    settings.delete_extra_footprints = bool(check_edit(edit, _SYNC_EDIT).get("delete_extra"))
+    return settings
+
+
+def _reference(footprint: Any) -> str:
+    return footprint.reference_field.text.value
+
+
+def _side(footprint: Any) -> str:
+    from kipy.proto.board.board_types_pb2 import BoardLayer
+
+    return "back" if footprint.layer == BoardLayer.BL_B_Cu else "front"
+
+
+def _check_side(side: str) -> None:
+    if side not in _SIDES:
+        raise EditError("side must be front or back.")

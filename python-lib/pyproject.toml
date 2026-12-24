@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,12 +7,17 @@ name = "kiassist-utils"
 version = "0.1.0"
 description = "Utility library for KiAssist - KiCAD AI Assistant"
 readme = "README.md"
+license = "Apache-2.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "pywebview>=5.0",
     "google-genai>=1.70.0",
     "keyring>=24.0.0",
-    "kicad-python>=0.6.0",
+    # KiCad 11's schematic API is on kicad-python's main branch but not in
+    # 0.9.3, the latest release.  The KiCad team publishes main to PyPI under
+    # this name.  Switch back to "kicad-python>=0.10" once that is released;
+    # both packages install the same ``kipy`` module, so never list both.
+    "kicad-python-nightly==0.10.0.dev2026122319170900000384",
     # mcp 1.x is pinned to a tight upper bound: in_process_call() in
     # mcp_server.py probes three different FastMCP return-tuple shapes,
     # which has historically changed between minor releases.  Bump the
@@ -27,6 +32,12 @@ dependencies = [
     "cffi>=1.15,<2.0; sys_platform == 'win32'",
     "easyeda2kicad>=0.0.1",
     "cloudscraper>=1.2.0",
+    # Reads datasheets.  It brings PDFium along.
+    "pypdfium2>=5.0,<6",
+    # The local server behind every window (kiassist_utils/server.py).
+    "starlette>=0.40",
+    "uvicorn>=0.30",
+    "websockets>=13",
 ]
 authors = [
     {name = "KiAssist Contributors"}
@@ -39,8 +50,8 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/mylonics/NewKiAssist"
-Repository = "https://github.com/mylonics/NewKiAssist"
+Homepage = "https://github.com/mylonics/KiAssist"
+Repository = "https://github.com/mylonics/KiAssist"
 
 [project.optional-dependencies]
 dev = [
@@ -49,19 +60,22 @@ dev = [
     "debugpy>=1.8.0",
 ]
 ai = [
-    "anthropic>=0.30.0",
+    "anthropic>=2.25,<3",
     "openai>=1.30.0",
     "pydantic>=2.10",
 ]
-local-llm = [
-    "llama-cpp-python[server]>=0.3.20",
-]
-
-# NOTE: For CUDA GPU acceleration, build from source with:
-#   Windows: run build_cuda.bat (sets MSVC env + Ninja + CUDA flags)
-#   Linux:   CMAKE_ARGS="-DGGML_CUDA=on" pip install llama-cpp-python[server] --force-reinstall --no-binary llama-cpp-python
-# Requires: CUDA Toolkit, C++ compiler (MSVC on Windows, gcc on Linux), Ninja
+# Local models run on the upstream llama.cpp ``llama-server`` binary, which
+# KiAssist downloads on demand (Settings → Models & Keys, or
+# ``python -m kiassist_utils.llama_engine install``) — no compiler, CUDA
+# toolkit or llama-cpp-python build is needed.
 
 [project.scripts]
 kiassist = "kiassist_utils.main:main"
 kiassist-mcp = "kiassist_utils.mcp_server:main"
+
+# evals/ and tests/ stand next to the package and do not belong to it.
+[tool.setuptools.packages.find]
+include = ["kiassist_utils*"]
+
+[tool.setuptools.package-data]
+"kiassist_utils.blocks" = ["data/*.json"]

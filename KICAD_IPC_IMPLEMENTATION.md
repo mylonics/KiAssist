@@ -1,5 +1,7 @@
 # KiCAD IPC Instance Detection Implementation
 
+> This describes the first version of KiAssist, which was written in Rust. [KICAD_INTERFACE_REFERENCE.md](KICAD_INTERFACE_REFERENCE.md) describes the current one.
+
 ## Overview
 
 This implementation provides robust client IPC handling for detecting and connecting to multiple KiCAD instances. It uses the official `kicad-api-rs` library (v0.1.0) which provides Rust bindings to the KiCAD IPC API.

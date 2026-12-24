@@ -572,48 +572,68 @@ def _ultralibrarian_search(mpn: str) -> Optional[CadSource]:
 # ---------------------------------------------------------------------------
 
 
-def _jlcpcb_search(keyword: str) -> Dict[str, Any]:
-    """Search the JLCPCB component library by keyword (MPN, description, etc.).
+def same_part_number(a: str, b: str) -> bool:
+    """Say if two part numbers are the same, however they are written."""
+    left, right = (re.sub(r"[^a-z0-9]", "", text.lower()) for text in (a, b))
+    return bool(left) and left == right
 
-    Uses ``EasyedaApi.search_jlcpcb_components`` which queries the JLCPCB
-    parts API.  This works even for parts that are out of stock on
-    DigiKey/Octopart, because JLCPCB maintains its own catalogue.
 
-    Returns
-    -------
-    dict
-        ``{"found": True/False, "lcsc_pn": ..., "mpn": ..., "brand": ...,
-        "description": ..., "datasheet": ..., "package": ..., "stock": ...}``
+def jlcpcb_parts(keyword: str, limit: int = 10) -> List[Dict[str, Any]]:
+    """Search JLCPCB's catalogue for a part number or a description.
+
+    Works for parts that are out of stock elsewhere, because JLCPCB keeps its
+    own catalogue.  Returns rows with ``lcsc_pn``, ``mpn``, ``brand``,
+    ``description``, ``datasheet``, ``package``, ``category``, ``stock``,
+    ``basic``, ``min_qty``, ``url`` and ``price_breaks`` (quantity and price
+    per part in US dollars, smallest quantity first).
     """
     try:
         from easyeda2kicad.easyeda.easyeda_api import EasyedaApi  # type: ignore
 
         api = EasyedaApi()
         _rate_limit("jlcpcb")
-        data = api.search_jlcpcb_components(keyword, page_size=3)
+        data = api.search_jlcpcb_components(keyword, page_size=limit)
     except ImportError:
         logger.debug("easyeda2kicad not available for JLCPCB search")
-        return {"found": False}
+        return []
     except Exception as exc:
         logger.warning("JLCPCB search failed: %s", exc)
-        return {"found": False}
+        return []
+    return [
+        {
+            "lcsc_pn": hit.get("lcsc") or "",
+            "mpn": hit.get("model") or "",
+            "brand": hit.get("brand") or "",
+            "description": hit.get("description") or "",
+            "datasheet": hit.get("datasheet") or "",
+            "package": hit.get("package") or "",
+            "category": hit.get("category") or "",
+            "stock": hit.get("stock") or 0,
+            "basic": hit.get("type") == "Basic",
+            "min_qty": hit.get("min_qty") or 1,
+            "url": hit.get("url") or "",
+            "price_breaks": [
+                {"quantity": step["qty"], "price": step["price"]}
+                for step in hit.get("price_breaks") or [] if step.get("qty") and step.get("price") is not None
+            ],
+        }
+        for hit in data.get("results") or []
+    ]
 
-    results = data.get("results") or []
-    if not results:
-        return {"found": False}
 
-    # Pick the first result (best match)
-    hit = results[0]
-    return {
-        "found": True,
-        "lcsc_pn": hit.get("lcsc", ""),
-        "mpn": hit.get("model", ""),
-        "brand": hit.get("brand", ""),
-        "description": hit.get("description", ""),
-        "datasheet": hit.get("datasheet", ""),
-        "package": hit.get("package", ""),
-        "stock": hit.get("stock", 0),
-    }
+def _jlcpcb_search(keyword: str) -> Dict[str, Any]:
+    """Return JLCPCB's best match for *keyword*, or ``{"found": False}``.
+
+    The part with exactly this number wins over the first one listed.
+    """
+    parts = jlcpcb_parts(keyword)
+    if not parts:
+        return {"found": False}
+    exact = (
+        part for part in parts
+        if part["lcsc_pn"].upper() == keyword.strip().upper() or same_part_number(part["mpn"], keyword)
+    )
+    return {"found": True, **next(exact, parts[0])}
 
 
 # ---------------------------------------------------------------------------

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, nextTick, watch, onMounted, onUnmounted } from 'vue';
+import { getApi } from '../composables/useApi';
 
 export interface LLMLogEntry {
   id: string;
@@ -23,6 +24,11 @@ export interface LLMLogEntry {
   error: string;
   done: boolean;
 }
+
+const props = withDefaults(defineProps<{
+  /** Poll only while the panel is visible; it catches up when shown. */
+  active?: boolean;
+}>(), { active: true });
 
 const entries = ref<LLMLogEntry[]>([]);
 const expandedIds = ref<Set<string>>(new Set());
@@ -72,8 +78,8 @@ function clearEntries() {
   expandedIds.value = new Set();
   expandedSections.value = new Set();
   lastSeenId = null;
-  if (window.pywebview?.api) {
-    window.pywebview.api.clear_llm_log();
+  if (getApi()) {
+    getApi()!.clear_llm_log();
   }
 }
 
@@ -87,7 +93,7 @@ function scrollToBottom() {
 }
 
 async function fetchLog() {
-  if (!window.pywebview?.api) return;
+  if (!getApi()) return;
   try {
     // Determine the fetch point: if there are pending (not-done) entries we
     // already have, re-fetch from the entry *before* the first pending one
@@ -100,7 +106,7 @@ async function fetchLog() {
       fetchSinceId = idx > 0 ? entries.value[idx - 1].id : null;
     }
 
-    const result = await window.pywebview.api.get_llm_log(fetchSinceId);
+    const result = await getApi()!.get_llm_log(fetchSinceId);
     if (result.success && result.entries && result.entries.length > 0) {
       for (const entry of result.entries) {
         // Check if we already have this entry (dedup/update)
@@ -145,12 +151,48 @@ function stopPolling() {
 }
 
 onMounted(() => {
-  startPolling();
+  if (props.active) startPolling();
+});
+
+watch(() => props.active, (active) => {
+  if (active) startPolling();
+  else stopPolling();
 });
 
 onUnmounted(() => {
   stopPolling();
 });
+
+/**
+ * P1.11: scroll to and expand the entry with the given log id.  Called
+ * by App.vue when the user clicks a "🪵 log" link on a chat bubble.
+ */
+async function scrollToEntry(entryId: string) {
+  if (!entryId) return;
+  if (!entries.value.some(e => e.id === entryId)) await fetchLog();
+  // Make sure it's expanded so the user sees the full payload.
+  if (!expandedIds.value.has(entryId)) {
+    expandedIds.value.add(entryId);
+    expandedIds.value = new Set(expandedIds.value);
+  }
+  // Disable auto-scroll briefly so the user-driven scroll wins.
+  const wasAuto = autoScroll.value;
+  autoScroll.value = false;
+  // Defer to give Vue time to re-render the expanded entry.
+  setTimeout(() => {
+    const el = scrollContainer.value?.querySelector<HTMLElement>(
+      `[data-entry-id="${CSS.escape(entryId)}"]`,
+    );
+    if (el && scrollContainer.value) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      el.classList.add('llm-entry-flash');
+      setTimeout(() => el.classList.remove('llm-entry-flash'), 1500);
+    }
+    autoScroll.value = wasAuto;
+  }, 50);
+}
+
+defineExpose({ scrollToEntry });
 
 function formatTime(timestamp: number): string {
   const d = new Date(timestamp * 1000);
@@ -270,6 +312,7 @@ watch(() => entries.value.length, () => {
       <div
         v-for="entry in filteredEntries"
         :key="entry.id"
+        :data-entry-id="entry.id"
         :class="['llm-entry', { expanded: expandedIds.has(entry.id), error: !!entry.error, pending: !entry.done }]"
         @click="toggleExpanded(entry.id)"
       >
@@ -1021,5 +1064,12 @@ watch(() => entries.value.length, () => {
 .tool-result-content::-webkit-scrollbar-thumb {
   background: var(--border-color);
   border-radius: 2px;
+}
+
+/* Briefly highlight an entry when deep-linked from a chat bubble. */
+.llm-entry-flash {
+  outline: 2px solid var(--accent-color, #5865f2);
+  outline-offset: 2px;
+  transition: outline-color 1.5s ease;
 }
 </style>

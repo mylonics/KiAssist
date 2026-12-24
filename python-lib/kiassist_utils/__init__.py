@@ -1,10 +1,12 @@
 """KiAssist Utilities Package
 
 Python-based backend for KiAssist - KiCAD AI Assistant.
-Provides API key management, Gemini integration, and KiCad IPC detection.
+Provides the AI providers, the KiCad tools and the API of the user interface.
 """
 
 __version__ = "0.1.0"
+
+import sys
 
 from .api_key import ApiKeyStore
 from .exceptions import (
@@ -14,13 +16,10 @@ from .exceptions import (
     SymbolLibParseError,
     PCBParseError,
     APIKeyError,
-    IPCError,
     ProviderError,
     ConfigError,
     PathValidationError,
 )
-from .gemini import GeminiAPI
-from .kicad_ipc import detect_kicad_instances, KiCadInstance, get_open_project_paths, is_project_open
 from .recent_projects import RecentProjectsStore, validate_kicad_project_path
 
 _loading_main = False
@@ -33,6 +32,10 @@ def __getattr__(name: str):
     RuntimeWarning because the module appears in sys.modules before it is
     executed as ``__main__``."""
     global _loading_main
+    if name == "GeminiAPI":
+        from .gemini import GeminiAPI as _gemini_api
+        setattr(sys.modules[__name__], name, _gemini_api)
+        return _gemini_api
     if name in ("KiAssistAPI", "main"):
         if _loading_main:
             # Prevent infinite recursion: _handle_fromlist re-enters
@@ -49,10 +52,6 @@ def __getattr__(name: str):
 __all__ = [
     "ApiKeyStore",
     "GeminiAPI",
-    "detect_kicad_instances",
-    "KiCadInstance",
-    "get_open_project_paths",
-    "is_project_open",
     "RecentProjectsStore",
     "validate_kicad_project_path",
     "KiAssistAPI",

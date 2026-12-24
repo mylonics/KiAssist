@@ -30,6 +30,7 @@ from google.genai import errors, types
 
 from .base import (
     AIChunk,
+    AIImage,
     AIMessage,
     AIProvider,
     AIResponse,
@@ -164,6 +165,7 @@ def _messages_to_gemini(
         if msg.role in ("user", "assistant"):
             parts: List[types.Part] = []
 
+            parts += [_image_part(image) for image in msg.images]
             if msg.content:
                 parts.append(types.Part(text=msg.content))
 
@@ -203,10 +205,15 @@ def _messages_to_gemini(
                         )
                     )
                 )
+                parts += [_image_part(image) for image in tr.images]
             if parts:
                 contents.append(types.Content(role="user", parts=parts))
 
     return contents
+
+
+def _image_part(image: AIImage) -> types.Part:
+    return types.Part(inline_data=types.Blob(data=image.data, mime_type=image.media_type))
 
 
 def _extract_tool_calls(response: Any) -> List[AIToolCall]:
@@ -270,6 +277,9 @@ class GeminiProvider(AIProvider):
 
     def get_max_output_tokens(self) -> int:
         return _MAX_OUTPUT_TOKENS.get(self._model_name, 65_536)
+
+    def supports_images(self) -> bool:
+        return True
 
     def supports_tool_calling(self) -> bool:
         return True

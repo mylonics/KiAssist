@@ -1,52 +1,34 @@
 @echo off
-REM Startup script for KiAssist (Windows)
+REM Start KiAssist from a source checkout (Windows).
+REM   start.bat [--debug]    extra arguments are passed to the app
+REM Dependencies and the frontend are only rebuilt when they changed.
+setlocal
+cd /d "%~dp0"
 
-echo Starting KiAssist...
-
-REM Bootstrap environment if venv doesn't exist
-if not exist "venv\" (
-    echo No virtual environment found – running first-time setup...
+if not exist "venv\Scripts\python.exe" (
+    echo No virtual environment found - running first-time setup...
     call setup_env.bat
-    if errorlevel 1 (
-        echo Error: Environment setup failed.
-        exit /b 1
-    )
+    if errorlevel 1 goto :fail
 )
+set "VPY=%CD%\venv\Scripts\python.exe"
 
-REM Activate virtual environment
-call venv\Scripts\activate.bat
+"%VPY%" -c "import sys; sys.exit(0 if sys.version_info[:2]==(3,12) else 1)"
 if errorlevel 1 (
-    echo Error: Failed to activate virtual environment.
-    exit /b 1
+    echo ERROR: The venv does not use Python 3.12. Delete the venv folder and run setup_env.bat.
+    goto :fail
 )
 
-REM Quick sanity check – correct Python version in venv?
-python -c "import sys; v=sys.version_info; exit(0 if v.minor==12 and v.major==3 else 1)" 2>nul
-if errorlevel 1 (
-    echo Error: venv uses an incompatible Python version. Python 3.12 is required.
-    echo        Delete the venv folder and re-run setup_env.bat.
-    exit /b 1
-)
+"%VPY%" scripts\dev_env.py ensure-all
+if errorlevel 1 goto :fail
 
-REM Install / update Python dependencies
-echo Checking Python dependencies...
-cd python-lib
-python -m pip install -e ".[ai]" -q >nul 2>&1
-if errorlevel 1 (
-    echo Warning: Failed to install Python dependencies.
-    cd ..
-    exit /b 1
-)
-cd ..
+echo Launching KiAssist...
+"%VPY%" -m kiassist_utils.main %*
+if errorlevel 1 goto :fail
+exit /b 0
 
-REM Build frontend
-echo Building frontend...
-call npm run build
-if errorlevel 1 (
-    echo Error: Failed to build frontend.
-    exit /b 1
-)
-
-REM Run the Python application
-echo Launching application...
-python -m kiassist_utils.main
+:fail
+echo.
+echo KiAssist did not start correctly. See the messages above.
+echo Application log: %USERPROFILE%\.kiassist\logs\kiassist.log
+pause
+exit /b 1

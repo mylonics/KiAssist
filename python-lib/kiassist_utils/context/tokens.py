@@ -1,12 +1,15 @@
 """Token counting and context-window management.
 
-:class:`ContextWindowManager` tracks cumulative token usage across a
-conversation and automatically triggers a summarisation step when token usage
-reaches a configurable fraction of the model's context window.
+:class:`ContextWindowManager` knows how full the model's context window is and
+summarises older messages when it gets close to the limit.
 
-It also provides :meth:`~ContextWindowManager.trim_tool_result` which
-truncates over-long tool outputs so they do not fill up the context window with
-raw data that is rarely needed verbatim.
+Every request carries the whole conversation again, so the size of the
+conversation is the size of the *latest* request.  Adding requests up would
+count the same messages over and over.
+
+It also provides :meth:`~ContextWindowManager.fit_tool_result`, which shortens
+large tool outputs to whole records; see
+:mod:`kiassist_utils.context.tool_results`.
 
 Example::
 
@@ -24,20 +27,36 @@ Example::
     manager.track_usage({"input_tokens": 512, "output_tokens": 128})
 
     # Before each request, check and potentially summarise:
-    messages = manager.maybe_summarize(messages, provider, system_prompt)
+    messages = manager.maybe_summarize(messages, provider)
 """
 
 from __future__ import annotations
 
+import json
 import logging
-from typing import Any, Callable, Dict, List, Optional
+from dataclasses import replace
+from typing import Any, Dict, List, Optional
 
-from ..ai.base import AIMessage, AIResponse, AIProvider
+from ..ai.base import AIMessage, AIProvider, AIResponse
+from .tool_results import ToolResultPager
 
 logger = logging.getLogger(__name__)
 
-# Sentinel appended to truncated tool results so the AI knows there is more.
-_TRUNCATION_SUFFIX = "\n...[truncated]"
+# Bounds for the largest tool result, in characters.  In between, a result may
+# use about 3 % of the window (an eighth of its token count, in characters).
+_MIN_RESULT_CHARS = 4_000
+_MAX_RESULT_CHARS = 16_000
+
+_SUMMARY_PROMPT = (
+    "Below is the earlier part of a conversation between a user and an "
+    "electronics design assistant working in KiCad. Write a summary that will "
+    "replace it, so that the assistant can carry on without it. Keep: what the "
+    "user asked for and any limits they set, decisions and the reasons for "
+    "them, exact names and values (reference designators, part numbers, nets, "
+    "file paths), what was changed and checked, and what is still open. "
+    "Write only the summary."
+)
+_SUMMARY_HEADER = "[Summary of the earlier conversation, which is no longer shown]"
 
 
 def usage_to_tokens(usage: Dict[str, int]) -> int:
@@ -80,8 +99,8 @@ class ContextWindowManager:
                              Obtained from :meth:`AIProvider.get_context_window`.
         summarize_threshold: Fraction of *context_window* at which
                              summarisation is triggered (default 0.8 = 80 %).
-        result_max_chars:    Maximum character length of a single tool result
-                             before it is truncated.  Defaults to 4 000.
+        result_max_chars:    Largest tool result, in characters, that is
+                             shown in full.  Defaults to 4 000.
         protected_tail:      Number of most-recent messages that are never
                              included in the summarisation prompt (they are
                              appended after the summary).  Defaults to 5.
@@ -105,9 +124,9 @@ class ContextWindowManager:
 
         self._context_window = context_window
         self._summarize_threshold = summarize_threshold
-        self._result_max_chars = result_max_chars
         self._protected_tail = protected_tail
-        self._total_tokens: int = 0
+        self._current_tokens: int = 0
+        self.pager = ToolResultPager(result_max_chars)
 
     # ------------------------------------------------------------------
     # Public API
@@ -118,7 +137,7 @@ class ContextWindowManager:
         cls,
         provider: AIProvider,
         summarize_threshold: float = 0.8,
-        result_max_chars: int = 4_000,
+        result_max_chars: Optional[int] = None,
         protected_tail: int = 5,
     ) -> "ContextWindowManager":
         """Construct a manager sized to *provider*'s context window.
@@ -126,23 +145,27 @@ class ContextWindowManager:
         Args:
             provider: An :class:`~kiassist_utils.ai.base.AIProvider` instance.
             summarize_threshold: See :class:`ContextWindowManager`.
-            result_max_chars:    See :class:`ContextWindowManager`.
+            result_max_chars:    See :class:`ContextWindowManager`.  By default
+                                 it grows with the context window.
             protected_tail:      See :class:`ContextWindowManager`.
 
         Returns:
             A configured :class:`ContextWindowManager`.
         """
+        window = provider.get_context_window()
+        if result_max_chars is None:
+            result_max_chars = min(_MAX_RESULT_CHARS, max(_MIN_RESULT_CHARS, window // 8))
         return cls(
-            context_window=provider.get_context_window(),
+            context_window=window,
             summarize_threshold=summarize_threshold,
             result_max_chars=result_max_chars,
             protected_tail=protected_tail,
         )
 
     @property
-    def total_tokens(self) -> int:
-        """Cumulative token count recorded via :meth:`track_usage`."""
-        return self._total_tokens
+    def current_tokens(self) -> int:
+        """Size of the conversation as of the latest request."""
+        return self._current_tokens
 
     @property
     def context_window(self) -> int:
@@ -155,56 +178,54 @@ class ContextWindowManager:
         return self._summarize_threshold
 
     def track_usage(self, usage: Dict[str, int]) -> None:
-        """Record token usage reported by the provider for a single turn.
+        """Record the token usage the provider reported for the latest request.
 
         The *usage* dict may contain any of the provider-specific keys such as
         ``input_tokens``, ``output_tokens``, ``total_tokens``, ``prompt_tokens``,
-        ``completion_tokens``, etc.  Delegates to :func:`usage_to_tokens` to
-        derive the best-effort total without double-counting.
+        ``completion_tokens``, etc.  Its total replaces the previous one: the
+        prompt already holds the whole conversation, and the reply becomes part
+        of the next prompt.  A dict without any count is ignored.
 
         Args:
             usage: Token-usage dict from :attr:`AIResponse.usage`.
         """
-        self._total_tokens += usage_to_tokens(usage)
+        tokens = usage_to_tokens(usage)
+        if tokens:
+            self._current_tokens = tokens
 
     def reset(self) -> None:
-        """Reset cumulative token counter to zero."""
-        self._total_tokens = 0
+        """Forget the last known size, e.g. when another conversation starts."""
+        self._current_tokens = 0
 
     def is_near_limit(self) -> bool:
-        """Return ``True`` if token usage has reached the summarise threshold."""
-        return self._total_tokens >= self._context_window * self._summarize_threshold
+        """Return ``True`` if the conversation has reached the summarise threshold."""
+        return self._current_tokens >= self._context_window * self._summarize_threshold
 
-    def trim_tool_result(self, content: str) -> str:
-        """Truncate *content* if it exceeds :attr:`result_max_chars`.
+    def fit_tool_result(self, result: Any) -> str:
+        """Return *result* as text, shortened to whole records when too large.
 
         Args:
-            content: Raw tool-result string.
-
-        Returns:
-            Original string if within budget; otherwise the first
-            ``result_max_chars`` characters followed by a truncation notice.
+            result: The tool's return value, or its text.
         """
-        if len(content) <= self._result_max_chars:
-            return content
-        return content[: self._result_max_chars] + _TRUNCATION_SUFFIX
+        return self.pager.fit(result)
 
     def maybe_summarize(
         self,
         messages: List[AIMessage],
         provider: AIProvider,
-        system_prompt: Optional[str] = None,
     ) -> List[AIMessage]:
-        """Summarise the conversation if token usage is near the limit.
+        """Summarise the conversation if it is close to the context limit.
 
         When :meth:`is_near_limit` returns ``True``, the messages older than
-        ``protected_tail`` are replaced with a single assistant summary message.
-        The :attr:`total_tokens` counter is reset after summarisation.
+        ``protected_tail`` are replaced with a summary.  The new history starts
+        with a user message, as providers require, and a tool call always stays
+        together with its results.
+
+        This waits for the provider; call it off the event loop.
 
         Args:
-            messages:      Current conversation history.
-            provider:      AI provider used to generate the summary.
-            system_prompt: Optional system prompt forwarded to the provider.
+            messages: Current conversation history.
+            provider: AI provider used to generate the summary.
 
         Returns:
             Updated message list (either the original or summarised version).
@@ -212,47 +233,57 @@ class ContextWindowManager:
         if not self.is_near_limit():
             return messages
 
-        tail_count = min(self._protected_tail, len(messages))
-        head = messages[: len(messages) - tail_count]
-        tail = messages[len(messages) - tail_count :]
-
+        split = max(len(messages) - self._protected_tail, 0)
+        while split > 0 and split < len(messages) and messages[split].role == "tool":
+            split -= 1  # keep the call that these results answer
+        head, tail = messages[:split], messages[split:]
         if not head:
             # Nothing to summarise — conversation is very short
             return messages
 
         logger.info(
             "Context window at %.0f%% (%d / %d tokens). Summarising %d messages.",
-            100 * self._total_tokens / self._context_window,
-            self._total_tokens,
+            100 * self._current_tokens / self._context_window,
+            self._current_tokens,
             self._context_window,
             len(head),
         )
 
-        # Build a summarisation prompt
-        summary_request = AIMessage(
+        # The old messages are sent as text rather than as turns: providers
+        # reject tool calls in the history when no tools are offered.
+        request = AIMessage(
             role="user",
-            content=(
-                "Please provide a concise summary of our conversation so far, "
-                "capturing the key design decisions, tool results, and any "
-                "unresolved questions.  This summary will replace the full "
-                "history in your context window."
-            ),
+            content=f"{_SUMMARY_PROMPT}\n\n<conversation>\n{_transcript(head)}\n</conversation>",
         )
-
         try:
-            response: AIResponse = provider.chat(
-                head + [summary_request],
-                system_prompt=system_prompt,
-            )
-            summary_text = response.content or "(No summary generated.)"
+            response: AIResponse = provider.chat([request])
         except Exception as exc:  # noqa: BLE001
             logger.warning("Summarisation failed: %s — keeping original messages.", exc)
             return messages
-
-        summary_message = AIMessage(
-            role="assistant",
-            content=f"[Conversation summary]\n{summary_text}",
-        )
+        if not response.content.strip():
+            logger.warning("Summarisation returned nothing — keeping original messages.")
+            return messages
 
         self.reset()
-        return [summary_message] + list(tail)
+        summary = f"{_SUMMARY_HEADER}\n{response.content.strip()}"
+        # Reasoning kept by the provider refers to the messages just removed.
+        rest = [replace(m, provider_content=None) if m.provider_content else m for m in tail]
+        if rest and rest[0].role == "user":
+            # Two user messages in a row are rejected by some local models.
+            first = replace(rest[0], content=f"{summary}\n\n[Next message]\n{rest[0].content}")
+            return [first] + rest[1:]
+        return [AIMessage(role="user", content=summary)] + rest
+
+
+def _transcript(messages: List[AIMessage]) -> str:
+    """Write *messages* out as plain text for the summary request."""
+    lines: List[str] = []
+    for msg in messages:
+        if msg.content:
+            lines.append(f"{msg.role.upper()}: {msg.content}")
+        for call in msg.tool_calls:
+            arguments = json.dumps(call.arguments, ensure_ascii=False, default=str)
+            lines.append(f"TOOL CALL {call.name}: {arguments}")
+        for result in msg.tool_results:
+            lines.append(f"TOOL {'ERROR' if result.is_error else 'RESULT'}: {result.content}")
+    return "\n\n".join(lines)

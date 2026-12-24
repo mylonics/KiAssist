@@ -8,13 +8,20 @@ crash.
 Schema of each line::
 
     {
+        "id":         "9f1c...",       // stable entry id (absent in old files)
         "session_id": "abc123",
         "timestamp":  "2024-01-15T10:30:00.000000",
         "role":       "user" | "assistant" | "tool",
         "content":    "...",
         "tool_calls": [...],   // serialised AIToolCall dicts, may be []
         "tool_results": [...], // serialised AIToolResult dicts, may be []
-        "token_count": 42      // provider-reported tokens for this turn, or 0
+        "token_count": 42,     // provider-reported tokens for this turn, or 0
+        "images":     [...],   // optional; pictures of a user message, as files
+                               // in the folder "images" next to this one
+        "meta":       {...},   // optional display data (thinking, tools used,
+                               // provider/model, usage, error) for the UI
+        "ui_only":    true     // optional; shown in the UI, never sent to
+                               // the model (e.g. error cards)
     }
 
 Example usage::
@@ -31,15 +38,18 @@ Example usage::
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Any
 
-from ..ai.base import AIMessage, AIToolCall, AIToolResult
+from ..ai.base import AIImage, AIMessage, AIToolCall, AIToolResult
+from ..config_store import keep_private
 
 
 # ---------------------------------------------------------------------------
@@ -52,11 +62,14 @@ def _tool_call_to_dict(tc: AIToolCall) -> Dict[str, Any]:
 
 
 def _tool_result_to_dict(tr: AIToolResult) -> Dict[str, Any]:
-    return {
+    entry: Dict[str, Any] = {
         "tool_call_id": tr.tool_call_id,
         "content": tr.content,
         "is_error": tr.is_error,
     }
+    if tr.tool_names:
+        entry["tool_names"] = list(tr.tool_names)
+    return entry
 
 
 def _tool_call_from_dict(d: Dict[str, Any]) -> AIToolCall:
@@ -68,6 +81,7 @@ def _tool_result_from_dict(d: Dict[str, Any]) -> AIToolResult:
         tool_call_id=d["tool_call_id"],
         content=d.get("content", ""),
         is_error=d.get("is_error", False),
+        tool_names=list(d.get("tool_names") or []),
     )
 
 
@@ -75,8 +89,11 @@ def _message_to_entry(
     session_id: str,
     message: AIMessage,
     token_count: int = 0,
+    meta: Optional[Dict[str, Any]] = None,
+    ui_only: bool = False,
 ) -> Dict[str, Any]:
-    return {
+    entry: Dict[str, Any] = {
+        "id": uuid.uuid4().hex,
         "session_id": session_id,
         "timestamp": datetime.now(tz=timezone.utc).isoformat(),
         "role": message.role,
@@ -85,6 +102,11 @@ def _message_to_entry(
         "tool_results": [_tool_result_to_dict(tr) for tr in message.tool_results],
         "token_count": token_count,
     }
+    if meta:
+        entry["meta"] = meta
+    if ui_only:
+        entry["ui_only"] = True
+    return entry
 
 
 def _entry_to_message(entry: Dict[str, Any]) -> AIMessage:
@@ -96,6 +118,27 @@ def _entry_to_message(entry: Dict[str, Any]) -> AIMessage:
             _tool_result_from_dict(d) for d in entry.get("tool_results", [])
         ],
     )
+
+
+def _global_home() -> Path:
+    from ..config_store import kiassist_home
+
+    return kiassist_home()
+
+
+# One lock per history file: the streaming thread appends while UI calls
+# may rewrite (truncate / purge) the same file.
+_FILE_LOCKS: Dict[str, threading.RLock] = {}
+_FILE_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_for(path: Path) -> threading.RLock:
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _FILE_LOCKS_GUARD:
+        lock = _FILE_LOCKS.get(key)
+        if lock is None:
+            lock = _FILE_LOCKS[key] = threading.RLock()
+        return lock
 
 
 # ---------------------------------------------------------------------------
@@ -117,11 +160,17 @@ class ConversationStore:
     semantics.
     """
 
-    def __init__(self, project_path: str | Path) -> None:
+    def __init__(self, project_path: str | Path, store_dir: Optional[str | Path] = None) -> None:
         p = Path(project_path)
         self._project_dir: Path = p.parent if p.is_file() else p
-        self._store_dir: Path = self._project_dir / ".kiassist"
+        self._store_dir: Path = Path(store_dir) if store_dir else self._project_dir / ".kiassist"
         self._history_path: Path = self._store_dir / "history.jsonl"
+
+    @classmethod
+    def global_store(cls) -> "ConversationStore":
+        """History used when no project is selected (``<kiassist home>``)."""
+        home = _global_home()
+        return cls(home, store_dir=home)
 
     # ------------------------------------------------------------------
     # Public API
@@ -141,20 +190,27 @@ class ConversationStore:
         session_id: str,
         message: AIMessage,
         token_count: int = 0,
-    ) -> None:
-        """Append *message* to the history file.
+        meta: Optional[Dict[str, Any]] = None,
+        ui_only: bool = False,
+    ) -> str:
+        """Append *message* to the history file and return its entry id.
 
         Args:
             session_id:  Session this message belongs to.
             message:     :class:`~kiassist_utils.ai.base.AIMessage` to record.
             token_count: Provider-reported token count for this turn (0 if
                          unknown).
+            meta:        Optional display metadata for the UI.
+            ui_only:     Store for display only; never sent to the model.
         """
         self._ensure_store_dir()
-        entry = _message_to_entry(session_id, message, token_count)
+        entry = _message_to_entry(session_id, message, token_count, meta, ui_only)
+        if message.images:
+            entry["images"] = [self._save_image(image) for image in message.images]
         line = json.dumps(entry, ensure_ascii=False) + "\n"
-        with open(self._history_path, "a", encoding="utf-8") as fh:
-            fh.write(line)
+        with _lock_for(self._history_path):
+            with open(self._history_path, "a", encoding="utf-8") as fh:
+                fh.write(line)
 
         # Auto-purge when the history file exceeds 10 MB to prevent
         # unbounded growth.
@@ -164,6 +220,7 @@ class ConversationStore:
                 self.purge_old()
         except OSError:
             pass
+        return entry["id"]
 
     def load_session(self, session_id: str) -> List[AIMessage]:
         """Return all messages for *session_id* in chronological order.
@@ -179,8 +236,98 @@ class ConversationStore:
         messages: List[AIMessage] = []
         for entry in self._iter_entries():
             if entry.get("session_id") == session_id:
-                messages.append(_entry_to_message(entry))
+                messages.append(self.message_of(entry))
         return messages
+
+    def message_of(self, entry: Dict[str, Any]) -> AIMessage:
+        """Return an entry as the model gets it, with its pictures."""
+        message = _entry_to_message(entry)
+        for saved in entry.get("images") or []:
+            try:
+                message.images.append(AIImage((self._image_dir / saved["file"]).read_bytes(), saved["media_type"]))
+            except (OSError, KeyError):
+                message.content += "\n\n[A picture was here, but its file is gone.]"
+        return message
+
+    @property
+    def _image_dir(self) -> Path:
+        return self._store_dir / "images"
+
+    def _save_image(self, image: AIImage) -> Dict[str, str]:
+        name = f"{hashlib.sha256(image.data).hexdigest()[:24]}.{image.media_type.rsplit('/', 1)[-1]}"
+        file = self._image_dir / name
+        if not file.exists():
+            self._image_dir.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(image.data)
+        return {"file": name, "media_type": image.media_type}
+
+    def image_url(self, name: str) -> str:
+        """Return a saved picture for a window to show, or ``""`` when it is gone."""
+        file = self._image_dir / Path(name).name
+        try:
+            return AIImage(file.read_bytes(), f"image/{file.suffix[1:]}").data_url
+        except OSError:
+            return ""
+
+    def load_session_entries(self, session_id: str) -> List[Dict[str, Any]]:
+        """Return the raw entries of *session_id* (each with an ``id``).
+
+        Entries written before ids existed get a positional id
+        (``legacy-<n>``) that :meth:`truncate_from` understands.
+        """
+        entries: List[Dict[str, Any]] = []
+        for entry in self._iter_entries():
+            if entry.get("session_id") == session_id:
+                entry.setdefault("id", f"legacy-{len(entries)}")
+                entries.append(entry)
+        return entries
+
+    def truncate_from(self, session_id: str, entry_id: str) -> int:
+        """Delete entry *entry_id* of *session_id* and everything after it.
+
+        Used to rewind a conversation before regenerating or editing a turn.
+        Returns the number of entries removed (0 if the id is unknown).
+        """
+        with _lock_for(self._history_path):
+            kept: List[Dict[str, Any]] = []
+            index_in_session = 0
+            cutting = False
+            removed = 0
+            for entry in list(self._iter_entries()):
+                if entry.get("session_id") != session_id:
+                    kept.append(entry)
+                    continue
+                eid = entry.get("id") or f"legacy-{index_in_session}"
+                index_in_session += 1
+                if eid == entry_id:
+                    cutting = True
+                if cutting:
+                    removed += 1
+                else:
+                    kept.append(entry)
+            if removed:
+                self._rewrite(kept)
+            return removed
+
+    def add_to_message(self, session_id: str, entry_id: str, note: str) -> None:
+        """Add *note* to a user message for the model.  Windows go on showing the message as it was."""
+        with _lock_for(self._history_path):
+            entries = list(self._iter_entries())
+            for entry in entries:
+                if entry.get("id") == entry_id and entry.get("session_id") == session_id:
+                    text = entry.get("content", "")
+                    entry["meta"] = {"display_text": text, **(entry.get("meta") or {})}
+                    entry["content"] = f"{text}\n\n{note}"
+                    self._rewrite(entries)
+                    return
+
+    def last_plan(self, session_id: str) -> Optional[Dict[str, Any]]:
+        """Return the plan of a session as its last reply left it."""
+        plan = None
+        for entry in self._iter_entries():
+            if entry.get("session_id") == session_id:
+                plan = (entry.get("meta") or {}).get("plan") or plan
+        return plan
 
     def list_sessions(self) -> List[Dict[str, Any]]:
         """Return metadata for every session in the history file.
@@ -206,6 +353,8 @@ class ConversationStore:
                 }
             sessions[sid]["last_at"] = ts
             sessions[sid]["message_count"] += 1
+            if entry.get("role") == "user" and entry.get("content") and "title" not in sessions[sid]:
+                sessions[sid]["title"] = str(entry["content"])[:80]
         return list(sessions.values())
 
     def purge_old(self, max_sessions: int = 100) -> int:
@@ -217,6 +366,10 @@ class ConversationStore:
         Returns:
             Number of sessions removed.
         """
+        with _lock_for(self._history_path):
+            return self._purge_old_locked(max_sessions)
+
+    def _purge_old_locked(self, max_sessions: int) -> int:
         all_entries = list(self._iter_entries())
         if not all_entries:
             return 0
@@ -245,12 +398,13 @@ class ConversationStore:
         Returns:
             Number of entries deleted.
         """
-        all_entries = list(self._iter_entries())
-        kept = [e for e in all_entries if e.get("session_id") != session_id]
-        removed = len(all_entries) - len(kept)
-        if removed:
-            self._rewrite(kept)
-        return removed
+        with _lock_for(self._history_path):
+            all_entries = list(self._iter_entries())
+            kept = [e for e in all_entries if e.get("session_id") != session_id]
+            removed = len(all_entries) - len(kept)
+            if removed:
+                self._rewrite(kept)
+            return removed
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -258,6 +412,8 @@ class ConversationStore:
 
     def _ensure_store_dir(self) -> None:
         self._store_dir.mkdir(parents=True, exist_ok=True)
+        if self._store_dir.name == ".kiassist" and self._store_dir != _global_home():
+            keep_private(self._store_dir)
 
     def _iter_entries(self):
         """Yield parsed JSON dicts from the history file, skipping bad lines."""
@@ -295,8 +451,17 @@ class ConversationStore:
                 for entry in entries:
                     fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
             os.replace(tmp_path, self._history_path)
+            self._remove_unused_images(entries)
         except (OSError, IOError, ValueError):
             if tmp_fd is not None:
                 os.close(tmp_fd)
             tmp_path.unlink(missing_ok=True)
             raise
+
+    def _remove_unused_images(self, entries: List[Dict[str, Any]]) -> None:
+        if not self._image_dir.is_dir():
+            return
+        used = {image.get("file") for entry in entries for image in entry.get("images") or []}
+        for file in self._image_dir.iterdir():
+            if file.name not in used:
+                file.unlink(missing_ok=True)

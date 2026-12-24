@@ -25,12 +25,12 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, ClassVar, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
 # Cache format version — bump when the serialised schema changes.
-_CACHE_VERSION = 1
+_CACHE_VERSION = 3
 
 
 # ---------------------------------------------------------------------------
@@ -106,7 +106,16 @@ class LibraryIndex:
         project-local library tables.
     """
 
-    def __init__(self, project_dir: Optional[str | Path] = None) -> None:
+    #: What was read from each symbol library, by nickname and path, with the
+    #: state of its files.  Reading all of KiCad's libraries takes half a
+    #: minute, and they hardly ever change, so all indexes share this.
+    _read: ClassVar[Dict[Tuple[str, str], Tuple[str, List[SymbolEntry]]]] = {}
+
+    def __init__(
+        self,
+        project_dir: Optional[str | Path] = None,
+        defer_cache_load: bool = False,
+    ) -> None:
         self._project_dir = str(project_dir) if project_dir else None
         self._footprints: List[FootprintEntry] = []
         self._symbols: List[SymbolEntry] = []
@@ -117,12 +126,18 @@ class LibraryIndex:
         self._build_lock = threading.Lock()
         self._build_time: float = 0.0
         self._from_cache = False  # True when current data was loaded from disk cache
+        self._from_disk = False  # True when the cache on disk holds the current data
         self._discovery: Any = None  # Cached LibraryDiscovery instance
         self._rebuild_pending = False  # True when another build is queued
 
-        # Attempt to warm the index from disk cache immediately so
-        # searches can proceed while the live build runs in the background.
-        self._load_cache()
+        # Warm the index from the disk cache so searches can proceed while
+        # the live build runs.  With *defer_cache_load* this happens at the
+        # start of build_async() instead, keeping construction instant (the
+        # cache can take most of a second to parse on app startup).
+        self._cache_loaded = False
+        if not defer_cache_load:
+            self._load_cache()
+            self._cache_loaded = True
 
     # ------------------------------------------------------------------
     # Properties
@@ -171,7 +186,8 @@ class LibraryIndex:
                 t0 = time.monotonic()
                 self._do_build()
                 self._build_time = time.monotonic() - t0
-                logger.info(
+                logger.log(
+                    logging.INFO if self._build_time > 1 else logging.DEBUG,
                     "Library index built in %.2fs — %d symbols, %d footprints",
                     self._build_time,
                     len(self._symbols),
@@ -206,6 +222,9 @@ class LibraryIndex:
         self._building = True
 
         def _worker():
+            if not self._cache_loaded:
+                self._cache_loaded = True
+                self._load_cache()
             self.build()
             if callback:
                 try:
@@ -250,6 +269,7 @@ class LibraryIndex:
         if new_dir != self._project_dir:
             self._project_dir = new_dir
             self._discovery = None  # Invalidate cached discovery
+            self._from_disk = False
             # Try to load a project-specific cache immediately
             self._load_cache()
 
@@ -318,7 +338,7 @@ class LibraryIndex:
             if score > 0:
                 scored.append((score, fp))
 
-        scored.sort(key=lambda x: (-x[0], x[1].library, x[1].name))
+        scored.sort(key=lambda x: (-x[0], len(x[1].name), x[1].library, x[1].name))
         return [
             {"library": fp.library, "name": fp.name, "path": fp.path}
             for _, fp in scored[:max_results]
@@ -344,26 +364,30 @@ class LibraryIndex:
                 self.build_async()
             return []
 
-        query_lower = query.strip().lower()
-        if not query_lower:
+        query_norm = _normalize(query.strip())
+        query_tokens = _tokenize(query)
+        if not query_tokens:
             return []
 
-        results: List[Dict[str, str]] = []
+        scored: List[Tuple[int, SymbolEntry]] = []
         for sym in self._symbols:
             if library_name and sym.library != library_name:
                 continue
-            if query_lower in sym.searchable_norm:
-                results.append({
-                    "library": sym.library,
-                    "name": sym.name,
-                    "description": sym.description,
-                    "value": sym.value,
-                    "footprint": sym.footprint,
-                })
-                if len(results) >= max_results:
-                    break
+            score = self._score_symbol(sym, query_norm, query_tokens)
+            if score > 0:
+                scored.append((score, sym))
 
-        return results
+        # Among equal matches the shortest name is the plain part, not a variant.
+        scored.sort(key=lambda x: (-x[0], len(x[1].name), x[1].library, x[1].name))
+        return [_symbol_result(sym) for _, sym in scored[:max_results]]
+
+    def list_library(self, library_name: str, kind: str = "symbol", max_results: int = 50) -> List[Dict[str, str]]:
+        """Return what is in one library, by name."""
+        if kind == "symbol":
+            symbols = sorted((s for s in self._symbols if s.library == library_name), key=lambda s: s.name)
+            return [_symbol_result(sym) for sym in symbols[:max_results]]
+        footprints = sorted((f for f in self._footprints if f.library == library_name), key=lambda f: f.name)
+        return [{"library": fp.library, "name": fp.name, "path": fp.path} for fp in footprints[:max_results]]
 
     # ------------------------------------------------------------------
     # Status
@@ -422,44 +446,34 @@ class LibraryIndex:
                 fp_entries.append(entry)
 
         # --- Symbols (reads .kicad_sym files / .kicad_symdir dirs) ---
+        changed = not self._from_disk
         sym_entries: List[SymbolEntry] = []
+        libraries: Dict[Tuple[str, str], Tuple[str, List[SymbolEntry]]] = {}
         for lib_entry in disc.list_symbol_libraries():
             lib = lib_entry.nickname
             lib_norms.setdefault(lib, _normalize(lib))
             lib_tokens.setdefault(lib, _tokenize(lib))
 
-            path = disc.resolve_symbol_library(lib)
+            path = str(disc.resolve_symbol_library(lib) or "")
             if not path:
                 continue
             p = Path(path)
             if not p.exists():
                 continue
-            try:
-                sym_lib = SymbolLibrary.load(p)
-            except Exception:
-                logger.debug("Failed to load symbol library %s", lib, exc_info=True)
-                continue
+            signature = _signature(p)
+            known = self._read.get((lib, path))
+            if known is None or known[0] != signature:
+                changed = True
+                try:
+                    sym_lib = SymbolLibrary.load(p)
+                except Exception:
+                    logger.debug("Failed to load symbol library %s", lib, exc_info=True)
+                    continue
+                known = (signature, [_symbol_entry(lib, sym) for sym in sym_lib.symbols])
+            libraries[lib, path] = known
+            sym_entries.extend(known[1])
 
-            for sym in sym_lib.symbols:
-                desc = _prop_val(sym.properties, "Description")
-                value = _prop_val(sym.properties, "Value")
-                footprint = _prop_val(sym.properties, "Footprint")
-                # Build composite searchable string
-                searchable = " ".join(filter(None, [
-                    sym.name, desc, value, footprint,
-                    *(p.value or "" for p in sym.properties),
-                ]))
-                entry = SymbolEntry(
-                    library=lib,
-                    name=sym.name,
-                    description=desc,
-                    value=value,
-                    footprint=footprint,
-                    name_norm=_normalize(sym.name),
-                    name_tokens=_tokenize(sym.name),
-                    searchable_norm=searchable.lower(),
-                )
-                sym_entries.append(entry)
+        changed = changed or fp_entries != self._footprints or len(sym_entries) != len(self._symbols)
 
         # --- Atomic swap: replace all data in one go ---
         self._footprints = fp_entries
@@ -469,12 +483,38 @@ class LibraryIndex:
         self._discovery = disc
         self._from_cache = False
 
+        # Libraries of other projects stay known for this session.
+        self._read.update(libraries)
         # Persist the freshly built index to disk for next startup.
-        self._save_cache()
+        if changed:
+            self._save_cache(libraries)
+            self._from_disk = True
 
     # ------------------------------------------------------------------
-    # Internal — footprint scoring
+    # Internal — scoring
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _score_symbol(sym: SymbolEntry, query_norm: str, query_tokens: Tuple[str, ...]) -> int:
+        """Score a symbol against the query.  0 = no match.
+
+        Every word has to be somewhere: in the name, the library or the texts.
+        """
+        library = sym.library.lower()
+        if not all(token in sym.searchable_norm or token in library for token in query_tokens):
+            return 0
+        name = sym.name_norm
+        if query_norm == name or query_norm == _normalize(f"{sym.library}:{sym.name}"):
+            return 100
+        if name.startswith(query_norm):
+            return 80
+        if query_norm in name:
+            return 70
+        if all(token in name for token in query_tokens):
+            return 60
+        if query_norm in _normalize(sym.description):
+            return 40
+        return 20 + 5 * sum(token in name for token in query_tokens)
 
     def _score_fp(
         self,
@@ -502,6 +542,8 @@ class LibraryIndex:
         # Exact / substring
         if query_norm == name_norm:
             return 100
+        if name_norm.startswith(query_norm):
+            return 90
         if query_norm in name_norm:
             return 80
 
@@ -559,7 +601,7 @@ class LibraryIndex:
     def _cache_path(self) -> Path:
         return self._cache_dir() / f"lib_index_{self._cache_key()}.json"
 
-    def _save_cache(self) -> None:
+    def _save_cache(self, libraries: Dict[Tuple[str, str], Tuple[str, List[SymbolEntry]]]) -> None:
         """Serialise the current index to a JSON file."""
         try:
             data = {
@@ -569,15 +611,16 @@ class LibraryIndex:
                     {"library": fp.library, "name": fp.name, "path": fp.path}
                     for fp in self._footprints
                 ],
-                "symbols": [
+                "symbol_libraries": [
                     {
-                        "library": s.library,
-                        "name": s.name,
-                        "description": s.description,
-                        "value": s.value,
-                        "footprint": s.footprint,
+                        "library": library,
+                        "path": path,
+                        "signature": signature,
+                        "symbols": [
+                            [s.name, s.description, s.value, s.footprint, s.searchable_norm] for s in entries
+                        ],
                     }
-                    for s in self._symbols
+                    for (library, path), (signature, entries) in libraries.items()
                 ],
             }
             tmp = self._cache_path().with_suffix(".tmp")
@@ -595,18 +638,41 @@ class LibraryIndex:
 
         If successful the index is immediately marked *ready* so that
         searches can proceed while the live build runs in the background.
+        A new project has no cache; it still gets KiCad's own libraries from
+        the newest cache of another one, so that they are not read again.
         """
-        path = self._cache_path()
-        if not path.exists():
-            return
         try:
+            path = self._cache_path()
+            own = path.exists()
+            if not own:
+                others = sorted(
+                    self._cache_dir().glob("lib_index_*.json"), key=lambda p: p.stat().st_mtime, reverse=True,
+                )
+                if self._read or not others:
+                    return
+                path = others[0]
             raw = json.loads(path.read_text(encoding="utf-8"))
             if raw.get("version") != _CACHE_VERSION:
                 logger.info("Stale library cache version — ignoring")
                 return
 
+            sym_entries: List[SymbolEntry] = []
+            for item in raw["symbol_libraries"]:
+                library = item["library"]
+                entries = [
+                    SymbolEntry(
+                        library=library, name=name, description=description, value=value, footprint=footprint,
+                        name_norm=_normalize(name), name_tokens=_tokenize(name), searchable_norm=searchable,
+                    )
+                    for name, description, value, footprint, searchable in item["symbols"]
+                ]
+                self._read[library, item["path"]] = (item["signature"], entries)
+                sym_entries.extend(entries)
+            if not own:
+                return
+
             fp_entries: List[FootprintEntry] = []
-            for item in raw.get("footprints", []):
+            for item in raw["footprints"]:
                 name = item["name"]
                 lib = item["library"]
                 entry = FootprintEntry(
@@ -620,29 +686,10 @@ class LibraryIndex:
                 self._lib_norms.setdefault(lib, _normalize(lib))
                 self._lib_tokens.setdefault(lib, _tokenize(lib))
 
-            sym_entries: List[SymbolEntry] = []
-            for item in raw.get("symbols", []):
-                desc = item.get("description", "")
-                value = item.get("value", "")
-                footprint = item.get("footprint", "")
-                searchable = " ".join(filter(None, [
-                    item["name"], desc, value, footprint,
-                ]))
-                entry = SymbolEntry(
-                    library=item["library"],
-                    name=item["name"],
-                    description=desc,
-                    value=value,
-                    footprint=footprint,
-                    name_norm=_normalize(item["name"]),
-                    name_tokens=_tokenize(item["name"]),
-                    searchable_norm=searchable.lower(),
-                )
-                sym_entries.append(entry)
-
             self._footprints = fp_entries
             self._symbols = sym_entries
             self._from_cache = True
+            self._from_disk = True
             self._ready.set()
             logger.info(
                 "Library index loaded from cache (%d symbols, %d footprints)",
@@ -650,6 +697,30 @@ class LibraryIndex:
             )
         except Exception:
             logger.debug("Failed to load library index cache", exc_info=True)
+
+
+# ---------------------------------------------------------------------------
+# One index per project, for the tools
+# ---------------------------------------------------------------------------
+
+_indexes: Dict[Optional[str], LibraryIndex] = {}
+_indexes_lock = threading.Lock()
+
+
+def current_index(project_dir: Optional[str | Path] = None) -> LibraryIndex:
+    """Return an index that has seen the latest state of every library.
+
+    The very first call on a computer reads all of KiCad's libraries, which
+    takes half a minute.  After that only changed ones are read.
+    """
+    key = str(project_dir) if project_dir else None
+    with _indexes_lock:
+        index = _indexes.get(key)
+        if index is None:
+            index = _indexes[key] = LibraryIndex(key)
+    index.build()
+    index.wait_ready()
+    return index
 
 
 # ---------------------------------------------------------------------------
@@ -661,3 +732,36 @@ def _prop_val(props, name: str) -> str:
         if p.key == name:
             return p.value or ""
     return ""
+
+
+def _symbol_result(sym: SymbolEntry) -> Dict[str, str]:
+    return {
+        "library": sym.library,
+        "name": sym.name,
+        "description": sym.description,
+        "value": sym.value,
+        "footprint": sym.footprint,
+    }
+
+
+def _symbol_entry(library: str, symbol: Any) -> SymbolEntry:
+    description, value, footprint = (
+        _prop_val(symbol.properties, name) for name in ("Description", "Value", "Footprint")
+    )
+    searchable = " ".join(filter(None, [
+        symbol.name, description, value, footprint, *(p.value or "" for p in symbol.properties),
+    ]))
+    return SymbolEntry(
+        library=library, name=symbol.name, description=description, value=value, footprint=footprint,
+        name_norm=_normalize(symbol.name), name_tokens=_tokenize(symbol.name), searchable_norm=_normalize(searchable),
+    )
+
+
+def _signature(library: Path) -> str:
+    """Return a text that changes with the files of a symbol library."""
+    if library.is_dir():
+        with os.scandir(library) as files:
+            found = sorted((f.name, f.stat().st_mtime_ns, f.stat().st_size) for f in files if f.is_file())
+        return hashlib.sha256(repr(found).encode()).hexdigest()
+    state = library.stat()
+    return f"{state.st_mtime_ns} {state.st_size}"

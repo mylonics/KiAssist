@@ -75,40 +75,23 @@ class TestSchematicLint:
         assert report.success is False
         assert any(i.code == "file_not_found" for i in report.issues)
 
+    @staticmethod
+    def _add(path: Path, *references: str) -> None:
+        """Put more parts on the sheet."""
+        parts = "".join(
+            f'(symbol (lib_id "Device:R") (at {10 * n} 10 0) (property "Reference" "{reference}" (at 0 0 0)))'
+            for n, reference in enumerate(references, start=1)
+        )
+        path.write_text(path.read_text().rstrip().removesuffix(")") + parts + ")")
+
     def test_duplicate_reference_detected(self, tmp_sch: Path):
-        # Add two symbols sharing the same reference.
-        _call(
-            "schematic_add_symbol",
-            path=str(tmp_sch),
-            lib_id="Device:R",
-            x=10.0,
-            y=10.0,
-            reference="DUP1",
-            value="1k",
-        )
-        _call(
-            "schematic_add_symbol",
-            path=str(tmp_sch),
-            lib_id="Device:R",
-            x=20.0,
-            y=20.0,
-            reference="DUP1",
-            value="2k",
-        )
+        self._add(tmp_sch, "DUP1", "DUP1")
         report = validation.schematic_lint(tmp_sch)
         assert report.success is False
         assert any(i.code == "duplicate_reference" for i in report.issues)
 
     def test_placeholder_reference_warning(self, tmp_sch: Path):
-        _call(
-            "schematic_add_symbol",
-            path=str(tmp_sch),
-            lib_id="Device:R",
-            x=30.0,
-            y=30.0,
-            reference="R?",
-            value="100",
-        )
+        self._add(tmp_sch, "R?")
         report = validation.schematic_lint(tmp_sch)
         # Errors are still allowed to be empty; we expect at least the warning.
         assert any(
@@ -180,6 +163,29 @@ class TestKicadCliWrappers:
         codes = [i.code for i in report.issues]
         assert "lib_symbol_issues" in codes
         assert "unconnected" in codes
+
+
+    def test_drc_compares_with_the_schematic_when_there_is_one(self, tmp_path: Path, monkeypatch):
+        monkeypatch.setattr(validation, "_find_kicad_cli", lambda: "/fake/kicad-cli")
+        commands = []
+
+        def fake_run(args, *, timeout=120.0):
+            commands.append(args)
+            Path(args[args.index("--output") + 1]).write_text(
+                '{"violations": [], "schematic_parity": [{"type": "missing_footprint", "severity": "error", '
+                '"description": "Missing footprint R2", "items": []}]}' if "--schematic-parity" in args
+                else '{"violations": []}', encoding="utf-8")
+            return 0, "", ""
+
+        monkeypatch.setattr(validation, "_run_kicad_cli", fake_run)
+        board = tmp_path / "x.kicad_pcb"
+        board.write_text("(kicad_pcb)")
+        report = validation.run_pcb_drc(board)
+        assert report.success and "not compared with a schematic" in report.summary
+
+        (tmp_path / "x.kicad_sch").write_text("(kicad_sch)")
+        report = validation.run_pcb_drc(board)
+        assert [issue.code for issue in report.issues] == ["missing_footprint"]
 
 
 # ---------------------------------------------------------------------------

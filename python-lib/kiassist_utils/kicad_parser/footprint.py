@@ -16,11 +16,39 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
-from .models import Effects, Position, Property, KiUUID, Stroke
+from .models import Position, Property
 from .sexpr import QStr, SExpr, parse, serialize
-from ._helpers import _find, _find_all, _parse_position
+from ._helpers import (
+    _atom, _drop, _find, _parse_position, _parse_property, _property_to_tree, _put, _replace_all,
+)
+
+#: The format KiCad 11 writes.
+FOOTPRINT_FORMAT = 20261031
+#: The format of new footprints, which KiCad 8 and later can read.
+NEW_FOOTPRINT_FORMAT = 20240108
+#: Since KiCad 11, a footprint is saved inside this node.
+CONTAINER = "kicad_footprint_lib"
+
+
+def bare_footprint(text: str) -> str:
+    """Return the text of a ``.kicad_mod`` file without KiCad 11's outer node.
+
+    KiCad reads both forms.  Text in any other form is returned as it is.
+    """
+    if not text.lstrip().startswith("(" + CONTAINER):
+        return text
+    footprint = Footprint._from_tree(parse(text.strip()))
+    footprint.in_container = False
+    return serialize(footprint._to_tree(), number_precision=6) + "\n"
+
+
+def footprint_node(tree: SExpr) -> Optional[List[SExpr]]:
+    """Return the footprint in a parsed ``.kicad_mod`` file of any version."""
+    if isinstance(tree, list) and tree and tree[0] == CONTAINER:
+        tree = _find(tree, "footprint")
+    return tree if isinstance(tree, list) and tree and tree[0] in ("footprint", "module") else None
 
 # ---------------------------------------------------------------------------
 # Module-local helper utilities
@@ -54,7 +82,8 @@ class Pad:
                   ``"oval"``, ``"trapezoid"``, ``"custom"``.
         position: Pad centre position and optional rotation.
         size:     Pad (width, height) in mm.
-        drill:    Drill diameter for thru-hole pads (0.0 for SMD).
+        drill:    Drill diameter for thru-hole pads (0.0 for SMD); the width
+                  of a slot.
         layers:   Layer membership list (e.g. ``["F.Cu", "F.Paste", "F.Mask"]``).
         net:      Net name string (empty if unassigned).
         raw_tree: Original S-expression for round-trip fidelity.
@@ -83,8 +112,9 @@ class Pad:
         if size_node:
             pad.size = _parse_size(size_node)
         drill_node = _find(tree, "drill")
-        if drill_node and len(drill_node) > 1:
-            pad.drill = float(drill_node[1])
+        # (drill 1.2), (drill oval 0.6 1.7) or, on an SMD pad, (drill (offset ...))
+        sizes = [item for item in drill_node or () if isinstance(item, (int, float))]
+        pad.drill = float(sizes[0]) if sizes else 0.0
         layers_node = _find(tree, "layers")
         if layers_node:
             pad.layers = _parse_layers(layers_node)
@@ -95,13 +125,21 @@ class Pad:
 
     def to_tree(self) -> List[SExpr]:
         if self.raw_tree is not None:
-            # Update mutable fields in the raw tree
-            for i, item in enumerate(self.raw_tree):
-                if isinstance(item, list) and item and item[0] == "at":
-                    self.raw_tree[i] = ["at", self.position.x, self.position.y, self.position.angle]
-            if len(self.raw_tree) > 1:
-                self.raw_tree[1] = QStr(self.number) if isinstance(self.raw_tree[1], QStr) else self.number
-            return self.raw_tree
+            tree, old = self.raw_tree, Pad.from_tree(self.raw_tree)
+            if self.number != old.number:
+                tree[1] = QStr(self.number)
+            tree[2:4] = [self.type, self.shape]
+            if self.position != old.position:
+                _put(tree, "at", *self.position)
+            if self.size != old.size:
+                _put(tree, "size", *self.size)
+            if self.drill != old.drill:
+                _drop(tree, "drill")
+                if self.drill:
+                    tree.append(["drill", self.drill])
+            if self.layers != old.layers:
+                _put(tree, "layers", *(QStr(layer) for layer in self.layers))
+            return tree
 
         layers_node: List[SExpr] = ["layers"] + [QStr(layer) for layer in self.layers]
         tree: List[SExpr] = [
@@ -168,7 +206,7 @@ class Footprint:
         pads:        List of :class:`Pad` instances.
         models:      List of raw 3D model S-expression trees.
         properties:  Footprint-level properties.
-        _extra:      Unrecognised top-level items.
+        raw_tree:    The footprint as read, so that saving keeps the rest.
     """
 
     name: str = ""
@@ -183,7 +221,8 @@ class Footprint:
     pads: List[Pad] = field(default_factory=list)
     models: List[List[SExpr]] = field(default_factory=list)
     properties: List[Property] = field(default_factory=list)
-    _extra: List[List[SExpr]] = field(default_factory=list, repr=False)
+    raw_tree: Optional[List[SExpr]] = field(default=None, repr=False, compare=False)
+    in_container: bool = False  #: whether the file has KiCad 11's outer node
 
     # ------------------------------------------------------------------
     # Load / save
@@ -292,14 +331,12 @@ class Footprint:
         for pad in self.pads:
             if pad.number.isdigit():
                 pad.number = str(counter)
-                pad.raw_tree = None  # Force re-serialisation
                 counter += 1
 
     def modify_pad(self, number: str, **kwargs: Any) -> bool:
         """Update attributes of the pad with the given *number*.
 
-        Keyword arguments correspond to :class:`Pad` attributes.  Matched
-        pads have their *raw_tree* cleared so updated fields are serialised.
+        Keyword arguments correspond to :class:`Pad` attributes.
 
         Returns:
             ``True`` if found and updated, ``False`` if not found.
@@ -308,7 +345,6 @@ class Footprint:
             if pad.number == number:
                 for attr, val in kwargs.items():
                     setattr(pad, attr, val)
-                pad.raw_tree = None
                 return True
         return False
 
@@ -318,49 +354,23 @@ class Footprint:
 
     @classmethod
     def _from_tree(cls, tree: List[SExpr]) -> "Footprint":
-        if not tree or tree[0] != "footprint":
+        node = footprint_node(tree)
+        if node is None or node[0] != "footprint":
             raise ValueError("Not a valid KiCad footprint file (expected 'footprint' root tag)")
-
-        fp = cls()
-        fp.name = str(tree[1]) if len(tree) > 1 else ""
-
-        layer_node = _find(tree, "layer")
-        if layer_node and len(layer_node) > 1:
-            fp.layer = str(layer_node[1])
-
-        version_node = _find(tree, "version")
-        if version_node and len(version_node) > 1:
-            fp.version = int(version_node[1])
-        gen_node = _find(tree, "generator")
-        if gen_node and len(gen_node) > 1:
-            fp.generator = str(gen_node[1])
-        gen_ver_node = _find(tree, "generator_version")
-        if gen_ver_node and len(gen_ver_node) > 1:
-            fp.generator_version = str(gen_ver_node[1])
-
-        desc_node = _find(tree, "descr")
-        if desc_node and len(desc_node) > 1:
-            fp.description = str(desc_node[1])
-
-        tags_node = _find(tree, "tags")
-        if tags_node and len(tags_node) > 1:
-            fp.tags = str(tags_node[1])
-
-        attr_node = _find(tree, "attr")
-        if attr_node:
-            fp.attributes = [str(a) for a in attr_node[1:] if isinstance(a, (str, QStr))]
-
-        _KNOWN = {
-            "attr", "descr", "footprint", "fp_arc", "fp_circle",
-            "fp_curve", "fp_line", "fp_poly", "fp_rect", "fp_text",
-            "generator", "generator_version", "layer",
-            "model", "pad", "property", "tags", "version", "zone",
-        }
-
-        for item in tree[2:]:
-            if not isinstance(item, list) or not item:
-                continue
-            tag = str(item[0])
+        fp = cls(
+            name=str(node[1]) if len(node) > 1 else "",
+            layer=str(_atom(node, "layer", "F.Cu")),
+            description=str(_atom(node, "descr", "")),
+            tags=str(_atom(node, "tags", "")),
+            version=int(_atom(tree, "version", 0)),
+            generator=str(_atom(tree, "generator", "")),
+            generator_version=str(_atom(tree, "generator_version", "")),
+            attributes=[str(word) for word in (_find(node, "attr") or [])[1:] if not isinstance(word, list)],
+            raw_tree=node,
+            in_container=node is not tree,
+        )
+        for item in node[2:]:
+            tag = item[0] if isinstance(item, list) and item else ""
             if tag in _GRAPHIC_TAGS:
                 fp.graphics.append(FootprintGraphic.from_tree(item))
             elif tag == "pad":
@@ -368,38 +378,35 @@ class Footprint:
             elif tag == "model":
                 fp.models.append(item)
             elif tag == "property":
-                key = str(item[1]) if len(item) > 1 else ""
-                value = str(item[2]) if len(item) > 2 else ""
-                fp.properties.append(Property(key=key, value=value))
-            elif tag not in _KNOWN:
-                fp._extra.append(item)
-
+                fp.properties.append(_parse_property(item))
         return fp
 
     def _to_tree(self) -> List[SExpr]:
-        tree: List[SExpr] = ["footprint", QStr(self.name)]
-        tree.append(["layer", QStr(self.layer)])
-        if self.version:
-            tree.append(["version", self.version])
-        if self.generator:
-            tree.append(["generator", QStr(self.generator)])
-        if self.generator_version:
-            tree.append(["generator_version", QStr(self.generator_version)])
-        if self.description:
-            tree.append(["descr", QStr(self.description)])
-        if self.tags:
-            tree.append(["tags", QStr(self.tags)])
-        if self.attributes:
-            attr_node: List[SExpr] = ["attr"] + [a for a in self.attributes]
-            tree.append(attr_node)
-        for g in self.graphics:
-            tree.append(g.to_tree())
-        for pad in self.pads:
-            tree.append(pad.to_tree())
-        for model in self.models:
-            tree.append(model)
-        for p in self.properties:
-            tree.append(["property", QStr(p.key), QStr(p.value)])
-        for extra in self._extra:
-            tree.append(extra)
-        return tree
+        node = self.raw_tree if self.raw_tree is not None else ["footprint", QStr(self.name)]
+        old = Footprint._from_tree(node)
+        file: List[SExpr] = [CONTAINER] if self.in_container else node
+        for at, tag, value in (
+            (2, "version", self.version),
+            (3, "generator", QStr(self.generator)),
+            (4, "generator_version", QStr(self.generator_version)),
+        ):
+            if value:
+                _put(file, tag, value, at=at - self.in_container)
+        if self.name != old.name:
+            node[1] = QStr(self.name)
+        if self.layer != old.layer or _find(node, "layer") is None:
+            _put(node, "layer", QStr(self.layer))
+        for tag, value, before in (("descr", self.description, old.description), ("tags", self.tags, old.tags)):
+            if value != before:
+                _drop(node, tag)
+                if value:
+                    node.append([tag, QStr(value)])
+        if self.attributes != old.attributes:
+            _drop(node, "attr")
+            if self.attributes:
+                node.append(["attr", *self.attributes])
+        _replace_all(node, {"property"}, [_property_to_tree(prop) for prop in self.properties])
+        _replace_all(node, _GRAPHIC_TAGS, [graphic.to_tree() for graphic in self.graphics])
+        _replace_all(node, {"pad"}, [pad.to_tree() for pad in self.pads])
+        _replace_all(node, {"model"}, self.models)
+        return [*file, node] if self.in_container else node

@@ -15,22 +15,16 @@ export interface ApiActivityEntry {
   responseFull: string;
   durationMs: number;
   success: boolean;
-  /** Whether this is a streaming poll (collapsed by default) */
-  isStreamPoll?: boolean;
 }
 
 const entries = ref<ApiActivityEntry[]>([]);
 const expandedIds = ref<Set<string>>(new Set());
-const showStreamPolls = ref(false);
 const scrollContainer = ref<HTMLElement | null>(null);
 const autoScroll = ref(true);
 const filterText = ref('');
 
 const filteredEntries = computed(() => {
   let result = entries.value;
-  if (!showStreamPolls.value) {
-    result = result.filter(e => !e.isStreamPoll);
-  }
   if (filterText.value.trim()) {
     const q = filterText.value.toLowerCase();
     result = result.filter(
@@ -124,10 +118,6 @@ watch(() => entries.value.length, () => {
         API Activity
       </h3>
       <div class="activity-controls">
-        <label class="toggle-label" title="Show poll_stream calls">
-          <input type="checkbox" v-model="showStreamPolls" />
-          <span class="toggle-text">Polls</span>
-        </label>
         <label class="toggle-label" title="Auto-scroll to latest">
           <input type="checkbox" v-model="autoScroll" />
           <span class="toggle-text">Auto</span>
@@ -168,7 +158,9 @@ watch(() => entries.value.length, () => {
           <span :class="['entry-status', entry.success ? 'ok' : 'err']">
             {{ entry.success ? '✓' : '✗' }}
           </span>
-          <span class="entry-method">{{ entry.method }}</span>
+          <span class="entry-method">
+            {{ entry.method }}
+          </span>
           <span class="entry-duration">{{ formatDuration(entry.durationMs) }}</span>
           <span class="entry-time">{{ formatTime(entry.timestamp) }}</span>
         </div>
@@ -514,6 +506,7 @@ watch(() => entries.value.length, () => {
 .copy-detail-btn .material-icons {
   font-size: 0.75rem;
 }
+
 
 .activity-footer {
   padding: 0.25rem 0.75rem;

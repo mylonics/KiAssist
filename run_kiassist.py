@@ -22,8 +22,18 @@ else:
     if python_lib.exists() and str(python_lib) not in sys.path:
         sys.path.insert(0, str(python_lib))
 
-# Now import and run the main function
-from kiassist_utils.main import main
-
 if __name__ == "__main__":
+    # A PDF is read in a process of its own, since a broken one can crash it.
+    if sys.argv[1:2] == ["--read-pdf"]:
+        from kiassist_utils.pdf_text import main
+
+        sys.exit(main(sys.argv[2:]))
+    # So is a simulation, because ngspice cannot be stopped from outside.
+    if sys.argv[1:2] == ["--ngspice-worker"]:
+        from kiassist_utils.kicad.ngspice_worker import main as simulate
+
+        sys.exit(simulate(sys.argv[2:]))
+
+    from kiassist_utils.main import main
+
     main()

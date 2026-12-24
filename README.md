@@ -1,266 +1,182 @@
 # KiAssist
 
-KiCAD AI Assistance - A cross-platform desktop application for AI-powered KiCAD design assistance.
+AI assistance for KiCad: a desktop app that chats about your project, reads and edits schematics and boards through KiCad 11, and imports and cleans up symbol / footprint libraries.
 
-## Features
+- **Choose your model.** You can use Google Gemini, Anthropic Claude or OpenAI with your own API key. You can use Ollama or LM Studio. Or you can run Gemma models entirely on your computer through the built-in llama.cpp engine.
+- **Project-aware chat.** KiAssist uses the open KiCad project as context. Conversations are saved per project, and the model can call KiCad tools, for example to list symbols, add parts, wire nets or search libraries.
+- **Changes you see first.** Every edit is worked out on a copy and checked with ERC or DRC. You see a picture and the list of changes before it goes into your design, where one Undo takes it back. You can comment on the picture, leave parts of a change out, or say what should be different.
+- **Checks with evidence.** Electrical rules, your own requirements and, if you like, a model that compares the design with the datasheets. Each finding says how it is known, and what nobody looked at is listed too.
+- **Up to the order.** Supplies and pinouts at a glance, a parts list with stock and prices, a check before you order, the files for the board maker, and what changed since an earlier version.
+- **Beside your schematic.** The dock sits in KiCad's Schematic Editor and knows what you selected. The same tools also work in Claude Code.
+- **Library tools.** You can import parts (LCSC, ZIP, KiCad libraries), generate symbols with AI, and scan and fix libraries.
+- **Desktop app.** The window is Python + [pywebview](https://pywebview.flowrl.com/) + Vue 3, the dock is React, and it runs on Windows, macOS and Linux.
 
-- **Cross-Platform UI**: Built with Python + pywebview + Vue for Windows, macOS, and Linux
-- **AI-Powered Chat**: Interactive chat interface powered by Google Gemini LLM
-  - Support for multiple Gemini models (2.5 Flash, 2.5 Pro, 3 Flash, 3 Pro)
-  - Automatic API key detection from environment variables
-  - Secure API key storage in OS credential store
-  - Real-time responses with loading indicators
-- **KiCAD Integration**: Direct connection to running KiCAD instances
-- **Modern Design**: Professional UI with light/dark mode support
-- **Python Backend**: Pure Python backend with pywebview for native desktop experience
-- **Continuous Integration**: Automated builds for all major platforms
+## Install (users)
 
-## Getting Started
+Download the latest build from the [Actions / Releases page](https://github.com/mylonics/KiAssist/releases):
 
-### Installation
+| Platform | Package | Notes |
+|---|---|---|
+| Windows | `KiAssist-Setup-<version>.exe` | Per-user install, no admin rights needed |
+| macOS | `KiAssist-<version>-macos.dmg` | Drag KiAssist.app to Applications |
+| Linux | `KiAssist-<version>-x86_64.AppImage` | `chmod +x` it, then run |
 
-**Windows:**
-1. Download `KiAssist-Setup-0.1.0.exe` from the [latest release](https://github.com/mylonics/NewKiAssist/releases)
-2. Run the installer (no admin rights required)
-3. Launch KiAssist from the Start Menu
+On first launch, open **Settings → Models & Keys** and either add a cloud API key or download a local model. Editing schematics and boards needs **KiCad 11** (release candidate 1 or later); reading works without it. [KICAD_INTERFACE_REFERENCE.md](KICAD_INTERFACE_REFERENCE.md) has the details.
 
-**macOS:**
-1. Download `KiAssist-0.1.0.dmg` from the [latest release](https://github.com/mylonics/NewKiAssist/releases)
-2. Open the DMG and drag KiAssist.app to Applications
-3. Launch KiAssist from Applications
+### Connect it to KiCad
 
-**Linux:**
-1. Download `KiAssist-0.1.0-x86_64.AppImage` from the [latest release](https://github.com/mylonics/NewKiAssist/releases)
-2. Make it executable: `chmod +x KiAssist-0.1.0-x86_64.AppImage`
-3. Run: `./KiAssist-0.1.0-x86_64.AppImage`
+Open KiCad and its Schematic Editor once, close KiCad, and click **Settings → KiCad → Set up KiCad**. This turns on KiCad's API and adds the dock to the Schematic Editor's **Remote Symbols** panel (**View → Panels → Remote Symbols**). The PCB Editor has no such panel; **Open the dock** shows it as a small window that stays above KiCad. The dock works while KiAssist runs.
 
-### Prerequisites for Development
+### Use the tools in Claude Code
 
-- Node.js 20+
-- Python 3.8+
-- Google Gemini API key (get one at [Google AI Studio](https://makersuite.google.com/app/apikey))
-- Platform-specific dependencies:
-  - **Linux**: `python3-dev`, `libgirepository1.0-dev`, `gir1.2-webkit2-4.1`, `libcairo2-dev`, `pkg-config`, `python3-gi`, `python3-gi-cairo`, `gir1.2-gtk-3.0`
-  - **macOS**: No additional dependencies (uses native WebKit)
-  - **Windows**: No additional dependencies (uses WebView2, installed on Windows 10+)
+Needs [uv](https://docs.astral.sh/uv/) and KiCad 11:
 
-### Configuring Gemini API
-
-KiAssist can be configured with your Gemini API key in two ways:
-
-**Option 1: Environment Variable (Recommended for Development)**
-```bash
-export GEMINI_API_KEY="your-api-key-here"
-./start.sh
+```
+/plugin marketplace add mylonics/KiAssist
+/plugin install kiassist@kiassist
 ```
 
-**Option 2: Interactive Prompt**
-- Launch the application without setting the environment variable
-- A modal will prompt you to enter your API key
-- The key will be securely stored in your OS credential store for future sessions
-- You can update the key anytime using the settings button (⚙️) in the chat header
+Claude Code then asks before a change goes into your design, and the question lists exactly what changes. Other MCP clients can start the server with `uv run --no-project --script <repository>/plugin/server.py`.
 
 ## Development
 
-### Setup
+### Prerequisites
+
+- **Python 3.12.** Exactly 3.12: `pywebview`'s Windows backend and some pinned dependencies do not support other versions yet.
+- **Node.js 20+**
+- **Linux only:** `python3-dev libgirepository1.0-dev gir1.2-webkit2-4.1 libcairo2-dev pkg-config python3-gi python3-gi-cairo gir1.2-gtk-3.0`
+- **Windows:** the WebView2 runtime (included in Windows 10/11)
+
+### First-time setup
 
 ```bash
-# Install Node dependencies
-npm install
+# Windows
+setup_env.bat              # add --with-engine to pre-download the local-model engine
 
-# Install Python package
+# Linux / macOS
+bash setup_env.sh
+```
+
+This creates `venv/` and installs `python-lib` in editable mode with the AI and dev extras. It also installs the Node packages and builds the frontend.
+
+### Everyday commands
+
+| | Windows | Linux / macOS |
+|---|---|---|
+| Run the app | `start.bat` | `./start.sh` |
+| Live reload (Vite HMR) | `start_dev.bat` | `./start_dev.sh` |
+| Verbose logs + DevTools | `start_debug.bat` | `./start.sh --debug` |
+| Build the executable | `build.bat` | `./build.sh` |
+
+The start scripts only re-run `pip install` when `pyproject.toml` changes, and `npm ci` when `package-lock.json` changes. They only rebuild the frontend when `src/` is newer than `dist/`, so they're quick after the first run. The logic lives in [`scripts/dev_env.py`](scripts/dev_env.py).
+
+The windows talk to KiAssist's local server on `127.0.0.1:42001`; `KIASSIST_PORT` picks another port. KiCad's panel has that address in its settings, so set KiCad up again after a change.
+
+In VS Code you can also debug with `python -m kiassist_utils.main --dev --debug` while `npm run dev` is running. With `--debug`, right-click in the window and choose **Inspect** to open the browser DevTools.
+
+### Tests
+
+```bash
 cd python-lib
-pip install -e .
-cd ..
+../venv/Scripts/python -m pytest -q      # Windows
+../venv/bin/python -m pytest -q          # Linux / macOS
+npm run typecheck                        # frontend (from the repository root)
 ```
 
-### Running in Development
+How well the assistant works with a model is measured with sixteen small tasks: `python -m evals run` in `python-lib/`. This uses a real model and its tokens; see [evals/README.md](python-lib/evals/README.md).
 
-```bash
-# Build the frontend first
-npm run build
+Tests never touch your real settings: `tests/conftest.py` points `KIASSIST_HOME` at a temporary directory. Tests that run the real KiCad 11 are skipped when it is not installed; `-m "not kicad"` leaves them out.
 
-# Run the application
-./start.sh  # On Linux/macOS
-start.bat   # On Windows
-```
+### Building installers
 
-Or manually:
-```bash
-python -m kiassist_utils.main
-```
+`build.bat` / `build.sh` produce `dist/KiAssist/` (`dist/KiAssist.app` on macOS). Then:
 
-### Building for Production
+- **Windows:** `"C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DMyAppVersion=<version> installer.iss` → `installer-output/`
+- **macOS / Linux:** see `.github/workflows/build.yml`, which uses create-dmg and appimagetool.
 
-The build process creates installers for all platforms:
+CI builds all three platforms on every push. The version comes from `python-lib/pyproject.toml`.
 
-```bash
-# Use the build script
-./build.sh  # On Linux/macOS
-build.bat   # On Windows
-```
+## AI providers
 
-This will:
-1. Install all dependencies
-2. Build the Vue.js frontend
-3. Package the application with PyInstaller into a directory bundle
+| Provider | Setup | Notes |
+|---|---|---|
+| Google Gemini | API key from <https://aistudio.google.com/apikey> | "Load available models" lists every model your key can use |
+| Anthropic Claude | API key from <https://console.anthropic.com/> | |
+| OpenAI | API key from <https://platform.openai.com/api-keys> | |
+| Ollama / LM Studio | Server URL, e.g. `http://localhost:11434/v1` | Any OpenAI-compatible server |
+| Gemma (local) | Download the engine and a model in Settings | Runs fully offline |
 
-**Output:**
-- **Windows**: `dist/KiAssist/` directory (can be packaged with Inno Setup)
-- **macOS**: `dist/KiAssist.app` bundle (can be packaged into DMG)
-- **Linux**: `dist/KiAssist/` directory (can be packaged as AppImage)
+API keys are stored in the OS credential store (Windows Credential Manager, macOS Keychain, Secret Service). If no credential store is available, they fall back to `~/.kiassist/config.json`. Environment variables override stored keys: `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `LOCAL_BASE_URL` for the Ollama/LM Studio URL.
 
-**Creating Installers:**
+The **main model** handles chat. The **quick model** handles background work such as summarising project context.
 
-The CI/CD pipeline automatically builds installers for all platforms. To build installers locally:
+### Local models (llama.cpp)
 
-**Windows (requires Inno Setup):**
-```bash
-# After building with PyInstaller
-"C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
-# Output: installer-output/KiAssist-Setup-0.1.0.exe
-```
+KiAssist runs GGUF models with the official [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server`. It downloads a pinned prebuilt release, so no compiler or CUDA toolkit is needed:
 
-**macOS (requires create-dmg):**
-```bash
-# After building with PyInstaller
-brew install create-dmg
-create-dmg \
-  --volname "KiAssist" \
-  --window-pos 200 120 \
-  --window-size 600 400 \
-  --icon-size 100 \
-  --icon "KiAssist.app" 175 190 \
-  --hide-extension "KiAssist.app" \
-  --app-drop-link 425 190 \
-  "KiAssist-0.1.0.dmg" \
-  "dist/KiAssist.app"
-# Output: KiAssist-0.1.0.dmg
-```
+- **Acceleration:** Automatic picks CUDA when the NVIDIA driver supports a published CUDA build, then Vulkan, then CPU. macOS builds use Metal. You can override the choice in Settings.
+- **Context size:** defaults to 32K tokens. *Auto* lets llama.cpp choose the largest context that fits in memory. The KiCad tools need about 4K tokens, more when the model asks for further ones. Small contexts automatically drop the tools for that message.
+- **Tools:** local models can call KiCad tools, and you can turn this off in Settings.
+- The server starts when you first chat (or when you click **Load**). It stops when KiAssist closes, and on Windows it stops even if KiAssist crashes.
+- CLI: `python -m kiassist_utils.llama_engine status|install [--backend cpu|vulkan|cuda]`
+- Use your own binary with `KIASSIST_LLAMA_SERVER=/path/to/llama-server`. Extra `.gguf` files placed in the models folder appear in the model list.
 
-**Linux (requires appimagetool):**
-```bash
-# After building with PyInstaller
-wget https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
-chmod +x appimagetool-x86_64.AppImage
+## Where KiAssist keeps data
 
-mkdir -p KiAssist.AppDir/usr/bin
-cp -r dist/KiAssist KiAssist.AppDir/usr/bin/kiassist
-cp kiassist.desktop KiAssist.AppDir/
-cp kiassist.png KiAssist.AppDir/
-ln -s usr/bin/kiassist/KiAssist KiAssist.AppDir/AppRun
+| Location | Contents |
+|---|---|
+| `~/.kiassist/config.json` | Settings, model selections, the local server's key, file-fallback API keys |
+| `~/.kiassist/models/` | Downloaded GGUF models (override: `KIASSIST_MODELS_DIR`) |
+| `~/.kiassist/llama.cpp/` | The llama-server engine (override: `KIASSIST_ENGINE_DIR`) |
+| `~/.kiassist/logs/` | `kiassist.log` (rotating) and `llama-server.log` |
+| `~/.kiassist/history.jsonl` | Chats held while no project is selected |
+| `<project>/.kiassist/` | That project's chat history, datasheets and caches, which git ignores, and your requirements, dismissed findings, blocks and skills, which it keeps |
+| `%APPDATA%\KiAssist` or `~/.config/kiassist` | Recent projects, library index cache |
 
-ARCH=x86_64 ./appimagetool-x86_64.AppImage KiAssist.AppDir KiAssist-0.1.0-x86_64.AppImage
-# Output: KiAssist-0.1.0-x86_64.AppImage
-```
+Set `KIASSIST_HOME` to relocate everything under `~/.kiassist` (useful for portable installs and tests).
 
-Build artifacts will be available in the `dist/` directory and installer output directories.
+## Troubleshooting
 
-## Project Structure
+- **The window says "Frontend not found".** Run `npm run build`, or use a start script, which builds it for you.
+- **KiCad's panel shows an error or "KiAssist is not running".** Start KiAssist. If another program uses port 42001, KiAssist takes a free port and the panel cannot find it; the log says so.
+- **"Another program is using the model server port".** A server from an older KiAssist version may still be running. Use **Stop it** in Settings → Models & Keys → Gemma.
+- **A local model replies with nothing, or with "does not fit the context window".** Increase the context size in Settings, or switch tools off for local models. `~/.kiassist/logs/llama-server.log` has the details.
+- **Something else.** Start with `start_debug.bat` / `./start.sh --debug` and check `~/.kiassist/logs/kiassist.log`.
+
+## Project structure
 
 ```
 KiAssist/
-├── src/                    # Vue frontend source
-│   ├── components/        # Vue components
-│   │   ├── ChatBox.vue   # AI chat interface with Gemini integration
-│   │   └── KiCadInstanceSelector.vue  # KiCAD instance selection
-│   ├── App.vue           # Main application component
-│   └── main.ts           # Application entry point
-├── python-lib/            # Python backend package
-│   └── kiassist_utils/
-│       ├── main.py       # Main application with pywebview
-│       ├── api_key.py    # API key management and persistence
-│       ├── gemini.py     # Gemini API integration
-│       └── kicad_ipc.py  # KiCAD IPC communication
-├── dist/                  # Built frontend and PyInstaller output (generated)
-├── .github/workflows/     # CI/CD pipelines
-├── installer.iss          # Inno Setup script for Windows installer
-├── kiassist.desktop       # Linux desktop entry file
-├── kiassist.svg           # Application icon (SVG)
-├── kiassist.png           # Application icon (PNG, 256x256)
-├── kiassist.spec          # PyInstaller specification file
-├── start.sh / start.bat   # Development startup scripts
-└── build.sh / build.bat   # Build scripts
+├── src/                       TypeScript frontend
+│   ├── components/            Main window (Vue 3): ChatBox, settings, importers, …
+│   ├── composables/           useProviders (shared model state), useApi, useAppSettings, …
+│   ├── dock/                  Dock and review window (React)
+│   └── shared/                Calls, events and Markdown for both
+├── public/agents/             System prompt + skills (copied into dist/)
+├── python-lib/kiassist_utils/ Python backend
+│   ├── main.py                Backend (chat, sessions, projects, settings) and windows
+│   ├── server.py              Local server behind every window
+│   ├── events.py, runs.py     What the windows are told, and the running reply
+│   ├── local_llm.py           Gemma downloads + llama-server lifecycle
+│   ├── llama_engine.py        llama.cpp engine download / resolution
+│   ├── ai/                    Gemini, Claude, OpenAI, Ollama providers
+│   ├── mcp_server.py          KiCad MCP tools (also runnable as `kiassist-mcp`)
+│   ├── tool_catalog.py        Which tools the model gets, and when
+│   ├── tool_policy.py         What each tool may change
+│   ├── design_api.py, design_review.py  Checks, parts, orders and versions for the windows
+│   ├── datasheets.py          Finds, keeps and searches datasheets
+│   ├── kicad/                 Drafts, checks and pictures through KiCad 11
+│   ├── kicad_parser/          Readers for KiCad files, writers for libraries
+│   └── context/               Conversation history, prompts, project context
+├── python-lib/evals/          Tasks that measure the assistant with a real model
+├── plugin/, .claude-plugin/   Plugin for Claude Code
+├── scripts/dev_env.py         Dependency / build freshness checks used by the scripts
+├── kiassist.spec              PyInstaller spec
+└── installer.iss              Inno Setup script
 ```
-
-## Using Gemini AI Chat
-
-1. **Start the Application**: Launch KiAssist with `./start.sh` or run the built application
-2. **Configure API Key**: If not set via environment variable, enter your Gemini API key when prompted
-3. **Select Model**: Choose your preferred Gemini model from the dropdown in the chat header:
-   - **Gemini 2.5 Flash**: Fast and efficient for quick responses
-   - **Gemini 2.5 Pro**: Advanced capabilities for complex queries
-   - **Gemini 3 Flash**: Future-ready fast model
-   - **Gemini 3 Pro**: Future-ready advanced model
-4. **Start Chatting**: Type your questions about KiCAD or PCB design and get AI-powered responses
-5. **Manage Settings**: Click the settings button (⚙️) to update your API key at any time
-
-## Python Package
-
-The `kiassist-utils` package provides:
-- Gemini API integration
-- Secure API key storage using OS credential store (keyring)
-- KiCAD IPC instance detection
-- Desktop UI wrapper using pywebview
-
-### Usage
-
-```python
-from kiassist_utils import KiAssistAPI, main
-
-# Run the application
-main()
-
-# Or use the API programmatically
-api = KiAssistAPI()
-api.set_api_key("your-api-key")
-response = api.send_message("Hello, KiCAD!", "2.5-flash")
-```
-
-## CI/CD
-
-GitHub Actions workflows automatically build installers for all platforms:
-
-**Windows:**
-- Directory bundle: `dist/KiAssist/`
-- Installer: `KiAssist-Setup-0.1.0.exe` (Inno Setup)
-- Installation path: `%LOCALAPPDATA%\Programs\KiAssist\`
-
-**macOS:**
-- App bundle: `dist/KiAssist.app`
-- DMG installer: `KiAssist-0.1.0.dmg` (create-dmg)
-- Installation path: `/Applications/KiAssist.app`
-
-**Linux:**
-- Directory bundle: `dist/KiAssist/`
-- AppImage: `KiAssist-0.1.0-x86_64.AppImage`
-- Portable - runs from any location
-
-All build artifacts are available in GitHub Actions artifacts after each workflow run.
-
-### Installer Benefits
-
-- **No Decompression Overhead**: One-folder mode eliminates 2-5 second startup delay
-- **Standard Installation**: Native installer experience on each platform
-- **User Data Persistence**: API keys stored in OS credential stores persist across updates automatically
-  - Windows: Windows Credential Manager
-  - macOS: Keychain
-  - Linux: Secret Service
-- **No Admin Required**: All installers support per-user installation
-
-## Technology Stack
-
-- **Frontend**: Vue.js 3 + TypeScript + Vite
-- **Backend**: Python 3.8+
-- **Desktop Framework**: pywebview (native webview wrapper)
-- **API Integration**: Google Gemini API via requests
-- **Secure Storage**: OS keyring (Windows Credential Manager, macOS Keychain, Linux Secret Service)
-- **Packaging**: PyInstaller for cross-platform executables
-
-## Recommended IDE Setup
-
-- [VS Code](https://code.visualstudio.com/) + [Vue - Official](https://marketplace.visualstudio.com/items?itemName=Vue.volar) + [Python](https://marketplace.visualstudio.com/items?itemName=ms-python.python)
 
 ## License
 
-TBD
+KiAssist is licensed under the [Apache License 2.0](LICENSE).
+
+The packages it uses keep their own licenses. Two of them have conditions of their own when you pass on a built KiAssist: `easyeda2kicad`, which imports parts from LCSC, is under AGPL-3.0, and `occt-import-js`, which shows 3D models, is under LGPL-2.1.

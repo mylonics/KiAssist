@@ -1,62 +1,40 @@
-"""Multi-layer system prompt construction (Claude Code pattern).
+"""System prompt construction.
 
-:class:`SystemPromptBuilder` assembles a system prompt from up to four layers:
+:class:`SystemPromptBuilder` assembles the system prompt from up to three
+layers:
 
-1. **Base layer** — Minimal KiAssist identity, response format, safety rules, and
-   project-memory guidance.  Loaded from ``public/agents/kicad-assistant.md``
-   (resolved via the ``KIASSIST_BASE_PROMPT`` env var or auto-discovery).
+1. **Base** — who KiAssist is and how it works, from
+   ``public/agents/kicad-assistant.md`` (or ``$KIASSIST_BASE_PROMPT``).
 
-2. **Focused agent layer** *(optional)* — Per-command specialisation loaded from one
-   of the focused agent files in ``public/agents/``:
+2. **Project context** — what the project's files say: schematics, components,
+   libraries, design rules and the project notes in KIASSIST.md.  Built again
+   when one of those files changes.
 
-   * ``schematic-agent.md``      — schematic editing tools and design guidelines
-   * ``symbol-library-agent.md`` — symbol library tools and symbol creation guidelines
-   * ``footprint-agent.md``      — footprint tools and footprint design guidelines
-   * ``pcb-agent.md``            — PCB layout tools and routing guidelines
+3. **Session context** — supplied by the caller: open KiCad editors, the
+   active project.
 
-   Pass the agent name (without ``.md``) or a full path as *focused_agent* when
-   constructing :class:`SystemPromptBuilder` or call :meth:`build` with the same
-   argument to override per-call.
-
-3. **Project context layer** — Auto-injected from project files:
-   schematic component summary, library paths, design rules.  Also includes
-   KIASSIST.md project memory if present.  Cached per session; refreshed on
-   project switch.
-
-4. **Dynamic context layer** — Caller-supplied runtime state: which KiCad
-   editors are open, active schematic sheet, selected project path.
+Instructions for single kinds of tasks are not part of it.  The model reads
+them when it needs them, see :mod:`kiassist_utils.context.skills`.
 
 Example::
 
-    # General assistant (no focused agent):
     builder = SystemPromptBuilder()
-    prompt = builder.build(project_path="/project/my_board")
-
-    # Schematic-focused session:
-    builder = SystemPromptBuilder(focused_agent="schematic-agent")
     prompt = builder.build(
         project_path="/project/my_board",
         dynamic_context="Active schematic: top.kicad_sch",
     )
-
-    # Override focused agent per-call:
-    prompt = builder.build(
-        project_path="/project/my_board",
-        focused_agent="pcb-agent",
-    )
-
-    # On project switch, call clear_cache() to force a refresh:
-    builder.clear_cache()
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from .memory import ProjectMemory
+from .project_files import project_signature
 
 if TYPE_CHECKING:  # pragma: no cover
     from .file_cache import FileStateCache
@@ -70,30 +48,51 @@ logger = logging.getLogger(__name__)
 # Callers may override via the KIASSIST_BASE_PROMPT environment variable.
 _DEFAULT_BASE_PROMPT_FILENAME = "kicad-assistant.md"
 
-# Walk upwards from this file to find the repo root (contains public/agents/).
 _THIS_FILE = Path(__file__).resolve()
 
 
-def _find_default_base_prompt() -> Optional[Path]:
-    """Locate the default ``kicad-assistant.md`` by searching upwards."""
-    candidate = _THIS_FILE
+def _agents_dir_candidates() -> List[Path]:
+    """Directories that may hold the agent Markdown files, in priority order.
+
+    * ``$KIASSIST_AGENTS_DIR`` — explicit override.
+    * ``<sys._MEIPASS>/dist/agents`` — PyInstaller bundle (Vite copies
+      ``public/`` into ``dist/``).
+    * ``<ancestor>/public/agents`` — source checkout (editable install).
+    * ``<ancestor>/dist/agents`` — a built frontend next to the package.
+    """
+    candidates: List[Path] = []
+    env_dir = os.environ.get("KIASSIST_AGENTS_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir))
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "dist" / "agents")
+    ancestor = _THIS_FILE
     for _ in range(10):  # at most 10 levels up
-        candidate = candidate.parent
-        prompt_path = candidate / "public" / "agents" / _DEFAULT_BASE_PROMPT_FILENAME
-        if prompt_path.exists():
-            return prompt_path
+        ancestor = ancestor.parent
+        candidates.append(ancestor / "public" / "agents")
+        candidates.append(ancestor / "dist" / "agents")
+    return candidates
+
+
+def find_agents_dir() -> Optional[Path]:
+    """Return the first existing agents directory, or ``None``."""
+    for candidate in _agents_dir_candidates():
+        if (candidate / _DEFAULT_BASE_PROMPT_FILENAME).is_file():
+            return candidate
     return None
 
 
-def _find_agents_dir() -> Optional[Path]:
-    """Return the ``public/agents/`` directory by searching upwards, or ``None``."""
-    candidate = _THIS_FILE
-    for _ in range(10):
-        candidate = candidate.parent
-        agents_dir = candidate / "public" / "agents"
-        if agents_dir.is_dir():
-            return agents_dir
-    return None
+def _find_default_base_prompt() -> Optional[Path]:
+    """Locate the default ``kicad-assistant.md``."""
+    agents_dir = find_agents_dir()
+    if agents_dir is None:
+        logger.warning(
+            "Base prompt %s not found (searched: %s)", _DEFAULT_BASE_PROMPT_FILENAME,
+            ", ".join(str(c) for c in _agents_dir_candidates()[:4]),
+        )
+        return None
+    return agents_dir / _DEFAULT_BASE_PROMPT_FILENAME
 
 
 # Message used when a schematic is skipped because the AI already has current content.
@@ -112,18 +111,10 @@ class SystemPromptBuilder:
                           ``KIASSIST_BASE_PROMPT`` environment variable and
                           then searches upward for
                           ``public/agents/kicad-assistant.md``.
-        focused_agent:    Name of a focused agent (e.g. ``"schematic-agent"``,
-                          ``"pcb-agent"``) or an explicit :class:`~pathlib.Path`
-                          to a Markdown file.  When set, the file is injected
-                          as Layer 2 (between the base and the project context),
-                          narrowing the assistant's tool awareness and guidelines
-                          to the relevant domain.  ``None`` keeps the general
-                          assistant behaviour.
         cache_project_context: When ``True`` (default), project-context text
-                               is cached after the first call to
-                               :meth:`build` and reused on subsequent calls
-                               with the same *project_path*.  Call
-                               :meth:`clear_cache` to force a refresh.
+                               is cached and reused until one of the project's
+                               files changes.  Call :meth:`clear_cache` to
+                               force a refresh.
         file_cache:       Optional :class:`~kiassist_utils.context.file_cache.FileStateCache`.
                           When provided, schematic files that the AI has
                           already seen (via MCP tools) and whose content has
@@ -134,7 +125,6 @@ class SystemPromptBuilder:
     def __init__(
         self,
         base_prompt_path: Optional[str | Path] = None,
-        focused_agent: Optional[str | Path] = None,
         cache_project_context: bool = True,
         file_cache: Optional["FileStateCache"] = None,
     ) -> None:
@@ -148,31 +138,10 @@ class SystemPromptBuilder:
             else:
                 self._base_prompt_path = _find_default_base_prompt()
 
-        self._focused_agent: Optional[str | Path] = focused_agent
         self._cache_project_context = cache_project_context
         self._file_cache = file_cache
-        # Maps project_dir → cached project-context string
-        self._project_cache: Dict[str, str] = {}
-
-    # ------------------------------------------------------------------
-    # Class helpers
-    # ------------------------------------------------------------------
-
-    @classmethod
-    def list_focused_agents(cls) -> List[str]:
-        """Return the names of available focused agents (without ``.md``).
-
-        Looks inside the ``public/agents/`` directory for Markdown files
-        whose names end with ``-agent.md``.  Returns an empty list when
-        the directory cannot be found.
-        """
-        agents_dir = _find_agents_dir()
-        if agents_dir is None:
-            return []
-        return sorted(
-            p.stem
-            for p in agents_dir.glob("*-agent.md")
-        )
+        # Maps project_dir → (file signature, project-context string)
+        self._project_cache: Dict[str, Tuple[str, str]] = {}
 
     # ------------------------------------------------------------------
     # Public API
@@ -191,7 +160,6 @@ class SystemPromptBuilder:
         self,
         project_path: Optional[str | Path] = None,
         dynamic_context: Optional[str] = None,
-        focused_agent: Optional[str | Path] = None,
     ) -> str:
         """Assemble and return the complete system prompt.
 
@@ -201,11 +169,6 @@ class SystemPromptBuilder:
                              included.
             dynamic_context: Caller-supplied runtime state string appended as
                              the last layer.
-            focused_agent:   Override the instance-level *focused_agent* for
-                             this call only.  Pass an agent name (e.g.
-                             ``"schematic-agent"``) or an explicit
-                             :class:`~pathlib.Path`.  ``None`` falls back to
-                             the value supplied at construction time.
 
         Returns:
             Complete system prompt as a single string.
@@ -217,19 +180,13 @@ class SystemPromptBuilder:
         if base:
             sections.append(base.strip())
 
-        # --- Layer 2: Focused agent (optional) ---
-        agent_override = focused_agent if focused_agent is not None else self._focused_agent
-        focused_text = self._load_focused_agent(agent_override)
-        if focused_text:
-            sections.append(focused_text.strip())
-
-        # --- Layer 3: Project context ---
+        # --- Layer 2: Project context ---
         if project_path is not None:
             project_ctx = self._get_project_context(project_path)
             if project_ctx:
                 sections.append(project_ctx.strip())
 
-        # --- Layer 4: Dynamic context ---
+        # --- Layer 3: Session context ---
         if dynamic_context:
             sections.append(
                 f"## Current Session Context\n\n{dynamic_context.strip()}"
@@ -242,7 +199,7 @@ class SystemPromptBuilder:
         if len(prompt) > self._MAX_PROMPT_CHARS and len(sections) > 1:
             original_len = len(prompt)
             budget = self._MAX_PROMPT_CHARS
-            # Keep base, focused-agent, and dynamic layers in full; shrink project context.
+            # Keep the other layers in full; shrink project context.
             # Project context is always the second-to-last section when present.
             project_ctx_idx = None
             for i, sec in enumerate(sections):
@@ -292,56 +249,22 @@ class SystemPromptBuilder:
         except OSError:
             return ""
 
-    def _load_focused_agent(self, agent: Optional[str | Path]) -> str:
-        """Return the focused-agent prompt text, or an empty string.
-
-        *agent* may be:
-
-        * ``None`` — no focused agent; returns ``""``
-        * A :class:`~pathlib.Path` — read from that exact path.
-        * A ``str`` that ends in ``.md`` — treated as a literal file path.
-        * A bare name string **without** a ``.md`` suffix (e.g.
-          ``"schematic-agent"``) — resolved to
-          ``public/agents/<name>.md`` in the repo tree.
-
-        Note: bare names must not include the ``.md`` extension; pass a
-        :class:`~pathlib.Path` or a string ending in ``.md`` when an
-        explicit path is intended.
-        """
-        if agent is None:
-            return ""
-        if isinstance(agent, Path):
-            # Explicit Path: read from that exact location, never name-resolve.
-            try:
-                return agent.read_text(encoding="utf-8")
-            except OSError:
-                logger.warning("Focused agent file not found: %s", agent)
-                return ""
-        # String branch: distinguish bare name from explicit file path.
-        if agent.endswith(".md"):
-            path = Path(agent)
-        else:
-            # Bare name: resolve via the agents directory.
-            agents_dir = _find_agents_dir()
-            if agents_dir is None:
-                logger.warning("focused_agent %r requested but public/agents/ not found.", agent)
-                return ""
-            path = agents_dir / f"{agent}.md"
-        try:
-            return path.read_text(encoding="utf-8")
-        except OSError:
-            logger.warning("Focused agent file not found: %s", path)
-            return ""
-
     def _get_project_context(self, project_path: str | Path) -> str:
-        """Return (possibly cached) project context for *project_path*."""
-        key = self._project_key(project_path)
-        if self._cache_project_context and key in self._project_cache:
-            return self._project_cache[key]
+        """Return project context for *project_path*.
 
+        The cached text is reused only while the project's files are
+        unchanged, so the model always sees the current design, whether
+        KiAssist or the user edited it.
+        """
+        if not self._cache_project_context:
+            return self._build_project_context(project_path)
+        key = self._project_key(project_path)
+        signature = project_signature(project_path)
+        cached = self._project_cache.get(key)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
         ctx = self._build_project_context(project_path)
-        if self._cache_project_context:
-            self._project_cache[key] = ctx
+        self._project_cache[key] = (signature, ctx)
         return ctx
 
     @staticmethod
@@ -389,9 +312,10 @@ class SystemPromptBuilder:
                         lines.append(f"- `{sch_path.name}` — {_ALREADY_IN_CONTEXT_MSG}")
                         continue
                     try:
+                        from ..kicad.design import current_file
                         from ..kicad_parser.schematic import Schematic  # lazy import
 
-                        sch = Schematic.load(sch_path)
+                        sch = Schematic.load(current_file(sch_path))
                         lines.append(f"- `{sch_path.name}` — {len(sch.symbols)} symbol(s)")
                         for sym in sch.symbols:
                             bom_rows.append(

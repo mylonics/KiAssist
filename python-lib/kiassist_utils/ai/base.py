@@ -24,9 +24,11 @@ Data flow::
 
 from __future__ import annotations
 
+import base64
+import json
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 
 # ---------------------------------------------------------------------------
@@ -42,11 +44,31 @@ class AIToolCall:
         id:        Provider-assigned unique identifier for this call.
         name:      Name of the MCP tool to invoke.
         arguments: Parsed JSON arguments dict.
+        parse_error: Why the arguments could not be used, or ``""``.  A call
+                   with a parse error must not be run; the text goes back to
+                   the model as the call's result so it can try again.
     """
 
     id: str
     name: str
     arguments: Dict[str, Any]
+    parse_error: str = ""
+
+
+@dataclass(frozen=True)
+class AIImage:
+    """A picture for models that can see."""
+
+    data: bytes = field(repr=False)
+    media_type: str = "image/png"
+
+    @property
+    def base64(self) -> str:
+        return base64.b64encode(self.data).decode("ascii")
+
+    @property
+    def data_url(self) -> str:
+        return f"data:{self.media_type};base64,{self.base64}"
 
 
 @dataclass
@@ -57,11 +79,16 @@ class AIToolResult:
         tool_call_id: Matches :attr:`AIToolCall.id`.
         content:      String representation of the result.
         is_error:     True if the tool raised an exception.
+        tool_names:   Tools that the model can use from here on.
+        images:       Pictures that belong to the result.  They are not kept
+                      in the history: a later draft has its own.
     """
 
     tool_call_id: str
     content: str
     is_error: bool = False
+    tool_names: List[str] = field(default_factory=list)
+    images: List[AIImage] = field(default_factory=list)
 
 
 @dataclass
@@ -77,12 +104,19 @@ class AIMessage:
                       assistant message.
         tool_results: List of :class:`AIToolResult` objects present in a
                       tool-result message.
+        provider_content: The assistant turn exactly as the provider returned
+                      it, for providers that need it sent back unchanged
+                      (Claude's thinking blocks).  Only that provider reads
+                      it, and it is dropped whenever earlier history changes.
+        images:       Pictures the user added to a user message.
     """
 
     role: str  # "system" | "user" | "assistant" | "tool"
     content: str = ""
     tool_calls: List[AIToolCall] = field(default_factory=list)
     tool_results: List[AIToolResult] = field(default_factory=list)
+    provider_content: Any = field(default=None, repr=False, compare=False)
+    images: List[AIImage] = field(default_factory=list)
 
 
 @dataclass
@@ -90,16 +124,20 @@ class AIResponse:
     """A complete response from the AI model.
 
     Attributes:
-        content:    Final text produced by the model (empty when tool calls
-                    are present).
+        content:    Text produced by the model.  May accompany tool calls.
         tool_calls: Tool calls the model wants to make.
         usage:      Provider-reported token usage (optional, for logging /
-                    context window management).
+                    context window management).  ``input_tokens`` is the whole
+                    prompt, cached parts included.
+        stop_reason: Provider-reported reason the turn ended, if known.
+        provider_content: See :attr:`AIMessage.provider_content`.
     """
 
     content: str = ""
     tool_calls: List[AIToolCall] = field(default_factory=list)
     usage: Dict[str, int] = field(default_factory=dict)
+    stop_reason: str = ""
+    provider_content: Any = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -112,12 +150,59 @@ class AIChunk:
         tool_calls: Tool calls accumulated so far (populated only on the
                     final chunk, if any).
         usage:      Token usage (populated only on the final chunk, if any).
+        thinking:   Incremental reasoning text reported separately from the
+                    answer (e.g. ``reasoning_content`` from llama-server).
+        stop_reason: Provider-reported reason the turn ended (final chunk).
+        provider_content: See :attr:`AIMessage.provider_content` (final chunk).
     """
 
     text: str = ""
     is_final: bool = False
     tool_calls: List[AIToolCall] = field(default_factory=list)
     usage: Dict[str, int] = field(default_factory=dict)
+    thinking: str = ""
+    stop_reason: str = ""
+    provider_content: Any = field(default=None, repr=False, compare=False)
+
+
+#: Settings for how much work a model puts into a reply, least to most.
+EFFORT_LEVELS: Tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+
+
+class AIProviderError(Exception):
+    """A provider request failed; the message is written for the user."""
+
+
+#: Sent back to the model when even the broken text is not available.
+UNREADABLE_ARGUMENTS = (
+    "The arguments were not valid JSON, so the tool was not run. "
+    "Send the call again with corrected arguments."
+)
+
+
+def parse_tool_arguments(raw: Optional[str]) -> Tuple[Dict[str, Any], str]:
+    """Parse the JSON arguments of a tool call.
+
+    Returns:
+        ``(arguments, error)``.  *error* is empty when the arguments are
+        usable; otherwise it says what was wrong, for the model to read.
+    """
+    if not raw or not raw.strip():
+        return {}, ""
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        shown = raw if len(raw) <= 500 else f"{raw[:250]} ... {raw[-250:]}"
+        return {}, (
+            f"The arguments were not valid JSON ({exc}). The tool was not run. "
+            f"Send the call again with corrected arguments. Received: {json.dumps(shown)}"
+        )
+    if not isinstance(parsed, dict):
+        return {}, (
+            "The arguments must be a JSON object, but a "
+            f"{type(parsed).__name__} was sent. The tool was not run."
+        )
+    return parsed, ""
 
 
 # ---------------------------------------------------------------------------
@@ -188,6 +273,15 @@ class AIProvider(ABC):
     @abstractmethod
     def supports_tool_calling(self) -> bool:
         """Return True if the current model supports function/tool calling."""
+
+    def supports_images(self) -> bool:
+        """Return True if the current model can see pictures."""
+        return False
+
+    #: True when the provider takes the whole tool list, with those marked
+    #: ``deferred`` hidden from the model until a result names them.  Others
+    #: get a list that grows (:func:`kiassist_utils.tool_catalog.visible_tools`).
+    hides_deferred_tools: bool = False
 
     # ------------------------------------------------------------------
     # Optional convenience helpers

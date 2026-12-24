@@ -1,0 +1,128 @@
+{
+  "name": "i2c-pull-ups",
+  "title": "Pull-up resistors for an I²C bus",
+  "description": "The two resistors that every I²C bus needs, calculated from its speed and capacitance. One pair for the whole bus is enough.",
+  "parameters": [
+    {
+      "name": "supply",
+      "description": "Voltage of the bus",
+      "unit": "V",
+      "default": "3.3V",
+      "min": "1.2V",
+      "max": "5.5V"
+    },
+    {
+      "name": "speed",
+      "description": "Clock of the bus",
+      "unit": "Hz",
+      "choices": [
+        "100kHz",
+        "400kHz"
+      ],
+      "default": "400kHz"
+    },
+    {
+      "name": "capacitance",
+      "description": "Capacitance of each line: about 10 pF for each chip and 1 pF for each centimetre of trace",
+      "unit": "F",
+      "default": "100pF",
+      "min": "10pF",
+      "max": "400pF"
+    }
+  ],
+  "ports": [
+    {
+      "name": "VCC",
+      "description": "Supply of the bus",
+      "volts": "supply"
+    },
+    {
+      "name": "SDA",
+      "description": "Data line",
+      "net": "SDA"
+    },
+    {
+      "name": "SCL",
+      "description": "Clock line",
+      "net": "SCL"
+    }
+  ],
+  "calculation": [
+    {
+      "name": "smallest",
+      "formula": "(supply - 0.4) / 0.003 if supply > 2 else 0.8 * supply / 0.002",
+      "unit": "Ω",
+      "description": "smallest resistor"
+    },
+    {
+      "name": "largest",
+      "formula": "(1e-6 if speed <= 100000 else 300e-9) / (0.8473 * capacitance)",
+      "unit": "Ω",
+      "description": "largest resistor"
+    },
+    {
+      "stop_if": "smallest > largest",
+      "message": "With {capacitance:F} on each line no resistor is right: it must be at least {smallest:Ω} for the chips and at most {largest:Ω} for the speed. Use 100kHz, shorter lines or an I²C buffer."
+    },
+    {
+      "name": "middle",
+      "formula": "sqrt(smallest * largest)"
+    },
+    {
+      "name": "r",
+      "formula": "e12(middle) if smallest <= e12(middle) <= largest else e24(middle)",
+      "unit": "Ω",
+      "description": "chosen resistor"
+    }
+  ],
+  "changes": [
+    {
+      "action": "add_block",
+      "parts": [
+        {
+          "name": "r1",
+          "lib_id": "Device:R",
+          "value": "{r}",
+          "footprint": "Resistor_SMD:R_0603_1608Metric"
+        },
+        {
+          "name": "r2",
+          "lib_id": "Device:R",
+          "value": "{r}",
+          "footprint": "Resistor_SMD:R_0603_1608Metric"
+        }
+      ],
+      "connections": [
+        {
+          "net": "{VCC}",
+          "pins": [
+            "r1.1",
+            "r2.1"
+          ]
+        },
+        {
+          "net": "{SDA}",
+          "pins": [
+            "r1.2"
+          ]
+        },
+        {
+          "net": "{SCL}",
+          "pins": [
+            "r2.2"
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": [
+    "Leave these out when a module on the same bus has pull-ups already: resistors in parallel get too strong."
+  ],
+  "sources": [
+    {
+      "title": "Texas Instruments I2C Bus Pullup Resistor Calculation SLVA689A",
+      "page": "3 to 5",
+      "url": "https://www.ti.com/lit/pdf/SLVA689"
+    }
+  ]
+}

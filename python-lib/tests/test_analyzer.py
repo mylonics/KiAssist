@@ -219,17 +219,16 @@ class TestSymbolVersionCheck:
         assert len(report.errors) == 1
         assert report.errors[0].fix_action == "set_version"
 
-    def test_old_version(self):
-        lib = SymbolLibrary(version=20100101)
+    def test_older_version_is_fine(self):
+        """KiCad reads old libraries, so there is nothing to repair."""
         report = AnalysisReport()
-        _SymbolChecks.check_version(lib, report)
-        assert len(report.errors) == 1
-        assert "too old" in report.errors[0].message
+        _SymbolChecks.check_version(SymbolLibrary(version=20211014), report)
+        [issue] = report.issues
+        assert issue.severity.value == "info" and not issue.fixable
 
-    def test_outdated_version(self):
-        lib = SymbolLibrary(version=20211014)
+    def test_version_of_a_newer_kicad(self):
         report = AnalysisReport()
-        _SymbolChecks.check_version(lib, report)
+        _SymbolChecks.check_version(SymbolLibrary(version=20991231), report)
         assert len(report.warnings) == 1
 
     def test_current_version(self):
@@ -387,7 +386,7 @@ class TestDuplicatePinNumbers:
         ])
         report = AnalysisReport()
         _SymbolChecks.check_duplicate_pin_numbers(sym, report)
-        assert len(report.errors) == 1
+        assert len(report.warnings) == 1
 
 
 class TestDeprecatedPropertyIds:
@@ -619,11 +618,13 @@ class TestFootprintDuplicatePads:
         _FootprintChecks.check_duplicate_pads(fp, report)
         assert len(report.issues) == 0
 
-    def test_dups(self):
+    def test_pads_may_share_a_number(self):
+        """Usual for thermal pads and connectors, so it is only mentioned."""
         fp = Footprint(name="X", pads=[Pad(number="1"), Pad(number="1")])
         report = AnalysisReport()
         _FootprintChecks.check_duplicate_pads(fp, report)
-        assert len(report.warnings) == 1
+        [issue] = report.issues
+        assert issue.severity.value == "info"
 
 
 class TestFootprintNoPads:
@@ -637,12 +638,21 @@ class TestFootprintNoPads:
 class TestFootprintOverlap:
     def test_overlapping(self):
         fp = Footprint(name="X", pads=[
-            Pad(number="1", position=Position(1.0, 2.0)),
-            Pad(number="2", position=Position(1.0, 2.0)),
+            Pad(number="1", position=Position(1.0, 2.0), layers=["F.Cu"]),
+            Pad(number="2", position=Position(1.0, 2.0), layers=["*.Cu"]),
         ])
         report = AnalysisReport()
         _FootprintChecks.check_overlapping_pads(fp, report)
         assert len(report.warnings) == 1
+
+    def test_pads_on_different_sides(self):
+        fp = Footprint(name="X", pads=[
+            Pad(number="1", position=Position(1.0, 2.0), layers=["F.Cu"]),
+            Pad(number="2", position=Position(1.0, 2.0), layers=["B.Cu"]),
+        ])
+        report = AnalysisReport()
+        _FootprintChecks.check_overlapping_pads(fp, report)
+        assert report.issues == []
 
 
 class TestFootprintAttributes:
@@ -691,9 +701,14 @@ class TestFootprintReferenceText:
 
 class TestSymbolFixer:
     def test_fix_version(self):
-        lib = SymbolLibrary(version=20211014)
+        lib = SymbolLibrary(version=0)
         _SymbolFixer.fix_version(lib)
         assert lib.version == 20231120
+
+    def test_version_of_the_file_is_kept(self):
+        lib = SymbolLibrary(version=20211014)
+        _SymbolFixer.fix_version(lib)
+        assert lib.version == 20211014
 
     def test_fix_generator(self):
         lib = SymbolLibrary(generator="")
@@ -1388,7 +1403,7 @@ class TestDryRun:
     """Tests for dry-run mode (tip #10)."""
 
     def test_fix_symbol_dry_run(self, tmp_path):
-        text = _minimal_symbol_lib_text(version=20211014)
+        text = _minimal_symbol_lib_text(version=0)
         src = tmp_path / "test.kicad_sym"
         src.write_text(text, encoding="utf-8")
         out = tmp_path / "out.kicad_sym"

@@ -1,0 +1,142 @@
+{
+  "name": "led-indicator",
+  "title": "LED with its resistor",
+  "description": "An LED that shows that a supply is on, or that a pin switches. For a pin, give its net as IN and the voltage of the pin as supply.",
+  "parameters": [
+    {
+      "name": "color",
+      "description": "Color of the LED",
+      "choices": [
+        "red",
+        "orange",
+        "yellow",
+        "green",
+        "blue",
+        "white"
+      ],
+      "default": "green"
+    },
+    {
+      "name": "supply",
+      "description": "Voltage that lights the LED",
+      "unit": "V",
+      "default": "3.3V",
+      "max": "48V"
+    },
+    {
+      "name": "current",
+      "description": "Current through the LED",
+      "unit": "A",
+      "default": "2mA",
+      "min": "100uA",
+      "max": "20mA"
+    },
+    {
+      "name": "forward",
+      "description": "Forward voltage from the datasheet of the LED. Without it a usual value for the color is taken",
+      "unit": "V",
+      "default": null
+    }
+  ],
+  "ports": [
+    {
+      "name": "IN",
+      "description": "The supply or pin that lights the LED",
+      "volts": "supply"
+    },
+    {
+      "name": "GND",
+      "description": "Ground",
+      "net": "GND"
+    }
+  ],
+  "calculation": [
+    {
+      "name": "drop",
+      "formula": "forward or {\"red\": 2.0, \"orange\": 2.0, \"yellow\": 2.0, \"green\": 2.1, \"blue\": 3.0, \"white\": 3.0}[color]",
+      "unit": "V",
+      "description": "forward voltage"
+    },
+    {
+      "stop_if": "supply < drop + 0.2",
+      "message": "{supply:V} is not enough for a {color} LED, which needs about {drop:V} and some more for the resistor. Use a red LED or a higher supply."
+    },
+    {
+      "name": "r",
+      "formula": "e12((supply - drop) / current, 'up')",
+      "unit": "Ω",
+      "description": "resistor"
+    },
+    {
+      "name": "result",
+      "formula": "(supply - drop) / r",
+      "unit": "A",
+      "description": "LED current"
+    },
+    {
+      "name": "power",
+      "formula": "(supply - drop) ** 2 / r"
+    },
+    {
+      "stop_if": "power > 0.17",
+      "message": "The resistor would turn {power:W} into heat. Use less current."
+    },
+    {
+      "name": "r_size",
+      "formula": "'R_0603_1608Metric' if power < 0.06 else 'R_0805_2012Metric' if power < 0.08 else 'R_1206_3216Metric'"
+    }
+  ],
+  "changes": [
+    {
+      "action": "add_block",
+      "parts": [
+        {
+          "name": "r",
+          "lib_id": "Device:R",
+          "value": "{r}",
+          "footprint": "Resistor_SMD:{r_size}"
+        },
+        {
+          "name": "d",
+          "lib_id": "Device:LED",
+          "value": "{color}",
+          "footprint": "LED_SMD:LED_0603_1608Metric"
+        }
+      ],
+      "connections": [
+        {
+          "net": "{IN}",
+          "pins": [
+            "r.1"
+          ]
+        },
+        {
+          "pins": [
+            "r.2",
+            "d.A"
+          ]
+        },
+        {
+          "net": "{GND}",
+          "pins": [
+            "d.K"
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": [
+    {
+      "when": "not forward",
+      "items": [
+        "The forward voltage is a usual one for a {color} LED. LEDs of the same color differ, so check the datasheet of the one you buy."
+      ]
+    },
+    {
+      "when": "supply - drop < 0.6",
+      "items": [
+        "Only {supply - drop:V} is left for the resistor, so the brightness differs a lot from LED to LED."
+      ]
+    }
+  ]
+}

@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..kicad_parser.symbol_lib import SymbolLibrary, SymbolDef
-from ..kicad_parser.footprint import Footprint
+from ..kicad.libraries import check_library
+from ..kicad_parser.footprint import bare_footprint
 from ..kicad_parser.library import LibraryDiscovery
 from ..kicad_parser.sexpr import QStr, SExpr
 from .models import FieldSet, ImportedComponent, ImportMethod, ImportResult
@@ -446,7 +447,7 @@ def import_from_footprint_lib(
     component = ImportedComponent(
         name=footprint_name,
         fields=fields,
-        footprint_sexpr=mod_file.read_text(encoding="utf-8"),
+        footprint_sexpr=bare_footprint(mod_file.read_text(encoding="utf-8")),
         import_method=ImportMethod.KICAD_LIB,
         source_info=f"{library_name}:{footprint_name}",
     )
@@ -679,6 +680,7 @@ def add_variant(
     try:
         os.close(tmp_fd)
         tgt_lib_obj.save(tmp_path)
+        check_library(tmp_path, tgt_path)
         os.replace(tmp_path, tgt_path)
     except Exception:
         try:

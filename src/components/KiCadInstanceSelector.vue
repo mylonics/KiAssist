@@ -1,11 +1,16 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, computed, watch } from 'vue';
-import type { KiCadInstance, RecentProject } from '../types/pywebview';
-import { getApi } from '../composables/useApi';
+import type { KiCadInstance, RecentProject } from '../types/backend';
+import { getApi, waitForApi } from '../composables/useApi';
+import { useKiCadSetup } from '../composables/useKiCadSetup';
+import { onEvent } from '../shared/backend';
 
 const emit = defineEmits<{
   (e: 'context-questions-ready', questions: Array<{ question: string; suggestions: string[] }>): void;
 }>();
+
+const { status: setup, ready: connected, check: checkSetup } = useKiCadSetup();
+const openSetup = () => window.dispatchEvent(new CustomEvent('kiassist-open-settings', { detail: { tab: 'kicad' } }));
 
 // Configuration
 const MAX_VISIBLE_RECENT = 5;
@@ -35,18 +40,7 @@ let contextPollTimer: ReturnType<typeof setInterval> | null = null;
 // Refs for click-outside detection
 const switcherRef = ref<HTMLElement | null>(null);
 
-async function waitForAPI(maxAttempts = 20, delayMs = 100): Promise<boolean> {
-  if (window.pywebview?.api) return true;
-  return new Promise((resolve) => {
-    const onReady = () => resolve(!!window.pywebview?.api);
-    window.addEventListener('pywebviewready', onReady, { once: true });
-    // Fallback timeout in case the event was already fired before we listened
-    setTimeout(() => {
-      window.removeEventListener('pywebviewready', onReady);
-      resolve(!!window.pywebview?.api);
-    }, maxAttempts * delayMs);
-  });
-}
+const waitForAPI = () => waitForApi(10_000);
 
 async function refreshProjectsList() {
   if (refreshInFlight) return; // Skip if a previous call is still in-flight
@@ -58,11 +52,11 @@ async function refreshProjectsList() {
     const apiAvailable = await waitForAPI();
     
     if (!apiAvailable) {
-      error.value = 'pywebview API not available';
+      error.value = 'KiAssist’s backend does not answer. Restart KiAssist.';
       return;
     }
     
-    const result = await window.pywebview!.api.get_projects_list();
+    const result = await getApi()!.get_projects_list();
     
     if (result.success) {
       openProjects.value = result.open_projects;
@@ -111,14 +105,8 @@ async function refreshProjectsList() {
       error.value = result.error || 'Failed to get projects list';
     }
   } catch (err) {
-    // Ignore stale callback errors from pywebview (e.g. during HMR reload)
-    const errStr = String(err);
-    if (errStr.includes('_returnValuesCallbacks')) {
-      console.warn('[KiCadInstanceSelector] Stale pywebview callback (likely HMR reload), ignoring.');
-    } else {
-      error.value = `Error getting projects: ${err}`;
-      console.error('Error getting projects:', err);
-    }
+    error.value = `Error getting projects: ${err}`;
+    console.error('Error getting projects:', err);
   } finally {
     loading.value = false;
     refreshInFlight = false;
@@ -130,14 +118,14 @@ async function browseForProject() {
   try {
     const apiAvailable = await waitForAPI();
     if (!apiAvailable) {
-      error.value = 'pywebview API not available';
+      error.value = 'KiAssist’s backend does not answer. Restart KiAssist.';
       return;
     }
     
-    const result = await window.pywebview!.api.browse_for_project();
+    const result = await getApi()!.browse_for_project();
     
     if (result.success && result.path) {
-      await window.pywebview!.api.add_recent_project(result.path);
+      await getApi()!.add_recent_project(result.path);
       await refreshProjectsList();
       const newProject = recentProjects.value.find(p => p.path === result.path);
       if (newProject) {
@@ -157,7 +145,7 @@ function selectProject(project: KiCadInstance | RecentProject, isOpen: boolean) 
   switcherOpen.value = false;
   
   if (!isOpen && 'path' in project) {
-    window.pywebview?.api.add_recent_project(project.path)
+    getApi()?.add_recent_project(project.path)
       ?.catch((err: unknown) => console.error('[KiCadInstanceSelector] Failed to add recent project:', err));
   }
 }
@@ -188,6 +176,9 @@ function copyError() {
 function startRefreshTimer() {
   if (refreshTimer) clearInterval(refreshTimer);
   refreshTimer = window.setInterval(() => {
+    // Each refresh probes every KiCad instance over IPC; skip it while
+    // the window is minimised or hidden.
+    if (document.hidden) return;
     refreshProjectsList();
   }, REFRESH_INTERVAL_MS);
 }
@@ -286,8 +277,8 @@ async function checkRequirementsFile() {
   }
   
   try {
-    if (window.pywebview?.api) {
-      const result = await window.pywebview.api.check_requirements_file(selectedProjectDir.value);
+    if (getApi()) {
+      const result = await getApi()!.check_requirements_file(selectedProjectDir.value);
       if (result.success) {
         requirementsExists.value = result.requirements_exists || false;
         todoExists.value = result.todo_exists || false;
@@ -378,33 +369,46 @@ function stopContextPolling() {
 }
 
 // ── Watch for project changes ──────────────────────────────────────────
-// Watch for project changes to update requirements status and notify backend
-watch(selectedProject, async (newProject) => {
-  checkRequirementsFile();
+// The poller replaces ``selectedProject`` with a fresh object every few
+// seconds, so watch the project *path* instead of the object: the backend
+// is only told (and the chat only reloaded) when the project really changes.
+const selectedProjectPath = computed(() => {
+  const project = selectedProject.value;
+  if (!project) return '';
+  return ('socket_path' in project ? project.project_path : project.path) || '';
+});
 
-  // Notify the backend of the selected project so board/schematic context
-  // is included in the system prompt when the user sends a message.
-  if (newProject && window.pywebview?.api) {
-    const projectPath = 'socket_path' in newProject
-      ? newProject.project_path
-      : newProject.path;
-    if (projectPath) {
-      try {
-        await window.pywebview.api.set_project_path(projectPath);
-      } catch (err) {
-        console.error('Failed to set project path on backend:', err);
-      }
-    }
+watch(selectedProjectPath, async (projectPath) => {
+  checkRequirementsFile();
+  if (!projectPath || !getApi()) return;
+  try {
+    // The chat follows the backend's "project" event.
+    await getApi()!.set_project_path(projectPath);
+  } catch (err) {
+    console.error('Failed to set project path on backend:', err);
   }
 }, { immediate: true });
 
+/** The dock can choose a project too. */
+const stopEvents = onEvent((event) => {
+  if (event.type !== 'project') return;
+  const samePlace = (path: string) => event.path === path || event.path.startsWith(path + '/') || event.path.startsWith(path + '\\');
+  if (selectedProjectPath.value && samePlace(selectedProjectPath.value)) return;
+  const known = [...openProjects.value, ...recentProjects.value].find(
+    project => samePlace('socket_path' in project ? project.project_path : project.path),
+  );
+  if (known) selectedProject.value = known;
+});
+
 onMounted(() => {
   refreshProjectsList();
+  void waitForAPI().then((available) => { if (available) void checkSetup(); });
   startRefreshTimer();
   document.addEventListener('click', handleClickOutside);
 });
 
 onUnmounted(() => {
+  stopEvents();
   stopRefreshTimer();
   stopContextPolling();
   document.removeEventListener('click', handleClickOutside);
@@ -478,6 +482,8 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <button v-if="setup && !connected" class="connect" @click="openSetup">Connect KiAssist to KiCad</button>
+
     <!-- Error -->
     <div v-if="error" class="error-message">
       <span class="material-icons error-icon">warning</span>
@@ -542,6 +548,20 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.connect {
+  margin: 0.5rem 0.75rem 0;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--accent-color);
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--accent-color);
+  font-size: 0.8125rem;
+  cursor: pointer;
+}
+.connect:focus-visible {
+  outline: 2px solid var(--accent-color);
+  outline-offset: 2px;
+}
 .kicad-selector {
   padding: 0.625rem 0.75rem 0.75rem;
   display: flex;

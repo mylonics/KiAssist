@@ -2,12 +2,14 @@
   "name": "kiassist-app",
   "private": true,
   "version": "0.1.0",
+  "license": "Apache-2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vue-tsc --noEmit && vite build",
-    "preview": "vite preview",
-    "start:python": "cd python-lib && python -m kiassist_utils.main"
+    "build": "npm run typecheck && vite build",
+    "build:ui": "vite build",
+    "typecheck": "vue-tsc --noEmit && tsc --noEmit -p tsconfig.dock.json",
+    "preview": "vite preview"
   },
   "dependencies": {
     "dompurify": "^3.3.3",
@@ -16,13 +18,18 @@
     "marked": "^17.0.5",
     "material-icons": "^1.13.14",
     "occt-import-js": "^0.0.23",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "three": "^0.183.2",
     "vue": "^3.5.13"
   },
   "devDependencies": {
     "@types/dompurify": "^3.0.5",
     "@types/marked": "^5.0.2",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
     "@types/three": "^0.183.1",
+    "@vitejs/plugin-react": "^5.2.0",
     "@vitejs/plugin-vue": "^5.2.1",
     "typescript": "~5.6.2",
     "vite": "^6.0.3",

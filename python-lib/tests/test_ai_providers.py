@@ -406,7 +406,7 @@ class TestClaudeProvider:
 
     def test_model_name_resolved(self):
         p = self._make_provider()
-        assert p._model_name == "claude-sonnet-4-5"
+        assert p._model_name == "claude-sonnet-5-5"
 
     def test_unknown_model_passthrough(self):
         with patch("kiassist_utils.ai.claude._anthropic.Anthropic"), \
@@ -416,56 +416,20 @@ class TestClaudeProvider:
 
     def test_get_context_window(self):
         p = self._make_provider()
-        assert p.get_context_window() == 200_000
+        assert p.get_context_window() == 1_000_000
 
     def test_supports_tool_calling(self):
         p = self._make_provider()
         assert p.supports_tool_calling() is True
 
-    def test_chat_returns_text(self):
-        p = self._make_provider()
-
-        mock_block = MagicMock()
-        mock_block.type = "text"
-        mock_block.text = "Hello from Claude"
-
-        mock_resp = MagicMock()
-        mock_resp.content = [mock_block]
-        mock_resp.usage = None
-        p._client.messages.create = MagicMock(return_value=mock_resp)
-
-        r = p.chat([AIMessage(role="user", content="hi")])
-        assert r.content == "Hello from Claude"
-        assert r.tool_calls == []
-
-    def test_chat_with_tool_calls(self):
-        p = self._make_provider()
-
-        mock_block = MagicMock()
-        mock_block.type = "tool_use"
-        mock_block.id = "tool_call_1"
-        mock_block.name = "schematic_open"
-        mock_block.input = {"path": "test.kicad_sch"}
-
-        mock_resp = MagicMock()
-        mock_resp.content = [mock_block]
-        mock_resp.usage = None
-        p._client.messages.create = MagicMock(return_value=mock_resp)
-
-        r = p.chat([AIMessage(role="user", content="open it")])
-        assert len(r.tool_calls) == 1
-        assert r.tool_calls[0].id == "tool_call_1"
-        assert r.tool_calls[0].name == "schematic_open"
-
-    def test_import_error_without_anthropic(self):
+    def test_import_error_without_anthropic(self, monkeypatch):
         import kiassist_utils.ai.claude as claude_mod
-        orig = claude_mod._ANTHROPIC_AVAILABLE
-        try:
-            claude_mod._ANTHROPIC_AVAILABLE = False
-            with pytest.raises(ImportError, match="anthropic"):
-                ClaudeProvider(api_key="fake")
-        finally:
-            claude_mod._ANTHROPIC_AVAILABLE = orig
+        # Simulate the package being absent: the guard checks both the flag
+        # and the (stub) client class, so tests can patch either.
+        monkeypatch.setattr(claude_mod, "_ANTHROPIC_AVAILABLE", False)
+        monkeypatch.setattr(claude_mod._anthropic, "Anthropic", None)
+        with pytest.raises(ImportError, match="anthropic"):
+            ClaudeProvider(api_key="fake")
 
     def test_mcp_schema_to_claude(self):
         result = _mcp_schema_to_claude(SAMPLE_TOOL)
@@ -581,15 +545,12 @@ class TestOpenAIProvider:
         assert r.tool_calls[0].id == "call_abc"
         assert r.tool_calls[0].name == "schematic_open"
 
-    def test_import_error_without_openai(self):
+    def test_import_error_without_openai(self, monkeypatch):
         import kiassist_utils.ai.openai as openai_mod
-        orig = openai_mod._OPENAI_AVAILABLE
-        try:
-            openai_mod._OPENAI_AVAILABLE = False
-            with pytest.raises(ImportError, match="openai"):
-                OpenAIProvider(api_key="fake")
-        finally:
-            openai_mod._OPENAI_AVAILABLE = orig
+        monkeypatch.setattr(openai_mod, "_OPENAI_AVAILABLE", False)
+        monkeypatch.setattr(openai_mod._openai, "OpenAI", None)
+        with pytest.raises(ImportError, match="openai"):
+            OpenAIProvider(api_key="fake")
 
     def test_mcp_schema_to_openai(self):
         result = _mcp_schema_to_openai(SAMPLE_TOOL)

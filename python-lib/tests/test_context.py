@@ -2,7 +2,7 @@
 
 Covers:
 * ConversationStore   — JSONL history (append, load, list, purge, delete)
-* ContextWindowManager — token tracking, trim_tool_result, maybe_summarize
+* ContextWindowManager — token tracking, fit_tool_result, maybe_summarize
 * ProjectMemory       — KIASSIST.md read/write/append/clear
 * FileStateCache      — LRU, mtime invalidation, mark_seen, is_fresh
 * SystemPromptBuilder — base, project-context, and dynamic layers
@@ -10,6 +10,7 @@ Covers:
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from pathlib import Path
@@ -19,6 +20,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from kiassist_utils.ai.base import (
+    AIImage,
     AIChunk,
     AIMessage,
     AIProvider,
@@ -302,6 +304,17 @@ class TestConversationStore:
     # Corrupted lines
     # ------------------------------------------------------------------
 
+    def test_pictures_are_files_and_go_with_their_session(self, tmp_path: Path):
+        store = ConversationStore(tmp_path)
+        session = store.new_session()
+        store.append(session, AIMessage(role="user", content="look", images=[AIImage(b"picture")]))
+        [file] = (tmp_path / ".kiassist" / "images").iterdir()
+        assert file.read_bytes() == b"picture" and "picture" not in (tmp_path / ".kiassist" / "history.jsonl").read_text()
+        assert store.load_session(session)[0].images == [AIImage(b"picture")]
+        assert store.image_url(file.name) == AIImage(b"picture").data_url and not store.image_url("../../etc/passwd")
+        store.delete_session(session)
+        assert not file.exists()
+
     def test_corrupted_lines_skipped(self, tmp_path: Path):
         store = ConversationStore(tmp_path)
         sid = store.new_session()
@@ -327,7 +340,7 @@ class TestContextWindowManager:
 
     def test_default_construction(self):
         mgr = ContextWindowManager(context_window=10_000)
-        assert mgr.total_tokens == 0
+        assert mgr.current_tokens == 0
         assert mgr.context_window == 10_000
 
     def test_from_provider(self):
@@ -358,17 +371,17 @@ class TestContextWindowManager:
     def test_track_usage_total_tokens(self):
         mgr = ContextWindowManager(context_window=10_000)
         mgr.track_usage({"total_tokens": 200})
-        assert mgr.total_tokens == 200
+        assert mgr.current_tokens == 200
 
     def test_track_usage_input_output(self):
         mgr = ContextWindowManager(context_window=10_000)
         mgr.track_usage({"input_tokens": 100, "output_tokens": 50})
-        assert mgr.total_tokens == 150
+        assert mgr.current_tokens == 150
 
     def test_track_usage_openai_naming(self):
         mgr = ContextWindowManager(context_window=10_000)
         mgr.track_usage({"prompt_tokens": 80, "completion_tokens": 20})
-        assert mgr.total_tokens == 100
+        assert mgr.current_tokens == 100
 
     def test_track_usage_no_double_count_mixed_keys(self):
         """When both naming schemes are present, only the max should be added."""
@@ -379,25 +392,32 @@ class TestContextWindowManager:
             "input_tokens": 100, "output_tokens": 50,
             "prompt_tokens": 80, "completion_tokens": 20,
         })
-        assert mgr.total_tokens == 150
+        assert mgr.current_tokens == 150
 
     def test_track_usage_empty_dict(self):
         """An empty usage dict should contribute 0 tokens."""
         mgr = ContextWindowManager(context_window=10_000)
         mgr.track_usage({})
-        assert mgr.total_tokens == 0
+        assert mgr.current_tokens == 0
 
-    def test_track_usage_cumulative(self):
+    def test_track_usage_keeps_the_latest_request_only(self):
         mgr = ContextWindowManager(context_window=10_000)
         mgr.track_usage({"total_tokens": 100})
         mgr.track_usage({"total_tokens": 200})
-        assert mgr.total_tokens == 300
+        assert mgr.current_tokens == 200
+
+    def test_many_small_requests_never_look_like_a_full_window(self):
+        """Each request re-sends the conversation; adding them up is wrong."""
+        mgr = ContextWindowManager(context_window=10_000, summarize_threshold=0.8)
+        for size in range(1_000, 3_000, 100):
+            mgr.track_usage({"input_tokens": size, "output_tokens": 50})
+        assert not mgr.is_near_limit()
 
     def test_reset(self):
         mgr = ContextWindowManager(context_window=10_000)
         mgr.track_usage({"total_tokens": 500})
         mgr.reset()
-        assert mgr.total_tokens == 0
+        assert mgr.current_tokens == 0
 
     # ------------------------------------------------------------------
     # is_near_limit
@@ -419,26 +439,29 @@ class TestContextWindowManager:
         assert mgr.is_near_limit()
 
     # ------------------------------------------------------------------
-    # trim_tool_result
+    # fit_tool_result
     # ------------------------------------------------------------------
 
-    def test_trim_short_result(self):
-        mgr = ContextWindowManager(context_window=1_000, result_max_chars=4_000)
-        short = "hello"
-        assert mgr.trim_tool_result(short) == short
+    def test_result_limit_grows_with_the_window(self):
+        class _Provider(_StubProvider):
+            window = 0
 
-    def test_trim_long_result(self):
-        mgr = ContextWindowManager(context_window=1_000, result_max_chars=20)
-        long_str = "A" * 100
-        trimmed = mgr.trim_tool_result(long_str)
-        assert trimmed.startswith("A" * 20)
-        assert "truncated" in trimmed
-        assert len(trimmed) > 20  # includes suffix
+            def get_context_window(self):
+                return self.window
 
-    def test_trim_exact_boundary(self):
-        mgr = ContextWindowManager(context_window=1_000, result_max_chars=5)
-        result = mgr.trim_tool_result("ABCDE")
-        assert result == "ABCDE"
+        limits = {}
+        for window in (8_000, 64_000, 1_000_000):
+            provider = _Provider()
+            provider.window = window
+            limits[window] = ContextWindowManager.from_provider(provider).pager.max_chars
+        assert limits == {8_000: 4_000, 64_000: 8_000, 1_000_000: 16_000}
+
+    def test_large_result_stays_valid_json_with_a_count(self):
+        mgr = ContextWindowManager(context_window=1_000, result_max_chars=1_000)
+        rows = [{"reference": f"R{i}"} for i in range(500)]
+        shown = json.loads(mgr.fit_tool_result({"status": "ok", "data": rows}))
+        assert shown["_pages"][0]["total"] == 500
+        assert shown["data"] == rows[:len(shown["data"])]
 
     # ------------------------------------------------------------------
     # maybe_summarize
@@ -462,12 +485,41 @@ class TestContextWindowManager:
         prov = _StubProvider(reply="Compact summary.")
         msgs = [_user(f"msg {i}") for i in range(8)]
         result = mgr.maybe_summarize(msgs, prov)
-        # The result should start with the summary message
-        assert result[0].role == "assistant"
+        # Providers require the first message to come from the user, and some
+        # local models reject two user messages in a row.
+        assert len(result) == 2
+        assert result[0].role == "user"
         assert "Compact summary." in result[0].content
         # Protected tail preserved
-        assert result[-2].content == "msg 6"
-        assert result[-1].content == "msg 7"
+        assert result[0].content.endswith("msg 6")
+        assert result[1].content == "msg 7"
+
+    def test_summary_keeps_a_call_with_its_results(self):
+        mgr = ContextWindowManager(context_window=1_000, protected_tail=2)
+        mgr.track_usage({"total_tokens": 900})
+        sent = []
+
+        class _Provider(_StubProvider):
+            def chat(self, messages, tools=None, system_prompt=None):
+                sent.extend(messages)
+                return AIResponse(content="Summary.")
+
+        call = AIToolCall(id="c1", name="schematic_open", arguments={"path": "a"})
+        msgs = [
+            _user("open it"),
+            _assistant("sure"),
+            AIMessage(role="assistant", tool_calls=[call], provider_content=object()),
+            AIMessage(role="tool", tool_results=[AIToolResult(tool_call_id="c1", content="{}")]),
+            _assistant("done"),
+        ]
+        result = mgr.maybe_summarize(msgs, _Provider())
+        assert [m.role for m in result] == ["user", "assistant", "tool", "assistant"]
+        assert result[1].tool_calls == [call]
+        # Reasoning tied to the removed messages must not be sent back.
+        assert result[1].provider_content is None
+        # The old turns go to the summariser as text, in one user message.
+        assert [m.role for m in sent] == ["user"]
+        assert "USER: open it" in sent[0].content and "ASSISTANT: sure" in sent[0].content
 
     def test_summarize_resets_tokens(self):
         mgr = ContextWindowManager(context_window=1_000, summarize_threshold=0.8)
@@ -475,7 +527,7 @@ class TestContextWindowManager:
         prov = _StubProvider()
         msgs = [_user(f"m{i}") for i in range(10)]
         mgr.maybe_summarize(msgs, prov)
-        assert mgr.total_tokens == 0
+        assert mgr.current_tokens == 0
 
     def test_summarize_too_few_messages(self):
         """When all messages are in the protected tail, skip summarisation."""
@@ -800,18 +852,21 @@ class TestSystemPromptBuilder:
     # Caching
     # ------------------------------------------------------------------
 
-    def test_project_context_cached(self, tmp_path: Path):
+    def test_project_context_is_built_once_while_files_are_unchanged(self, tmp_path: Path):
+        builder = SystemPromptBuilder(cache_project_context=True)
+        with patch.object(builder, "_build_project_context", return_value="ctx") as build:
+            builder.build(project_path=tmp_path)
+            builder.build(project_path=tmp_path)
+        assert build.call_count == 1
+
+    def test_project_context_follows_edits(self, tmp_path: Path):
+        """The model must never work from the design as it was before an edit."""
         bp = tmp_path / "base.md"
         bp.write_text("Base.")
         builder = SystemPromptBuilder(base_prompt_path=bp, cache_project_context=True)
-        # First call populates cache
         builder.build(project_path=tmp_path)
-        # Write memory file between calls
-        mem = ProjectMemory(tmp_path)
-        mem.write("# New note")
-        # Second call should NOT pick up the new note (cached)
-        prompt = builder.build(project_path=tmp_path)
-        assert "New note" not in prompt
+        ProjectMemory(tmp_path).write("# New note")
+        assert "New note" in builder.build(project_path=tmp_path)
 
     def test_clear_cache_invalidates(self, tmp_path: Path):
         bp = tmp_path / "base.md"
@@ -918,120 +973,6 @@ class TestSystemPromptBuilder:
         prompt = builder.build(project_path=tmp_path)
         assert "already in context" not in prompt
 
-    # ------------------------------------------------------------------
-    # Focused agent layer
-    # ------------------------------------------------------------------
-
-    def test_focused_agent_from_path(self, tmp_path: Path):
-        """An explicit Path to a focused-agent file is injected as Layer 2."""
-        bp = tmp_path / "base.md"
-        bp.write_text("Base layer.")
-        agent_file = tmp_path / "my-agent.md"
-        agent_file.write_text("# Focused Agent\n\nSchematic only.")
-        builder = SystemPromptBuilder(base_prompt_path=bp, focused_agent=agent_file)
-        prompt = builder.build()
-        assert "Base layer." in prompt
-        assert "Schematic only." in prompt
-
-    def test_focused_agent_from_name(self, tmp_path: Path):
-        """Bare agent name is resolved from the real public/agents/ directory."""
-        bp = tmp_path / "base.md"
-        bp.write_text("Base.")
-        builder = SystemPromptBuilder(base_prompt_path=bp, focused_agent="schematic-agent")
-        prompt = builder.build()
-        assert "Base." in prompt
-        # The bundled schematic-agent.md exists in this repo; its content must appear.
-        assert "Schematic" in prompt
-
-    def test_focused_agent_name_resolves_bundled_schematic_agent(self):
-        """The bundled schematic-agent.md should be discoverable by bare name."""
-        builder = SystemPromptBuilder(focused_agent="schematic-agent")
-        assert builder._base_prompt_path is not None, (
-            "Base prompt not found — public/agents/kicad-assistant.md must be present"
-        )
-        prompt = builder.build()
-        assert "Schematic" in prompt
-
-    def test_focused_agent_per_call_override(self, tmp_path: Path):
-        """focused_agent passed to build() overrides the instance-level setting."""
-        bp = tmp_path / "base.md"
-        bp.write_text("Base.")
-        agent1 = tmp_path / "agent1.md"
-        agent1.write_text("Agent one content.")
-        agent2 = tmp_path / "agent2.md"
-        agent2.write_text("Agent two content.")
-
-        builder = SystemPromptBuilder(base_prompt_path=bp, focused_agent=agent1)
-        # Override at call time with agent2.
-        prompt = builder.build(focused_agent=agent2)
-        assert "Agent two content." in prompt
-        assert "Agent one content." not in prompt
-
-    def test_focused_agent_none_skips_layer(self, tmp_path: Path):
-        """When focused_agent is None, no extra layer is added."""
-        bp = tmp_path / "base.md"
-        bp.write_text("Base only.")
-        builder = SystemPromptBuilder(base_prompt_path=bp)
-        prompt = builder.build()
-        assert "Base only." in prompt
-        # No separator when there is only one section.
-        assert "---" not in prompt
-
-    def test_focused_agent_missing_file_graceful(self, tmp_path: Path):
-        """A missing focused-agent file should not raise; prompt still builds."""
-        bp = tmp_path / "base.md"
-        bp.write_text("Base.")
-        builder = SystemPromptBuilder(
-            base_prompt_path=bp, focused_agent=tmp_path / "nonexistent-agent.md"
-        )
-        prompt = builder.build()
-        assert "Base." in prompt
-
-    def test_focused_agent_path_without_md_extension_reads_directly(self, tmp_path: Path):
-        """A Path object without .md suffix must be read as-is, not name-resolved."""
-        bp = tmp_path / "base.md"
-        bp.write_text("Base.")
-        # Create a file with no extension.
-        agent_file = tmp_path / "my-agent"
-        agent_file.write_text("No-extension agent content.")
-        builder = SystemPromptBuilder(base_prompt_path=bp, focused_agent=agent_file)
-        prompt = builder.build()
-        assert "No-extension agent content." in prompt
-
-    def test_list_focused_agents_returns_names(self):
-        """list_focused_agents() should return the bundled agent names."""
-        names = SystemPromptBuilder.list_focused_agents()
-        # The bundled agents may or may not be discoverable in this test env,
-        # but the method must not raise and must return a list of strings.
-        assert isinstance(names, list)
-        assert all(isinstance(n, str) for n in names)
-
-    def test_list_focused_agents_includes_all_bundled(self):
-        """All four bundled focused agents should be listed if discoverable."""
-        names = SystemPromptBuilder.list_focused_agents()
-        assert names, "Expected bundled focused agents to be discoverable"
-        assert "schematic-agent" in names
-        assert "pcb-agent" in names
-        assert "symbol-library-agent" in names
-        assert "footprint-agent" in names
-
-    def test_focused_agent_appears_between_base_and_project(self, tmp_path: Path):
-        """Focused agent layer must appear after the base and before project context."""
-        bp = tmp_path / "base.md"
-        bp.write_text("Layer 1 base.")
-        agent_file = tmp_path / "focused.md"
-        agent_file.write_text("Layer 2 focused.")
-        builder = SystemPromptBuilder(
-            base_prompt_path=bp,
-            focused_agent=agent_file,
-            cache_project_context=False,
-        )
-        prompt = builder.build(project_path=tmp_path)
-        base_pos = prompt.index("Layer 1 base.")
-        focused_pos = prompt.index("Layer 2 focused.")
-        ctx_pos = prompt.index("Project Context")
-        assert base_pos < focused_pos < ctx_pos
-
 
 # ===========================================================================
 # Package-level imports
@@ -1082,22 +1023,22 @@ class TestToolExecutorContextIntegration:
             history_store=store,
         ), mgr, store
 
-    def test_tool_result_trimmed_by_context_manager(self):
-        """Tool results longer than result_max_chars must be truncated."""
+    def test_tool_result_shortened_by_context_manager(self):
+        """Tool results longer than result_max_chars are paged, not cut."""
         import asyncio
         from kiassist_utils.ai.tool_executor import ToolExecutor
         from kiassist_utils.context.tokens import ContextWindowManager
         from unittest.mock import patch, AsyncMock
 
         provider = _StubProvider(reply="done")
-        mgr = ContextWindowManager.from_provider(provider, result_max_chars=10)
+        mgr = ContextWindowManager.from_provider(provider, result_max_chars=1_000)
 
         # Executor only returns after tool calls stop; make the provider
         # return no tool calls immediately (no agentic loop needed here)
         executor = ToolExecutor(provider=provider, context_manager=mgr)
 
         # Directly exercise _execute_one with a mock in_process_call
-        long_result = "X" * 200
+        long_result = "X" * 5_000
         mock_ipc = AsyncMock(return_value=long_result)
         from kiassist_utils.ai.base import AIToolCall
         tc = AIToolCall(id="c1", name="test_tool", arguments={})
@@ -1105,8 +1046,8 @@ class TestToolExecutorContextIntegration:
         with patch("kiassist_utils.ai.tool_executor.in_process_call", mock_ipc):
             result = asyncio.run(executor._execute_one(tc))
 
-        assert len(result.content) < 200
-        assert "truncated" in result.content
+        assert len(result.content) <= 1_000
+        assert json.loads(result.content)["_pages"][0]["total"] == 5_000
 
     def test_token_usage_tracked_during_run(self, tmp_path: Path):
         """After a successful run, total_tokens should reflect the response usage."""
@@ -1134,7 +1075,7 @@ class TestToolExecutorContextIntegration:
             )
         )
 
-        assert mgr.total_tokens == 50
+        assert mgr.current_tokens == 50
 
     def test_messages_persisted_to_history(self, tmp_path: Path):
         """All conversation turns should be persisted to the ConversationStore."""

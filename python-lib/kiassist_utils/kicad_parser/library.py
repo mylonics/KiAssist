@@ -10,6 +10,8 @@ Library tables are searched in the following priority order:
    ``<project_dir>/fp-lib-table``).
 2. KiCad global user table (``<kicad_config_dir>/sym-lib-table`` or
    ``<kicad_config_dir>/fp-lib-table``).
+3. The table KiCad is installed with, as long as the user has none.  KiCad
+   writes the user's table when its symbol or footprint editor is first opened.
 
 Typical usage::
 
@@ -85,7 +87,9 @@ def _find_latest_version_dir(base: Path) -> Optional[Path]:
 def _kicad_config_dir() -> Path:
     """Return the platform-specific KiCad user configuration directory."""
     system = platform.system()
-    if system == "Windows":
+    if override := os.environ.get("KICAD_CONFIG_HOME", ""):
+        base = Path(override)
+    elif system == "Windows":
         appdata = os.environ.get("APPDATA", "")
         base = Path(appdata) / "kicad"
     elif system == "Darwin":
@@ -140,6 +144,13 @@ def _kicad_install_share_dir() -> Optional[Path]:
             if c.exists():
                 return c
     return None
+
+
+def stock_library_table(table_filename: str) -> Optional[Path]:
+    """Return the library table KiCad is installed with, if it is there."""
+    share = _kicad_install_share_dir()
+    table = share / "template" / table_filename if share else None
+    return table if table and table.is_file() else None
 
 
 # ---------------------------------------------------------------------------
@@ -219,12 +230,14 @@ def _default_env() -> Dict[str, str]:
         sym_dir = str(share / "symbols")
         fp_dir = str(share / "footprints")
         model_dir = str(share / "3dmodels")
+        template_dir = str(share / "template")
         # KiCad 10+ variable names
         for ver in ("", "10", "11", "12"):
             prefix = f"KICAD{ver}" if ver else "KICAD"
             env[f"{prefix}_SYMBOL_DIR"] = sym_dir
             env[f"{prefix}_FOOTPRINT_DIR"] = fp_dir
             env[f"{prefix}_3DMODEL_DIR"] = model_dir
+            env[f"{prefix}_TEMPLATE_DIR"] = template_dir
     return env
 
 
@@ -385,9 +398,11 @@ class LibraryDiscovery:
         """
         entries: Dict[str, LibraryEntry] = {}
 
-        # 1. Global user table
-        global_table = _kicad_config_dir() / table_filename
-        for entry in _parse_lib_table(global_table):
+        # 1. Global user table, or KiCad's own while the user has none
+        global_table: Optional[Path] = _kicad_config_dir() / table_filename
+        if not global_table.is_file():
+            global_table = stock_library_table(table_filename)
+        for entry in _parse_lib_table(global_table) if global_table else []:
             entries[entry.nickname] = entry
 
         # 2. Project-local table (overrides global)

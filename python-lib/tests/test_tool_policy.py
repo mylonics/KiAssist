@@ -1,0 +1,86 @@
+"""Tests for which tools may change what, and where."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import pytest
+
+from kiassist_utils.mcp_server import mcp
+from kiassist_utils.tool_policy import RULES, Access, path_problem, review
+
+
+def test_every_tool_is_classified_and_says_so_to_clients():
+    tools = asyncio.run(mcp.list_tools())
+    assert {t.name for t in tools} == set(RULES)
+    for tool in tools:
+        access = RULES[tool.name].access
+        assert tool.annotations.readOnlyHint is (access is Access.READ)
+        assert tool.annotations.destructiveHint is (access is Access.DELETE)
+        # A changing tool must name what it changes, or it could write anywhere.
+        rule = RULES[tool.name]
+        if access is not Access.READ:
+            assert rule.summary and rule.paths
+            assert set(rule.paths) <= set(tool.inputSchema["properties"])
+
+
+def test_names_that_sound_like_changes_are_not_reads():
+    verbs = ("add", "remove", "delete", "modify", "create", "write", "save", "move", "import", "renumber", "new")
+    for name, rule in RULES.items():
+        if any(verb in name.split("_") for verb in verbs):
+            assert rule.access is not Access.READ, name
+
+
+@pytest.mark.parametrize(
+    "name, arguments, access, always_ask, summary",
+    [
+        ("schematic_open", {"path": "/p/a.kicad_sch"}, Access.READ, False, "schematic_open"),
+        ("symbol_lib_create_symbol", {"path": "/p/a.kicad_sym", "name": "LM358"},
+         Access.WRITE, False, "Create the symbol LM358"),
+        ("symbol_lib_delete_symbol", {"path": "/p/a.kicad_sym", "name": "LM358"},
+         Access.DELETE, True, "Delete the symbol LM358"),
+        ("part_import", {"lcsc": "C8734", "target_sym_lib": "/p/a.kicad_sym", "overwrite": True},
+         Access.DELETE, True, "Import C8734 into your libraries"),
+        ("part_import", {"lcsc": "C8734"}, Access.READ, False, "Import C8734 into your libraries"),
+        ("part_import", {"lcsc": "C8734", "target_sym_lib": "/p/a.kicad_sym"},
+         Access.WRITE, False, "Import C8734 into your libraries"),
+        ("project_create", {"directory": "/d", "name": "psu"},
+         Access.WRITE, True, "Create the project psu in /d"),
+        ("made_up_tool", {"path": "/p/x"}, Access.DELETE, True, "Run made_up_tool"),
+    ],
+)
+def test_review(name, arguments, access, always_ask, summary):
+    call = review(name, arguments)
+    assert (call.access, call.always_ask, call.summary) == (access, always_ask, summary)
+
+
+class TestPaths:
+    def _problem(self, path: str, *roots: Path):
+        return path_problem(review("symbol_lib_create_symbol", {"path": path}), roots)
+
+    def test_inside_the_project_is_fine(self, tmp_path):
+        assert self._problem(str(tmp_path / "sub" / "a.kicad_sch"), tmp_path) is None
+
+    def test_single_file_can_be_allowed(self, tmp_path):
+        lib = tmp_path / "mine.kicad_sym"
+        assert self._problem(str(lib), lib) is None
+        assert self._problem(str(tmp_path / "other.kicad_sym"), lib)
+
+    @pytest.mark.parametrize("path", ["/etc/a.kicad_sch", "{root}/../a.kicad_sch", "{root}-2/a.kicad_sch", "a.kicad_sch"])
+    def test_outside_is_refused(self, tmp_path, path):
+        assert self._problem(path.format(root=tmp_path), tmp_path)
+
+    def test_link_out_of_the_project_is_refused(self, tmp_path):
+        project, elsewhere = tmp_path / "project", tmp_path / "elsewhere"
+        project.mkdir()
+        elsewhere.mkdir()
+        (project / "link").symlink_to(elsewhere)
+        assert "outside" in self._problem(str(project / "link" / "a.kicad_sch"), project)
+
+    def test_nothing_can_be_changed_without_a_project(self):
+        assert "No project is open" in self._problem("/p/a.kicad_sch")
+
+    def test_reads_and_new_projects_are_not_limited(self, tmp_path):
+        assert path_problem(review("schematic_open", {"path": "/elsewhere/a.kicad_sch"}), [tmp_path]) is None
+        assert path_problem(review("project_create", {"directory": "/d", "name": "n"}), []) is None
