@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 from pathlib import Path
 from typing import Any, Dict
 
@@ -150,6 +151,18 @@ class TestPartCheck:
         assert ask(reference="U7") == "There is no part U7."
 
 
+@pytest.mark.kicad
+def test_the_tools_for_a_board(tmp_path):
+    """With KiCad: what they read and write, from the schematic of a project as well."""
+    shutil.copytree(Path(__file__).parent / "fixtures" / "kicad11", tmp_path / "kicad11")
+    path = str(tmp_path / "kicad11" / "kicad11.kicad_sch")
+    rules = call("pcb_get_rules", path=path)
+    assert rules["data"]["net_classes"][0]["name"] == "Default" and rules["data"]["minimums"]["track_width"] >= 0
+    assert outcome("pcb_get_rules", json.dumps(rules), False).startswith("1 net class")
+    plan = call("design_bench_plan", path=path)
+    assert plan["data"]["steps"] and outcome("design_bench_plan", json.dumps(plan), False).endswith(" steps")
+
+
 class TestOrder:
     def test_what_is_in_the_way_is_for_the_user_to_accept(self, schematic):
         plain = review("order_files", {"path": schematic})
@@ -182,5 +195,6 @@ class TestOrder:
     def test_only_kicad_files(self, tmp_path):
         for tool in (
             "design_bom", "order_check", "order_files", "design_compare", "simulate_circuit", "design_bench_plan",
+            "pcb_get_rules",
         ):
             assert call(tool, path=str(tmp_path / "notes.txt"))["status"] == "error"

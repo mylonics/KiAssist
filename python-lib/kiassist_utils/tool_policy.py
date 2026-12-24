@@ -75,7 +75,7 @@ RULES: Dict[str, ToolRule] = {
         "library_search", "part_search", "part_lookup", "web_search", "block_list", "block_draft",
         "design_check", "design_power_tree", "design_pinout", "design_bom", "design_compare",
         "order_check", "simulate_circuit", "datasheet_read", "calculate",
-        "design_firmware_pins", "design_bench_plan", "part_check_pins",
+        "design_firmware_pins", "design_bench_plan", "part_check_pins", "pcb_get_rules",
     ),
     # Schematics and boards.  What a draft does is only known from the draft
     # itself, see _review_draft.

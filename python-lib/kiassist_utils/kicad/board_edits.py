@@ -11,6 +11,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..cancellation import Cancelled, is_cancelled
 from .board_making import add_mounting_holes, add_outline, add_zone
+from .board_rules import RULE_EDITS, RuleEditor
 from .circuit import reference_key
 from .geometry import MM, mm
 from .repeat_layout import repeat_layout
@@ -27,6 +28,7 @@ EDITS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
     "add_zone": (("net",), ("layers", "points", "clearance", "min_width", "solid", "priority")),
     "repeat_layout": (("source",), ("targets", "dx", "dy")),
     "remove": ((), ("references", "ids")),
+    **RULE_EDITS,
 }
 
 #: Brings a board in line with its schematic.  It has to be the only change,
@@ -44,7 +46,10 @@ class BoardEditor:
         self._board = board
         #: Things the user should know that are not errors.
         self.notes: List[str] = []
-        self._handlers: Dict[str, Callable[..., str]] = {name: getattr(self, f"_{name}") for name in EDITS}
+        rules = RuleEditor(board, self._net, self.notes)
+        self._handlers: Dict[str, Callable[..., str]] = {
+            name: getattr(rules, name) if name in RULE_EDITS else getattr(self, f"_{name}") for name in EDITS
+        }
 
     def run(self, edits: Sequence[Dict[str, Any]]) -> List[str]:
         """Make *edits* in order and return a sentence for each."""

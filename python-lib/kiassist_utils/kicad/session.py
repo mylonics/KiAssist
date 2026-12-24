@@ -211,6 +211,14 @@ def lock_file(path: str | os.PathLike) -> Path:
     return path.with_name(f"~{path.name}.lck")
 
 
+def has_project_open(project: Path) -> bool:
+    """True when a KiCad that answers has *project* open, even without its schematic or board."""
+    return any(
+        editor.project_dir and editor.project_name == project.stem and _same_file(Path(editor.project_dir), project.parent)
+        for editor in running_editors()
+    )
+
+
 @contextmanager
 def open_document(socket: str, path: Path) -> Iterator[Any]:
     """Yield the ``kipy`` schematic or board for *path* in a running KiCad."""

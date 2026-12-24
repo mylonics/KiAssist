@@ -39,6 +39,7 @@ from . import blocks, datasheets
 from .exceptions import PathValidationError
 from .kicad import editor as kicad_editor
 from .kicad.bench import plan_of
+from .kicad.board_rules import rules_of
 from .kicad.bom import read_bom
 from .kicad.calculator import calculate as run_calculation
 from .kicad.circuit import read_circuit
@@ -1341,6 +1342,13 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
     * add_mounting_holes: [screw (M2 to M5), positions, inset].  One in each corner without positions.
     * add_zone: net, [layers, points, clearance, min_width, solid, priority].  The whole board without points.
     * repeat_layout: source (a sheet, e.g. ``"/Ch1/"``), [targets, dx, dy].  Other copies of that sheet get its layout.
+    * set_net_class: name, [nets (or patterns like ``"/USB_*"``), clearance, track_width, via_diameter, via_drill,
+      diff_pair_width, diff_pair_gap]
+    * set_minimums: [board_maker (jlcpcb), clearance, track_width, via_diameter, hole, ring, edge_clearance,
+      hole_clearance, hole_to_hole].  The smallest sizes that DRC allows.
+    * set_rule: name, limits, [condition, layer, severity].  A custom rule for DRC, for example with limits
+      ``{"clearance": 6}`` and condition ``"A.NetClass == 'Mains' && B.NetClass != 'Mains'"``.
+    * remove_net_class, remove_rule: name
     * remove: references and/or ids
 
     Example: a bypass capacitor next to U3::
@@ -2453,6 +2461,24 @@ def design_bench_plan(path: str) -> Dict[str, Any]:
         return _err(err)
     try:
         return _ok(plan_of(path))
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def pcb_get_rules(path: str) -> Dict[str, Any]:
+    """Read the net classes with their nets, the smallest sizes DRC allows, and the custom rules of a board.
+
+    ``kicad_draft`` changes them with set_net_class, set_minimums and set_rule.
+
+    Args:
+        path: Absolute path of the project, schematic or board.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
+        return _err(err)
+    try:
+        design = find_design(path)
+        return _ok(rules_of(design if design.is_board else design.partner()))
     except KiCadError as exc:
         return _err(str(exc))
 
