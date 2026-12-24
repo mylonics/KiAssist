@@ -16,6 +16,7 @@ import pytest
 from kiassist_utils.kicad.cli import MIN_API_VERSION, find_kicad_cli, run_kicad_cli
 from kiassist_utils.kicad.drafts import drafts
 from kiassist_utils.kicad.editor import find_items, read_nets
+from kiassist_utils.kicad.requirements_check import Requirement, Requirements
 from kiassist_utils.kicad.session import KiCadError, windowless
 from kiassist_utils.kicad_parser.analyzer import LibraryAnalyzer
 from kiassist_utils.kicad_parser.pcb import PCBBoard
@@ -73,6 +74,14 @@ class TestSchematic:
         with pytest.raises(KiCadError, match="not in the design"):
             drafts.undo(draft.id)
 
+    def test_a_draft_that_breaks_a_requirement_says_so(self, project):
+        kept = Requirements(project)
+        kept.add(Requirement("No 100nF capacitors, please", "part_absent", part="100nF"))
+        kept.add(Requirement("There is an LED", "part_present", part="no such part"))
+        warnings = drafts.make(str(project / "kicad11.kicad_sch"), CAPACITOR).warnings()
+        assert any("No 100nF capacitors, please" in warning for warning in warnings)
+        assert not any("There is an LED" in warning for warning in warnings)  # it was so before
+
     def test_user_leaves_a_change_out(self, project):
         schematic = project / "kicad11.kicad_sch"
         value = {"action": "edit_symbol", "reference": "R1", "value": "22k"}
@@ -85,6 +94,17 @@ class TestSchematic:
         assert answer["left_out"] == smaller.left_out
         parts = {part.reference: part.value for part in Schematic.load(schematic).symbols}
         assert parts["R1"] == "10k" and parts["C1"] == "100nF"
+
+    def test_comments_say_what_they_are_about(self, project):
+        draft = drafts.make(str(project / "kicad11.kicad_sch"), CAPACITOR)
+        [picture] = draft.to_dict(pictures=True)["pictures"]
+        mark = next(mark for mark in picture["marks"] if mark["kind"] == "added")
+        text = drafts.describe_comments(draft.id, [
+            {"title": picture["title"], "x": mark["x"], "y": mark["y"], "text": "too close"},
+            {"title": picture["title"], "x": 1, "y": 1, "text": "add a title"},
+        ])
+        first, second = text.splitlines()
+        assert "C1" in first and first.endswith(": too close") and "near" not in second
 
     def test_only_the_named_nets_may_change(self, project):
         schematic = str(project / "kicad11.kicad_sch")
@@ -125,6 +145,35 @@ class TestSchematic:
     def test_model_is_told_what_is_wrong(self, project, change, message):
         with pytest.raises(KiCadError, match=message):
             drafts.make(str(project / "kicad11.kicad_sch"), [change])
+
+
+    def test_what_is_hard_to_read_is_said(self, project):
+        same_place = [
+            {"action": "add_symbol", "lib_id": "Device:R", "name": name, "x": 100, "y": 100, "value": "1k"}
+            for name in ("one", "two")
+        ]
+        found = drafts.make(str(project / "kicad11.kicad_sch"), same_place).to_dict()["hard_to_read"]
+        assert any(line.startswith("Symbols overlap") for line in found)
+
+    def test_a_power_symbol_is_removed_by_what_erc_calls_it(self, project):
+        path = str(project / "kicad11.kicad_sch")
+        lonely = drafts.make(path, [{"action": "add_symbol", "lib_id": "power:GND", "x": 200, "y": 150}])
+        [issue] = [issue for issue in lonely.new_issues if "not connected" in issue.message]
+        drafts.place(lonely.id)
+        draft = drafts.make(path, [{"action": "remove", "ids": list(issue.ids)}])
+        assert len(draft.changes.removed) == 1 and not draft.new_issues
+
+    def test_no_wire_is_tried_on_top_of_another(self, project):
+        """The two became one wire, and the trial could not be taken back."""
+        resistor = {"action": "add_symbol", "lib_id": "Device:R", "value": "1k"}
+        draft = drafts.make(str(project / "kicad11.kicad_sch"), [
+            {**resistor, "name": "a", "x": 180.34, "y": 100.33},
+            {**resistor, "name": "b", "x": 200.66, "y": 100.33},
+            {**resistor, "name": "c", "x": 190.5, "y": 107.95},
+            {"action": "add_wire", "points": ["c.1", [195.58, 104.14]]},  # on the shortest way from a.2 to b.2
+            {"action": "connect", "pins": ["a.2", "b.2"]},
+        ])
+        assert len({net for _, net in draft.nets.values()}) == 1 and len(draft.nets) == 2
 
 
 class TestBoard:

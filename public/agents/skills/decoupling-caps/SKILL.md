@@ -14,6 +14,6 @@ description: Add bypass and bulk capacitors to an IC or a supply rail. Use for "
    - At high frequencies the package matters more than the value: a small package next to the pin beats a mix of values in larger ones. Do not add 100 nF next to 1 µF of the same package just because it is common.
    - Bulk capacitance belongs to the rail: at the regulator output as its datasheet says, and where cables or loads with steps come in. Not one per IC.
 5. Use the capacitor symbol and footprints the project already uses. If there are none, find them with `library_search`.
-6. Make one draft with all capacitors. For each: `add_symbol` with `near` set to the IC and a `name`, then `connect` pin 1 to the rail and pin 2 to the ground net. Set `nets` of the draft to the rails and the ground. Use the exact net names from step 1. Write the voltage rating into the value or a field, as the project does it.
+6. Draw all capacitors of a part with one `add_block`: `near` set to the IC, pin 1 of each on the rail and pin 2 on the ground net, and `nets` of the draft set to the rails and the ground. Use the exact net names from step 1. Write the voltage rating into the value or a field, as the project does it.
 7. Check the draft: no new ERC errors, and every capacitor on the intended pin's rail. Then place it.
 8. Tell the user which capacitor belongs to which pin and where its value comes from, and that each has to sit next to its pin with a short way to ground.

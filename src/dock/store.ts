@@ -4,7 +4,7 @@ import { backend, onEvent, place, watchKiCad } from '../shared/backend';
 import { clickedName, knownNames, NO_NAMES, type KnownNames } from '../shared/names';
 import { applyEvent } from '../shared/runs';
 import type {
-  ApprovalDecision, BackendEvent, KiCadDocument, KiCadSelection, ProviderInfo, RunAnswer,
+  ApprovalDecision, BackendEvent, DesignReview, KiCadDocument, KiCadSelection, PictureComment, ProviderInfo, RunAnswer,
   RunState, SessionInfo, SessionMessage,
 } from '../types/backend';
 
@@ -48,9 +48,13 @@ class DockStore {
   draft: Draft = EMPTY;
   /** Messages to send one by one once the reply is finished. */
   queue: Draft[] = [];
-  view: 'chat' | 'chats' = 'chat';
+  view: 'chat' | 'check' | 'chats' = 'chat';
   sessions: SessionInfo[] = [];
   sessionId: string | null = null;
+  /** The last check of the design. */
+  check: DesignReview | null = null;
+  /** The design changed after the check. */
+  checkOutdated = false;
   names: KnownNames = NO_NAMES;
 
   /** What was added to the running reply from this window, by id. */
@@ -111,6 +115,7 @@ class DockStore {
         this.project = event.project_path;
         this.sessionId = event.session_id;
         this.editsAllowed = event.edits_allowed;
+        this.check = event.review;
         this.setRun(event.run?.done ? null : event.run);
         void this.loadNames();
         void this.loadHistory();
@@ -150,8 +155,16 @@ class DockStore {
         this.keepCorrections(event.run);
         void this.loadHistory(event.run);
         void this.loadNames();
+        void this.lookAtCheck();
         if (event.run.cancelled || event.run.error) this.queue = [];
         else void this.sendNext();
+        break;
+      case 'review':
+        this.check = event.review;
+        this.checkOutdated = false;
+        break;
+      case 'draft':
+        void this.lookAtCheck();
         break;
       default:
         if (!this.run) return;
@@ -210,6 +223,14 @@ class DockStore {
     const found = await backend.get_design_names().catch(() => null);
     if (!found?.success) return;
     this.names = knownNames(found);
+    this.changed();
+  }
+
+  private async lookAtCheck() {
+    if (!this.check?.finished) return;
+    const result = await backend.get_review().catch(() => null);
+    if (!result?.success) return;
+    this.checkOutdated = result.outdated;
     this.changed();
   }
 
@@ -281,6 +302,13 @@ class DockStore {
     })));
   }
 
+  /** Ask for something from another view, in the chat. */
+  async ask(text: string): Promise<boolean> {
+    this.show('chat');
+    if (this.busy) return this.attempt(backend.correct_stream(text, null, []));
+    return this.begin({ text, images: [] }, null);
+  }
+
   /** Write an earlier message again; what came after it is replaced. */
   edit(message: SessionMessage) {
     this.setDraft({ text: message.content, images: message.images ?? [], replaces: message.id });
@@ -290,10 +318,10 @@ class DockStore {
     return this.attempt(backend.cancel_stream(this.run?.stream_id));
   }
 
-  answer(decision: ApprovalDecision, reason = '') {
+  answer(decision: ApprovalDecision, reason = '', comments: PictureComment[] = []) {
     const { run } = this;
     if (!run?.approval) return Promise.resolve(false);
-    return this.attempt(backend.respond_to_approval(run.stream_id, run.approval.id, decision, reason));
+    return this.attempt(backend.respond_to_approval(run.stream_id, run.approval.id, decision, reason, comments));
   }
 
   answerQuestion(answer: RunAnswer) {
@@ -305,6 +333,7 @@ class DockStore {
   show(view: DockStore['view']) {
     this.view = view;
     if (view === 'chats') void this.loadSessions();
+    if (view === 'check') void this.lookAtCheck();
     this.changed();
   }
 
@@ -316,6 +345,22 @@ class DockStore {
 
   async openChat(sessionId: string) {
     if (await this.attempt(backend.resume_session(sessionId))) this.show('chat');
+  }
+
+  startCheck(withModel: boolean) {
+    return this.attempt(backend.start_review(withModel));
+  }
+
+  stopCheck() {
+    return this.attempt(backend.cancel_review());
+  }
+
+  dismiss(findingId: string, reason: string) {
+    return this.attempt(backend.dismiss_finding(findingId, reason));
+  }
+
+  restore(findingId: string) {
+    return this.attempt(backend.restore_finding(findingId));
   }
 
   showInKiCad(references: string[], nets: string[] = [], ids: string[] = [], board: boolean | null = null) {

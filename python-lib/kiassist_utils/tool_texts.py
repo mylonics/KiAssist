@@ -49,8 +49,10 @@ _RUNNING: Dict[str, str] = {
     "kicad_undo": "Taking the change back",
     "kicad_show": "Showing it in KiCad",
     "kicad_picture": "Looking at it",
+    "design_check": "Checking the design",
     "datasheet_read": "Reading the datasheet",
     "calculate": "Calculating",
+    "project_requirement": "Updating the requirements",
     "project_create": "Creating the project",
     "project_get_context": "Reading the project",
     "project_read_memory": "Reading the project notes",
@@ -136,7 +138,9 @@ _DONE: Dict[str, Callable[[Any], str]] = {
     "kicad_undo": lambda d: "Taken back",
     "kicad_show": lambda d: ", ".join(map(str, d.get("shown", []))),
     "kicad_picture": lambda d: d["shows"],
+    "design_check": lambda d: count(len(d["findings"]), "finding") if d["findings"] else "Nothing found",
     "datasheet_read": _datasheet,
+    "project_requirement": lambda d: count(len(d["requirements"]), "requirement"),
 }
 
 

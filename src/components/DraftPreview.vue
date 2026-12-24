@@ -3,6 +3,7 @@
 import { computed, ref, watch } from 'vue';
 import type { DraftIssue, DraftPicture, DraftSummary } from '../types/backend';
 import { getApi } from '../composables/useApi';
+import MarkedPicture from './MarkedPicture.vue';
 
 const props = defineProps<{ draft: DraftSummary }>();
 
@@ -24,11 +25,6 @@ watch(() => props.draft.draft_id, async (id) => {
 }, { immediate: true });
 
 const picture = computed<DraftPicture | undefined>(() => pictures.value[current.value]);
-const viewBox = computed(() => {
-  const shown = picture.value;
-  if (!shown) return '';
-  return (wholePage.value ? [0, 0, shown.width, shown.height] : shown.view).join(' ');
-});
 const kinds = computed(() => (['added', 'changed', 'removed'] as const).filter(
   kind => picture.value?.marks.some(mark => mark.kind === kind),
 ));
@@ -52,13 +48,7 @@ const checkResult = computed(() => {
           @click="current = index"
         >{{ entry.title }}</button>
       </div>
-      <svg :viewBox="viewBox" role="img" :aria-label="`${picture.title} with the changes marked`">
-        <image :href="picture.image" x="0" y="0" :width="picture.width" :height="picture.height" />
-        <rect
-          v-for="(mark, index) in picture.marks" :key="index" :class="mark.kind"
-          :x="mark.x" :y="mark.y" :width="mark.width" :height="mark.height" rx="0.5" vector-effect="non-scaling-stroke"
-        />
-      </svg>
+      <MarkedPicture :picture="picture" :whole="wholePage" :label="`${picture.title} with the changes marked`" />
       <figcaption>
         <span v-for="kind in kinds" :key="kind" class="key"><i :class="kind"></i>{{ kind }}</span>
         <button class="link" @click="wholePage = !wholePage">{{ wholePage ? 'Zoom to the change' : 'Whole page' }}</button>
@@ -76,6 +66,10 @@ const checkResult = computed(() => {
     <details v-if="draft.nets.length">
       <summary>Nets that change{{ draft.only_nets?.length ? `: only ${draft.only_nets.join(', ')}` : '' }}</summary>
       <ul><li v-for="net in draft.nets" :key="net">{{ net }}</li></ul>
+    </details>
+    <details v-if="draft.hard_to_read?.length">
+      <summary>Hard to read ({{ draft.hard_to_read.length }})</summary>
+      <ul><li v-for="line in draft.hard_to_read" :key="line">{{ line }}</li></ul>
     </details>
     <details v-if="draft.new_issues.length" open>
       <summary>{{ checkResult }}</summary>
@@ -99,35 +93,15 @@ const checkResult = computed(() => {
 figure {
   margin: 0 0 0.5rem;
 }
-svg,
 .loading {
-  display: block;
-  width: 100%;
+  display: grid;
   height: 16rem;
   border: 1px solid var(--border-color);
   border-radius: var(--radius-sm);
   background: #fff;
-}
-.loading {
-  display: grid;
   place-items: center;
   margin-bottom: 2rem;
   color: #555;
-}
-rect {
-  fill: none;
-  stroke-width: 2px;
-}
-rect.added {
-  stroke: #15803d;
-}
-rect.changed {
-  stroke: #b45309;
-  stroke-dasharray: 6 3;
-}
-rect.removed {
-  stroke: #b91c1c;
-  stroke-dasharray: 2 3;
 }
 figcaption {
   display: flex;

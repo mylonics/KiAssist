@@ -83,6 +83,8 @@ export interface DraftSummary {
   check: 'ERC' | 'DRC';
   /** The last entry may be text such as "3 more". */
   new_issues: (DraftIssue | string)[];
+  /** What the change makes hard to read, such as texts on top of each other. */
+  hard_to_read?: string[];
   fixed_issues: string[];
   issue_count: number;
   /** Changes that the user did not want. */
@@ -125,6 +127,14 @@ export interface ApprovalRequest {
 }
 
 export type ApprovalDecision = 'allow' | 'allow_edits' | 'deny';
+
+/** A comment on a picture of a draft.  The place is in millimetres from the page corner. */
+export interface PictureComment {
+  title: string;
+  x: number;
+  y: number;
+  text: string;
+}
 
 /** A question of the assistant, with answers to choose from. */
 export interface AskedQuestion {
@@ -220,6 +230,45 @@ export interface KiCadSelection {
   label: string;
 }
 
+/** Something that may be wrong with the design. */
+export interface Finding {
+  id: string;
+  rule: string;
+  severity: 'error' | 'warning' | 'note';
+  message: string;
+  /** Facts from the design or a datasheet that show it. */
+  evidence: string[];
+  references: string[];
+  nets: string[];
+  /** What would solve it, as something to ask the assistant for. */
+  fix: string;
+  sheet: string;
+  ids: string[];
+  source: 'rules' | 'requirements' | 'ERC' | 'DRC' | 'review';
+}
+
+/** The last check of the design, or the one that runs. */
+export interface DesignReview {
+  /** The schematic that was checked; empty before the first check. */
+  path: string;
+  running: boolean;
+  /** What it is doing. */
+  stage: string;
+  with_model: boolean;
+  model: string;
+  topics_done: number;
+  topics: number;
+  findings: Finding[];
+  dismissed: (Finding & { reason: string })[];
+  checked: string[];
+  not_checked: string[];
+  /** Remarks of the model that did not hold, with the reason. */
+  dropped: string[];
+  tokens: number;
+  error: string;
+  finished: boolean;
+}
+
 /** Parts and nets of the open project. */
 export interface DesignNames extends ApiResult {
   references: string[];
@@ -228,7 +277,7 @@ export interface DesignNames extends ApiResult {
 
 /** What happens in KiAssist, for every window. */
 export type BackendEvent =
-  | { type: 'state'; project_path: string | null; session_id: string | null; edits_allowed: boolean; run: RunState | null }
+  | { type: 'state'; project_path: string | null; session_id: string | null; edits_allowed: boolean; run: RunState | null; review: DesignReview }
   | { type: 'disconnected' }
   | { type: 'project'; path: string }
   | { type: 'session'; session_id: string | null }
@@ -244,6 +293,7 @@ export type BackendEvent =
   | { type: 'plan'; stream_id: string; plan: Plan | null }
   | { type: 'corrections'; stream_id: string; corrections: Correction[] }
   | { type: 'part'; stream_id: string; part: RunPart }
+  | { type: 'review'; review: DesignReview }
   | { type: 'usage'; stream_id: string; usage: Record<string, number>; context_window: number }
   | { type: 'log'; stream_id: string; log_id: string | null };
 
@@ -722,8 +772,16 @@ export interface BackendApi {
   open_review: () => Promise<ApiResult>;
   close_review: () => Promise<ApiResult>;
   undo_draft: (draftId: string) => Promise<ApiResult>;
-  respond_to_approval: (streamId: string, approvalId: string, decision: ApprovalDecision, reason?: string) => Promise<ApiResult>;
+  respond_to_approval: (streamId: string, approvalId: string, decision: ApprovalDecision, reason?: string, comments?: PictureComment[]) => Promise<ApiResult>;
+  // Checking the design
+  start_review: (withModel?: boolean) => Promise<ApiResult>;
+  cancel_review: () => Promise<ApiResult>;
+  get_review: () => Promise<ApiResult & { review: DesignReview; outdated: boolean }>;
+  dismiss_finding: (findingId: string, reason?: string) => Promise<ApiResult>;
+  restore_finding: (findingId: string) => Promise<ApiResult>;
   show_in_kicad: (references?: string[], nets?: string[], ids?: string[], board?: boolean | null) => Promise<ApiResult>;
+  get_requirements: () => Promise<ApiResult & { requirements: { id: string; text: string }[] }>;
+  remove_requirement: (id: string) => Promise<ApiResult>;
   get_design_names: () => Promise<DesignNames>;
   set_edits_allowed: (allowed: boolean) => Promise<ApiResult & { edits_allowed?: boolean }>;
   // LLM interaction log

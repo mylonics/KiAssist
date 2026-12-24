@@ -71,3 +71,7 @@ ai = [
 [project.scripts]
 kiassist = "kiassist_utils.main:main"
 kiassist-mcp = "kiassist_utils.mcp_server:main"
+
+# evals/ and tests/ stand next to the package and do not belong to it.
+[tool.setuptools.packages.find]
+include = ["kiassist_utils*"]

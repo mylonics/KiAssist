@@ -28,7 +28,7 @@ import shutil
 import time
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
@@ -39,11 +39,15 @@ from . import datasheets
 from .exceptions import PathValidationError
 from .kicad import editor as kicad_editor
 from .kicad.calculator import calculate as run_calculation
-from .kicad.design import current_board, current_file
+from .kicad.circuit import read_circuit
+from .kicad.design import current_board, current_file, find_design
 from .kicad.drafts import drafts
+from .kicad.findings import Dismissals
 from .kicad.libraries import check_library
 from .kicad.pictures import design_picture
 from .kicad.png import data_url
+from .kicad.requirements_check import Requirement, Requirements, check_requirements
+from .kicad.rules import check_circuit
 from .kicad.session import KiCadError, running_editors
 from .kicad_parser.footprint import NEW_FOOTPRINT_FORMAT, Footprint
 from .kicad_parser.library import LibraryDiscovery
@@ -1283,8 +1287,9 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
     This is the only way to edit a design.  Nothing in the design changes until
     ``kicad_place`` is called with the ``draft_id`` that is returned.  Put
     everything that belongs together into one draft: it becomes one undo step.
-    The result says which pins changed their net, and which ERC or DRC issues
-    are new.  If something is not as intended, make a corrected draft.
+    The result says which pins changed their net, which ERC or DRC issues are
+    new, and in ``hard_to_read`` which texts and parts lie on top of each other.
+    If something is not as intended, make a corrected draft.
 
     Pins are written ``"U1.5"`` or ``"U1.SDA"``.  Lengths are in millimetres and
     y points down.  Leave out what is optional (in brackets) to get KiCad's
@@ -1295,6 +1300,12 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
     * add_symbol: lib_id, near or x and y, [name, value, footprint, fields, rotation, mirror, unit, reference, dnp, sheet].
       ``near`` is the reference of a part; a free place beside it is used.
       ``name`` is a name of your own for the part in later changes, because its reference is only known afterwards.
+    * add_block: parts, connections, [near or x and y, sheet].  Draws parts that belong together, such as a regulator
+      with its capacitors, and connects them.  Use it instead of add_symbol for more than one part.
+      ``parts``: objects with name, lib_id, [value, footprint, fields, unit, reference, dnp].
+      ``connections``: objects with pins (``"name.PIN"``, or ``"U1.5"`` for a part that is there), [net].  With net
+      they get its power symbol or label; without, the pins are only wired together.
+      Places, rotations and wires are chosen for you.  x and y are the upper left corner.
     * edit_symbol: reference, [value, footprint, fields, dnp, new_reference]
     * move_symbol: reference, [x, y, rotation, mirror, unit].  Wires do not follow.
     * connect: pins, [net].  With net, each pin gets that net's power symbol or label. Without, the pins are wired together.
@@ -1318,6 +1329,12 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
           "footprint": "Capacitor_SMD:C_0402_1005Metric"},
          {"action": "connect", "pins": ["cap.1"], "net": "+3V3"},
          {"action": "connect", "pins": ["cap.2"], "net": "GND"}]
+
+    Example: an LED with its resistor on a net LED1::
+
+        [{"action": "add_block",
+          "parts": [{"name": "r", "lib_id": "Device:R", "value": "1k"}, {"name": "d", "lib_id": "Device:LED"}],
+          "connections": [{"net": "LED1", "pins": ["r.1"]}, {"pins": ["r.2", "d.A"]}, {"net": "GND", "pins": ["d.K"]}]}]
 
     Args:
         path:    Absolute path of the project, the schematic or one of its sheets, or the board.
@@ -2123,6 +2140,77 @@ def project_write_memory(project_path: str, content: str) -> Dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         return _err(f"Failed to write KIASSIST.md: {exc}")
     return _ok({"written": True, "path": str(mem.path)})
+
+
+# ===========================================================================
+# What a design does: rules, requirements
+# ===========================================================================
+
+
+@_tool
+def design_check(path: str) -> Dict[str, Any]:
+    """Check a schematic for electrical mistakes and against the requirements the user stated.
+
+    Finds what ERC does not: missing pull-ups, wrong feedback dividers,
+    capacitors with too low a rating, LEDs without a resistor, reversed parts
+    and more.  Changes that are not saved are included.  What is in
+    ``not_checked`` was not approved: tell the user about it as well.
+
+    Args:
+        path: Absolute path of the project, schematic or board.
+    """
+    try:
+        folder, circuit = find_design(path).folder, read_circuit(path)
+        report = check_circuit(circuit)
+        report.add(check_requirements(circuit, Requirements(folder).load()))
+        findings, dismissed = Dismissals(folder).split(report.sorted_findings())
+    except KiCadError as exc:
+        return _err(str(exc))
+    return _ok({**report.to_dict(), "findings": [finding.to_dict() for finding in findings], "dismissed": dismissed})
+
+
+@_tool
+def project_requirement(
+    project_path: str, action: Literal["add", "remove", "list"], text: str = "", kind: str = "", net: str = "",
+    other_net: str = "", part: str = "", pin: str = "", value: str = "", field: str = "",
+    packages: Optional[List[str]] = None, requirement_id: str = "",
+) -> Dict[str, Any]:
+    """Keep a requirement the user stated, so that every draft is checked against it.
+
+    Only add what the user asked for or agreed to.  Kinds, and what they need:
+    min_capacitance, max_capacitance (net, value); min_resistance,
+    max_resistance (net, value, other_net; without other_net the pull-up);
+    part_present, part_absent (part); net_on_pin, net_not_on_pin (net, part,
+    pin); capacitor_rating (net, value in volts); bom_field (field, the part
+    number if left out); package_sizes (packages).
+
+    Args:
+        project_path:   Absolute path of the project.
+        action:         What to do. ``list`` returns all of them with their ids.
+        text:           The user's own sentence.
+        kind:           One of the kinds above.
+        net:            For example ``+5V``.
+        other_net:      The other side of a resistance.
+        part:           A reference, or a value, part number or kind of part.
+        pin:            Number or name.
+        value:          For example ``100uF``, ``4.7k`` or ``16V``.
+        field:          A field of the parts.
+        packages:       Chip sizes in inches, for example ``["0402", "0603"]``.
+        requirement_id: Which one to remove.
+    """
+    try:
+        kept, done = Requirements(find_design(project_path).folder), None
+        if action == "add":
+            done = kept.add(Requirement.from_dict({
+                "text": text, "kind": kind, "net": net, "other_net": other_net, "part": part, "pin": pin,
+                "value": value, "field": field, "packages": packages or (),
+            }))
+        elif action == "remove":
+            done = kept.remove(requirement_id)
+        found = [{"id": one.id, **one.to_dict()} for one in kept.load()]
+    except KiCadError as exc:
+        return _err(str(exc))
+    return _ok({"changed": {"id": done.id, **done.to_dict()} if done else None, "requirements": found})
 
 
 # ===========================================================================

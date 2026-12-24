@@ -31,11 +31,22 @@ export function checkResult(draft: DraftSummary): string {
     + (draft.fixed_issues.length ? `, ${draft.fixed_issues.length} fixed` : '');
 }
 
+function DraftLines({ title, lines, open }: { title: string; lines?: string[]; open?: boolean }) {
+  if (!lines?.length) return null;
+  return (
+    <details className="more" open={open}>
+      <summary>{title}</summary>
+      <ul>{lines.map(line => <li key={line}>{line}</li>)}</ul>
+    </details>
+  );
+}
+
 /** What else a draft does: warnings, nets and findings. */
 export function DraftDetails({ draft }: { draft: DraftSummary }) {
   return (
     <>
       {draft.warnings.map(warning => <p key={warning} className="warning">{warning}</p>)}
+      <DraftLines title="Hard to read" lines={draft.hard_to_read} />
       {draft.new_issues.length > 0 ? (
         <details className="more" open>
           <summary>What {draft.check} finds</summary>

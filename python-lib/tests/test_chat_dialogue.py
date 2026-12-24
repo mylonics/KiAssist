@@ -128,6 +128,17 @@ class TestReasons:
         (result,) = model.results()
         assert result.is_error and "use the LM393" in result.content
 
+    def test_comments_on_the_picture_are_part_of_it(self, api, monkeypatch, ran):  # noqa: F811
+        monkeypatch.setattr(drafts, "describe_comments", lambda draft_id, comments: f"{draft_id}: {comments[0]['text']}")
+        monkeypatch.setattr("kiassist_utils.main.review", lambda name, arguments: _review(name, _FakeDraft))
+        model = _Scripted([_call("kicad_place", draft_id="d1")])
+        _use(api, monkeypatch, model)
+        stream = api.start_stream_message("add it")["stream_id"]
+        comment = {"title": "/", "x": 1, "y": 2, "text": "too close"}
+        api.respond_to_approval(stream, _approval(api, stream)["id"], "deny", "nearly", [comment])
+        _wait_done(api, stream)
+        assert "nearly\nd1: too close" in model.results()[0].content
+
 
 class TestRepeats:
     @pytest.fixture

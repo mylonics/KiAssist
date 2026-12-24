@@ -72,7 +72,7 @@ RULES: Dict[str, ToolRule] = {
         "kicad_status", "kicad_get_project_info", "kicad_draft", "kicad_show", "kicad_picture",
         "project_get_context", "project_read_memory",
         "library_search", "part_lookup", "web_search",
-        "datasheet_read", "calculate",
+        "design_check", "datasheet_read", "calculate",
     ),
     # Schematics and boards.  What a draft does is only known from the draft
     # itself, see _review_draft.
@@ -95,6 +95,7 @@ RULES: Dict[str, ToolRule] = {
         Access.WRITE, "Create the project {name} in {directory}", ("directory",), new_place=True
     ),
     "project_write_memory": _write("Replace the project notes (KIASSIST.md)", "project_path"),
+    "project_requirement": _write("Change the requirements: {action} {text}{requirement_id}", "project_path"),
     "part_import": _write(
         "Import {mpn}{lcsc}{spn} into your libraries", "target_sym_lib", "target_fp_lib_dir"
     ),
@@ -145,6 +146,8 @@ def review(name: str, arguments: Mapping[str, Any]) -> CallReview:
     access = rule.access
     if name == "part_import" and not paths:
         access = Access.READ  # without a target it only looks the part up
+    if name == "project_requirement" and arguments.get("action") == "list":
+        access = Access.READ
     if access is Access.WRITE and arguments.get("overwrite") is True:
         access = Access.DELETE  # replaces what is there
 

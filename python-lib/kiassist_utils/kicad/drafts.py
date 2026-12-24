@@ -21,12 +21,15 @@ from .board_edits import SYNC, BoardEditor, sync_settings
 from .changeset import (
     ChangeSet, Item, Snapshot, apply_changes, compare, is_schematic, read_items, sheet_key, still_the_same, take_snapshot,
 )
-from .checks import Issue, new_and_fixed, run_checks
-from .circuit import reference_key, short_net_name
+from .checks import Issue, item_names, new_and_fixed, run_checks
+from .circuit import circuit_of_files, reference_key, short_net_name
 from .design import (
     Design, Files, editor_of, find_design, format_version, read_current, read_open, replace_files, write_copy,
 )
+from .geometry import MM, Box, item_box
 from .pictures import Picture, board_picture, sheet_pictures
+from .legibility import check_legibility
+from .requirements_check import Requirements, check_requirements
 from .schematic_edits import EditError, PinNets, SchematicEditor, joined_nets, pin_nets
 from .session import KiCadError, connect, libraries_ready, open_document, windowless
 
@@ -71,8 +74,12 @@ class Draft:
     #: What was asked for, to work it out again without some of it.
     path: str = ""
     edits: List[Dict[str, Any]] = field(default_factory=list, repr=False)
+    #: What is where on each sheet, by the sheet's name: ``("C5", its area)``.
+    places: Dict[str, List[Tuple[str, Box]]] = field(default_factory=dict, repr=False)
     #: The nets that may change, as the assistant announced them.
     only_nets: Optional[List[str]] = None
+    #: What the change makes hard to read in a schematic, such as texts on top of each other.
+    hard_to_read: List[Issue] = field(default_factory=list)
     #: Changes of the assistant's draft that the user does not want.
     left_out: List[str] = field(default_factory=list)
     state: str = "draft"  #: then ``"open"`` or ``"files"`` by where it was placed, or ``"undone"``
@@ -116,6 +123,7 @@ class Draft:
             "new_issues": _cut([issue.to_dict() for issue in self.new_issues]),
             "fixed_issues": _cut([str(issue) for issue in self.fixed_issues]),
             "issue_count": self.issue_count, "left_out": self.left_out, "only_nets": self.only_nets,
+            "hard_to_read": _cut([str(issue) for issue in self.hard_to_read]),
             "can_skip": len(self.edits) > 1 and not self.sync,
         }
         if pictures:
@@ -183,6 +191,28 @@ def _references(items: Sequence[Item]) -> List[str]:
     return sorted(names - {""}, key=reference_key)
 
 
+def _places(document: Any, snapshot: Snapshot) -> Dict[str, List[Tuple[str, Box]]]:
+    """Return where the named items are, to understand comments on a picture."""
+    sheets = {"": ""} if not is_schematic(document) else {
+        sheet_key(sheet): sheet.path.path_human_readable or "/" for sheet in document.iter_sheets()
+    }
+    names = item_names(snapshot)
+    places: Dict[str, List[Tuple[str, Box]]] = {}
+    for item in snapshot.values():
+        if (name := names.get(item.id)) and item.sheet in sheets and (box := item_box(item.wrapper)):
+            places.setdefault(sheets[item.sheet], []).append((name, box))
+    return places
+
+
+def _named_near(places: Sequence[Tuple[str, Box]], x: float, y: float) -> List[str]:
+    """Return up to three things at or close to a point given in millimetres."""
+    def distance(box: Box) -> float:
+        return max(box.left - x * MM, x * MM - box.right, 0) + max(box.top - y * MM, y * MM - box.bottom, 0)
+
+    close = sorted(((distance(box), box.right - box.left + box.bottom - box.top, name) for name, box in places))
+    return list(dict.fromkeys(name for far, _size, name in close if far <= 8 * MM))[:3]
+
+
 def _describe_sync(changes: ChangeSet, nets: Dict[Tuple[str, str], Tuple[str, str]]) -> List[str]:
     added, removed = _references(changes.created), _references(changes.removed)
     updated = [n for n in _references([after for _, after in changes.updated]) if n not in added]
@@ -234,6 +264,25 @@ def _plain_errors(method: Any) -> Any:
     return wrapped
 
 
+def _broken_requirements(draft: Draft) -> List[str]:
+    """Return what the user asked for and would no longer have."""
+    if draft.design.is_board:
+        return []
+    try:
+        wanted = Requirements(draft.design.folder).load()
+        if not wanted:
+            return []
+        now = check_requirements(circuit_of_files(draft.design, draft.after), wanted)
+        if not now.findings and not now.not_checked:
+            return []
+        was = check_requirements(circuit_of_files(draft.design, draft.before), wanted)
+    except KiCadError as exc:
+        return [f"The requirements were not checked: {exc}"]
+    known = {finding.rule for finding in was.findings}
+    broken = [f"{finding.message} {finding.fix}".strip() for finding in now.findings if finding.rule not in known]
+    return broken + [f"No longer checked: {line}" for line in now.not_checked if line not in was.not_checked]
+
+
 class DraftStore:
     """The drafts of this session.  Safe to use from several threads."""
 
@@ -282,6 +331,7 @@ class DraftStore:
             draft.after = {name: (work / name).read_bytes() for name in before}
             draft.pictures = self._draw(draft, root)
         self._note_format(draft)
+        draft.notes += _broken_requirements(draft)
         with self._lock:
             draft.id = f"d{next(self._numbers)}"
             self._drafts[draft.id] = draft
@@ -313,6 +363,20 @@ class DraftStore:
             self._drafts[draft_id] = chosen
             chosen.id = draft_id
 
+    def describe_comments(self, draft_id: str, comments: Sequence[Dict[str, Any]]) -> str:
+        """Return what the user wrote on the pictures of a draft, with what is there.
+
+        Each comment has a ``title``, that of the picture, ``x`` and ``y`` in
+        millimetres, and a ``text``.
+        """
+        draft, said = self.get(draft_id), []
+        for number, comment in enumerate(comments, start=1):
+            title, x, y = str(comment["title"]), float(comment["x"]), float(comment["y"])
+            near = _named_near(draft.places.get("" if draft.design.is_board else title, []), x, y)
+            where = f"{title}, x {x:g} mm, y {y:g} mm" + (f", near {', '.join(near)}" if near else "")
+            said.append(f"{number}. At {where}: {' '.join(str(comment['text']).split())}")
+        return "\n".join(said)
+
     @_plain_errors
     def before_pictures(self, draft_id: str) -> List[Picture]:
         """Draw the design as it was, in the same places as the draft's pictures."""
@@ -337,6 +401,7 @@ class DraftStore:
             old = take_snapshot(document)
             old_nets = _pad_nets(old) if design.is_board else pin_nets(document)
             old_issues = run_checks(document, old)
+            old_marks = [] if design.is_board else check_legibility(document)
 
             notes: List[str] = []
             if sync:
@@ -375,6 +440,9 @@ class DraftStore:
             elif not design.is_board:
                 notes += [f"{' and '.join(joined)} are one net now." for joined in joined_nets(old_nets, new_nets)]
             issues = run_checks(document, new)
+            touched = {item.id for item in (*changed.created, *(after for _, after in changed.updated))}
+            marks = [] if design.is_board else new_and_fixed(old_marks, check_legibility(document, touched))[0]
+            places = _places(document, new)
             added, fixed = new_and_fixed(old_issues, issues)
             document.save()
             sheets = {
@@ -386,7 +454,7 @@ class DraftStore:
             } if not design.is_board else {}
         return Draft(
             "", design, sentences, notes, changed, nets, added, fixed, len(issues), sync, sheets,
-            only_nets=None if only_nets is None else [str(net) for net in only_nets],
+            places=places, hard_to_read=marks, only_nets=None if only_nets is None else [str(net) for net in only_nets],
         )
 
     @staticmethod

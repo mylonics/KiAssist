@@ -1,6 +1,6 @@
 /** A sheet or board as KiCad draws it, with the changes marked. */
 import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from 'react';
-import type { DraftPicture } from '../types/backend';
+import type { DraftPicture, PictureComment } from '../types/backend';
 
 type Box = [number, number, number, number];
 
@@ -15,11 +15,21 @@ function Marks({ picture }: { picture: DraftPicture }) {
   ));
 }
 
-function Drawing({ picture, box, marks }: { picture: DraftPicture; box: Box; marks: boolean }) {
+function Pins({ comments, size }: { comments: PictureComment[]; size: number }) {
+  return comments.map((comment, index) => (
+    <g key={index} className="pin" transform={`translate(${comment.x} ${comment.y})`}>
+      <circle r={size} />
+      <text y={size * 0.36} fontSize={size * 1.1} textAnchor="middle">{index + 1}</text>
+    </g>
+  ));
+}
+
+function Drawing({ picture, box, marks, comments = [] }: { picture: DraftPicture; box: Box; marks: boolean; comments?: PictureComment[] }) {
   return (
     <svg viewBox={box.join(' ')} role="img" aria-label={`${picture.title}${marks ? ', with the changes marked' : ''}`}>
       <image href={picture.image} x={0} y={0} width={picture.width} height={picture.height} />
       {marks && <Marks picture={picture} />}
+      <Pins comments={comments} size={Math.max(box[2], box[3] * 1.4) * 0.013} />
     </svg>
   );
 }
@@ -29,8 +39,10 @@ export function ChangePicture({ picture }: { picture: DraftPicture }) {
   return <div className="picture"><Drawing picture={picture} box={picture.view} marks /></div>;
 }
 
-/** A picture to move around in: drag, scroll to zoom, or use the buttons. */
-export function PictureViewer({ picture, marks, children }: { picture: DraftPicture; marks: boolean; children?: ReactNode }) {
+/** A picture to move around in: drag, scroll to zoom, or use the buttons.  A click tells `onPick` where. */
+export function PictureViewer({ picture, marks, comments, onPick, children }: {
+  picture: DraftPicture; marks: boolean; comments?: PictureComment[]; onPick?: (x: number, y: number) => void; children?: ReactNode;
+}) {
   const [box, setBox] = useState<Box>(picture.view);
   const area = useRef<HTMLDivElement>(null);
   const drag = useRef<{ x: number; y: number; box: Box } | null>(null);
@@ -76,15 +88,23 @@ export function PictureViewer({ picture, marks, children }: { picture: DraftPict
     const mm = scale(from);
     setBox([from[0] - (event.clientX - x) * mm, from[1] - (event.clientY - y) * mm, from[2], from[3]]);
   };
-  const stop = () => { drag.current = null; };
+  const stop = (event: PointerEvent) => {
+    const from = drag.current;
+    drag.current = null;
+    if (!onPick || !from || Math.hypot(event.clientX - from.x, event.clientY - from.y) > 4) return;
+    const matrix = area.current!.querySelector('svg')!.getScreenCTM();
+    if (!matrix) return;
+    const { x, y } = new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse());
+    onPick(Math.round(x * 10) / 10, Math.round(y * 10) / 10);
+  };
 
   return (
     <div className="viewer">
       <div
-        ref={area} className="viewer-area"
-        onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={stop} onPointerCancel={stop}
+        ref={area} className={`viewer-area${onPick ? ' picking' : ''}`}
+        onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={stop} onPointerCancel={() => { drag.current = null; }}
       >
-        <Drawing picture={picture} box={box} marks={marks} />
+        <Drawing picture={picture} box={box} marks={marks} comments={comments} />
       </div>
       <div className="viewer-tools">
         {children}

@@ -390,6 +390,7 @@ class KiAssistAPI(DesignCalls):
         # Guarded by ``events.lock``.
         self._run: Optional[Run] = None
         self._tool_runner = ToolRunner()
+        self._start_design_calls()
         # Chat sessions in which the user allowed edits without asking.
         self._edits_allowed: set[str] = set()
         #: What the user let the assistant read: files outside the project, datasheets from unknown sites.
@@ -2750,6 +2751,7 @@ class KiAssistAPI(DesignCalls):
 
     def respond_to_approval(
         self, stream_id: str, approval_id: str, decision: str, reason: str = "",
+        comments: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Answer the changes that a run waits for.
 
@@ -2760,6 +2762,8 @@ class KiAssistAPI(DesignCalls):
                          also allow later edits in this chat without asking
                          (deleting still asks), or ``"deny"``.
             reason:      What the user wants instead, for the model.
+            comments:    What the user wrote on the pictures, each with the
+                         ``title`` of the picture, ``x``, ``y`` and ``text``.
         """
         if decision not in ("allow", "allow_edits", "deny"):
             return {"success": False, "error": f"Unknown decision: {decision}"}
@@ -2775,6 +2779,12 @@ class KiAssistAPI(DesignCalls):
                             drafts.replace(change["arguments"]["draft_id"], change["draft"]["draft_id"])
                 except KiCadError as exc:
                     return {"success": False, "error": str(exc)}
+            if comments and decision == "deny":
+                draft_id = next(change["draft"]["draft_id"] for change in approval["changes"] if change["draft"])
+                try:
+                    reason = f"{reason.strip()}\n{drafts.describe_comments(draft_id, comments)}"
+                except (KiCadError, KeyError, TypeError, ValueError) as exc:
+                    return {"success": False, "error": f"The comments could not be read: {exc}"}
             run.answer(approval_id, {"decision": decision, "reason": reason.strip()})
             if decision == "allow_edits":
                 self._allow_edits(run.session_id, True)
@@ -3295,6 +3305,7 @@ class KiAssistAPI(DesignCalls):
             self._requirements_manager = None
             # Start a new session for the new project
             self.current_session_id = None
+            self._forget_design()
             self.events.publish("project", path=new_path)
             # Rebuild library index with new project dir
             self._library_index.set_project_dir(self._project_dir)
@@ -6381,6 +6392,7 @@ class KiAssistAPI(DesignCalls):
                 "session_id": self.current_session_id,
                 "edits_allowed": self.current_session_id in self._edits_allowed,
                 "run": run.snapshot() if run is not None and run.session_id == self.current_session_id else None,
+                "review": self._design_review.snapshot(),
             }
 
     def get_active_session(self) -> Dict[str, Any]:

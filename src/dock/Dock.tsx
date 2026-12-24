@@ -5,6 +5,7 @@ import type { SessionMessage } from '../types/backend';
 import { Asking, PlanProgress } from './Asking';
 import { Approval } from './Changes';
 import { Chats } from './Chats';
+import { Check } from './Check';
 import { Composer, Waiting } from './Composer';
 import { Entry, Question, Reply, Thoughts, Working } from './Message';
 import { nameOf, useDock } from './store';
@@ -37,12 +38,14 @@ function useFollow(change: unknown, isChat: boolean) {
   return { area, onScroll, jump: () => { follow.current = true; } };
 }
 
-const VIEWS = [['chat', 'Chat'], ['chats', 'Earlier chats']] as const;
+const VIEWS = [['chat', 'Chat'], ['check', 'Check'], ['chats', 'Earlier chats']] as const;
 
 function Tabs() {
   const dock = useDock();
+  const errors = dock.check?.findings.filter(finding => finding.severity === 'error').length ?? 0;
   const hints = {
     chat: dock.view !== 'chat' && (dock.run?.approval || dock.run?.question) ? 'waits for you' : '',
+    check: dock.check?.running ? '…' : errors ? String(errors) : '',
     chats: '',
   };
   return (
@@ -161,7 +164,7 @@ export function Dock() {
       <Header />
       <main ref={area} onScroll={onScroll}>
         <div>
-          {dock.view === 'chat' ? <Chat history={history} /> : <Chats />}
+          {dock.view === 'chat' ? <Chat history={history} /> : dock.view === 'check' ? <Check /> : <Chats />}
         </div>
       </main>
       <Notice />

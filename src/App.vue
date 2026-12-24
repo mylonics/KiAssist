@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount } from 'vue';
+import { ref, onMounted, onBeforeUnmount, watch } from 'vue';
 import ChatBox from './components/ChatBox.vue';
 import KiCadInstanceSelector from './components/KiCadInstanceSelector.vue';
 import ApiActivityPanel from './components/ApiActivityPanel.vue';
@@ -9,10 +9,12 @@ import SymbolImporter from './components/SymbolImporter.vue';
 import VariantImporter from './components/VariantImporter.vue';
 import LibraryScanner from './components/LibraryScanner.vue';
 import LibraryScanResults from './components/LibraryScanResults.vue';
+import DesignView from './components/DesignView.vue';
 import AppSettingsDialog from './components/AppSettings.vue';
 import ImporterDetails from './components/ImporterDetails.vue';
 import ImportConflictDialog from './components/ImportConflictDialog.vue';
 import { useAppSettings } from './composables/useAppSettings';
+import { useDesign } from './composables/useDesign';
 import { useLibraryScanner } from './composables/useLibraryScanner';
 import { waitForApi } from './composables/useApi';
 import { combineParts, isSamePart } from './importer/combineParts';
@@ -28,6 +30,9 @@ const showSettings = ref(false);
 const settingsTab = ref<'models' | 'kicad' | 'fields' | 'libraries' | 'variants'>('models');
 const settingsProvider = ref<string | undefined>(undefined);
 const { hasResults: scannerHasResults } = useLibraryScanner();
+const { isOpen: designIsOpen, open: openDesign } = useDesign();
+// The view that was asked for last is shown.
+watch(scannerHasResults, (has) => { if (has) designIsOpen.value = false; });
 
 // Load settings from backend on startup
 const { loadFieldDefaultsFromBackend, loadLibraryDefaultsFromBackend } = useAppSettings();
@@ -86,6 +91,7 @@ const pendingImport = ref<{ component: ImportedComponent; warnings: string[] } |
 
 function openPart(component: ImportedComponent, warnings: string[]) {
   importedPartKey.value += 1;
+  designIsOpen.value = false;
   importedComponent.value = component;
   importWarnings.value = warnings;
 }
@@ -118,7 +124,14 @@ function handleImporterClose() {
 function handleContextQuestionsReady(questions: Array<{ question: string; suggestions: string[] }>) {
   // The questions are answered in the chat, so make sure it's visible.
   if (importedComponent.value) handleImporterClose();
+  designIsOpen.value = false;
   chatBox.value?.startContextQA(questions);
+}
+
+/** Something in the design view is for the assistant to solve. */
+function askAssistant(text: string) {
+  designIsOpen.value = false;
+  void chatBox.value?.ask(text);
 }
 </script>
 
@@ -129,6 +142,10 @@ function handleContextQuestionsReady(questions: Array<{ question: string; sugges
         <KiCadInstanceSelector
           @context-questions-ready="handleContextQuestionsReady"
         />
+        <button class="settings-btn" @click="openDesign()" title="Check the design for mistakes">
+          <span class="material-icons settings-btn-icon">fact_check</span>
+          <span class="settings-btn-text">Check</span>
+        </button>
         <div class="left-panel-divider"></div>
         <SymbolImporter
           ref="symbolImporter"
@@ -148,8 +165,9 @@ function handleContextQuestionsReady(questions: Array<{ question: string; sugges
       </div>
     </aside>
     <main class="chat-panel">
+      <DesignView v-if="designIsOpen" @ask="askAssistant" />
       <ImporterDetails
-        v-if="importedComponent"
+        v-else-if="importedComponent"
         :key="importedPartKey"
         :component="importedComponent"
         :warnings="importWarnings"
@@ -160,7 +178,7 @@ function handleContextQuestionsReady(questions: Array<{ question: string; sugges
            the conversation survives while the importer or scan results
            are shown. -->
       <ChatBox
-        v-show="!importedComponent && !scannerHasResults"
+        v-show="!importedComponent && !scannerHasResults && !designIsOpen"
         ref="chatBox"
         :activityPanel="activityPanel"
       />

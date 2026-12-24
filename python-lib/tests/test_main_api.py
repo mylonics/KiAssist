@@ -1037,7 +1037,7 @@ def test_project_libraries_are_found_by_folder_and_by_file(api, tmp_path, monkey
     assert api._library_index._project_dir == str(project)
 
 
-class TestShow:
+class TestReviewAndShow:
     @pytest.fixture
     def opened(self, api, tmp_path, monkeypatch):
         """The API with a project whose circuit has two parts."""
@@ -1058,8 +1058,8 @@ class TestShow:
         assert names["references"] == ["R1", "U1"] and sorted(names["nets"]) == ["+3V3", "/SDA"]
 
     def test_no_project_is_open(self, api):
-        assert not api.show_in_kicad(["R1"])["success"]
-        assert api.get_design_names()["references"] == []
+        assert not api.start_review()["success"] and not api.show_in_kicad(["R1"])["success"]
+        assert api.get_design_names()["references"] == [] and api.get_review()["review"]["path"] == ""
 
     def test_show_looks_in_the_schematic_first(self, opened, tmp_path, monkeypatch):
         from kiassist_utils.kicad.session import KiCadError
@@ -1076,3 +1076,16 @@ class TestShow:
         assert opened.show_in_kicad(["R1"]) == {"success": True, "shown": 1}
         assert opened.show_in_kicad(["R1"], board=False) == {"success": False, "error": "The schematic is not open."}
         assert asked == [".kicad_sch", ".kicad_pcb", ".kicad_sch"]
+
+    def test_the_reviewer_stays_in_the_project(self, opened, tmp_path):
+        schematic = str(tmp_path / "board.kicad_sch")
+        sheet = str(tmp_path / "power.kicad_sch")
+        assert opened._in_project({"path": sheet, "query": "U1"}) == {"path": sheet, "query": "U1"}
+        for outside in ("/etc/passwd", str(tmp_path) + "2/a.kicad_sch", str(tmp_path / ".." / "a.kicad_sch")):
+            assert opened._in_project({"path": outside}) == {"path": schematic}
+
+    def test_review_needs_a_model_with_tools(self, opened, monkeypatch):
+        provider = _FakeProvider()
+        provider.supports_tool_calling = lambda: False
+        monkeypatch.setattr(opened, "_get_or_create_provider", lambda model: provider)
+        assert "can use tools" in opened.start_review(True)["error"]

@@ -38,12 +38,14 @@ touch its files.
 | `session.py` | connects to open editors, starts KiCad without a window |
 | `design.py` | which files belong to a design; copies and replaces them |
 | `schematic_edits.py`, `board_edits.py` | the edits a model can ask for |
+| `layout.py`, `legibility.py` | where the parts of a new circuit go; what is hard to read |
 | `changeset.py` | the difference between two states, applied as one commit |
 | `checks.py` | ERC and DRC, before and after |
 | `pictures.py` | pictures with the changes marked |
 | `drafts.py` | make, place, undo |
-| `circuit.py`, `values.py` | parts, pins and nets of a design, and what they mean |
-| `calculator.py` | formulas with standard values |
+| `circuit.py`, `values.py`, `kinds.py` | parts, pins and nets of a design, and what they mean |
+| `rules.py`, `requirements_check.py`, `findings.py` | electrical rules, the user's requirements, what was found and dismissed |
+| `power_tree.py`, `calculator.py` | supplies and pinouts; formulas with standard values |
 | `libraries.py` | lets KiCad load a library before it is saved |
 | `editor.py` | status, nets, showing parts, new projects |
 | `selection.py` | what is open and selected, for the dock and the model |
@@ -69,13 +71,13 @@ the others with `load_tools`, by group. Skills are read with `load_skill`; see
 
 | | Tools |
 |---|---|
-| Core | `schematic_open` `schematic_search` `schematic_get_symbol` `schematic_get_nets` `schematic_run_erc` `pcb_open` `pcb_get_footprint` `pcb_run_drc` `library_search` `datasheet_read` `calculate` `kicad_status` `kicad_draft` `kicad_place` `kicad_undo` `kicad_show` `kicad_picture` |
+| Core | `schematic_open` `schematic_search` `schematic_get_symbol` `schematic_get_nets` `schematic_run_erc` `pcb_open` `pcb_get_footprint` `pcb_run_drc` `library_search` `design_check` `datasheet_read` `calculate` `kicad_status` `kicad_draft` `kicad_place` `kicad_undo` `kicad_show` `kicad_picture` |
 | `schematic_details` | `schematic_list_symbols` `schematic_find_pins` `schematic_get_power_pins` `schematic_query` `schematic_lint` |
 | `board_details` | `pcb_get_layer_stackup` `pcb_list_nets` `pcb_list_footprints` `pcb_list_tracks` `pcb_list_vias` |
 | `symbol_library` | `symbol_lib_…`: list, open, get, create, modify, add pin, bulk update, delete |
 | `footprint_library` | `footprint_…`: list, open, get, create, modify, add, remove and renumber pads |
 | `part_import` | `part_lookup` `part_import` |
-| `project` | `project_get_context` `project_read_memory` `project_write_memory` `project_create` `kicad_get_project_info` |
+| `project` | `project_requirement` `project_get_context` `project_read_memory` `project_write_memory` `project_create` `kicad_get_project_info` |
 | `web` | `web_search` |
 
 Every tool answers `{"status": "ok", "data": …}` or `{"status": "error", "message": "…"}`.

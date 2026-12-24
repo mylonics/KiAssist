@@ -661,6 +661,59 @@ legend {
 
 /* The check of the design */
 
+.check {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 12px 10px;
+}
+
+.grow {
+  flex: 1;
+  min-width: 0;
+}
+
+.findings {
+  display: grid;
+  gap: 8px;
+}
+
+.finding {
+  display: grid;
+  gap: 6px;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-inline-start: 3px solid var(--muted);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+
+.finding.error {
+  border-inline-start-color: var(--bad);
+}
+
+.finding.warning {
+  border-inline-start-color: var(--warn);
+  padding-inline-start: 10px;
+}
+
+.evidence {
+  padding-inline-start: 16px;
+  color: var(--muted);
+  list-style: revert;
+}
+
+.kind > summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.kind > .findings {
+  margin-top: 8px;
+}
+
+/* Views and earlier chats */
+
 .tabs {
   display: flex;
   gap: 4px;
@@ -952,6 +1005,49 @@ legend {
 
 .viewer-area:active {
   cursor: grabbing;
+}
+
+.viewer-area.picking {
+  cursor: crosshair;
+}
+
+.pin circle {
+  fill: #2f49b0;
+  stroke: #fff;
+  stroke-width: 2px;
+  vector-effect: non-scaling-stroke;
+}
+
+.pin text {
+  fill: #fff;
+  font-weight: 600;
+}
+
+.comments {
+  display: grid;
+  gap: 8px;
+}
+
+.comments li {
+  display: flex;
+  gap: 6px;
+  align-items: start;
+}
+
+.comments .field {
+  flex: 1;
+}
+
+.comments .number {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #2f49b0;
+  color: #fff;
+  font-size: 12px;
+  line-height: 20px;
+  text-align: center;
 }
 
 .viewer-area svg {

@@ -1259,6 +1259,13 @@ function selectContextSuggestion(suggestion: string) {
 }
 
 /** Insert text into the chat input (called externally). */
+/** Ask something from elsewhere in the window; after the running reply if there is one. */
+async function ask(text: string) {
+  exitContextQA();
+  if (isLoading.value) queue.value = [...queue.value, { text, images: [] }];
+  else await sendUserMessage(text);
+}
+
 function insertText(text: string) {
   inputMessage.value = text;
   nextTick(() => chatInputRef.value?.focus());
@@ -1298,7 +1305,7 @@ onBeforeUnmount(() => {
   clearInterval(clock);
 });
 
-defineExpose({ insertText, startContextQA, exitContextQA, contextQAMode });
+defineExpose({ ask, insertText, startContextQA, exitContextQA, contextQAMode });
 </script>
 
 <template>

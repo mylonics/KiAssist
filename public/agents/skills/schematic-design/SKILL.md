@@ -7,6 +7,7 @@ description: Conventions for drawing readable schematics and adding a circuit bl
 
 Follow what the project does already, then `KIASSIST.md`, then this list.
 
+- Draw each function with one `add_block`; it chooses places and wires. Look at the picture of the draft, and correct what `hard_to_read` lists before you place it.
 - Build one function per draft: a regulator with its capacitors and divider, a connector with its protection. The user can judge and undo it as a whole.
 - Signals run from left to right, higher voltages are at the top, ground is at the bottom.
 - Use power symbols for supplies and ground. Use the names of the project, not new ones for the same rail.

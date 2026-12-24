@@ -1,16 +1,19 @@
 /** The changes that wait for an answer, large, one by one. */
 import { useState } from 'react';
 import { backend } from '../shared/backend';
-import type { ApprovalChange, RunState } from '../types/backend';
+import type { ApprovalChange, PictureComment, RunState } from '../types/backend';
 import { checkResult, Discard, DraftDetails, Placed, usePictures } from './Changes';
 import { Step } from './Message';
 import { PictureViewer } from './Picture';
 import { nameOf, useDock } from './store';
 
-function Canvas({ change }: { change: ApprovalChange }) {
+function Canvas({ change, comments, onComment }: {
+  change: ApprovalChange; comments: PictureComment[]; onComment: (comment: PictureComment) => void;
+}) {
   const draft = change.draft!;
   const [side, setSide] = useState<'before' | 'after'>('after');
   const [marks, setMarks] = useState(true);
+  const [commenting, setCommenting] = useState(false);
   const [sheet, setSheet] = useState(0);
   const after = usePictures(draft.draft_id);
   const before = usePictures(draft.draft_id, 'get_draft_before', side === 'before');
@@ -19,13 +22,21 @@ function Canvas({ change }: { change: ApprovalChange }) {
   if (pictures && !picture) return <div className="viewer loading">There is no picture of this change.</div>;
   if (!picture) return <div className="viewer loading">Drawing…</div>;
   return (
-    <PictureViewer picture={picture} marks={marks}>
+    <PictureViewer
+      picture={picture} marks={marks}
+      // Numbered as in the list; those of other sheets are not here.
+      comments={comments.map(comment => (comment.title === picture.title ? comment : { ...comment, x: -1e6, y: -1e6 }))}
+      onPick={commenting ? (x, y) => { onComment({ title: picture.title, x, y, text: '' }); setCommenting(false); } : undefined}
+    >
       <span className="group" role="group" aria-label="What to show">
         <button type="button" aria-pressed={side === 'before'} onClick={() => setSide('before')}>Before</button>
         <button type="button" aria-pressed={side === 'after'} onClick={() => setSide('after')}>After</button>
       </span>
       <span className="group">
         <button type="button" aria-pressed={marks} onClick={() => setMarks(!marks)}>Marks</button>
+        <button type="button" aria-pressed={commenting} onClick={() => setCommenting(!commenting)}>
+          {commenting ? 'Click a place' : 'Comment'}
+        </button>
       </span>
       {pictures.length > 1 && (
         <span className="group" role="group" aria-label="Sheets">
@@ -72,24 +83,48 @@ function ChangeList({ change }: { change: ApprovalChange }) {
   );
 }
 
+function Comments({ comments, onChange }: { comments: PictureComment[]; onChange: (comments: PictureComment[]) => void }) {
+  if (!comments.length) return null;
+  return (
+    <>
+      <h2>Your comments</h2>
+      <ol className="comments">
+        {comments.map((comment, index) => (
+          <li key={`${comment.x} ${comment.y}`}>
+            <span className="number">{index + 1}</span>
+            <textarea
+              className="field" rows={2} autoFocus={!comment.text} value={comment.text} aria-label={`Comment ${index + 1}`}
+              placeholder="What should be different here?"
+              onChange={event => onChange(comments.map((entry, other) => (other === index ? { ...entry, text: event.target.value } : entry)))}
+            />
+            <button type="button" aria-label={`Remove comment ${index + 1}`} onClick={() => onChange(comments.filter((_, other) => other !== index))}>×</button>
+          </li>
+        ))}
+      </ol>
+    </>
+  );
+}
+
 function Question({ run }: { run: RunState }) {
   const dock = useDock();
   const drafts = run.approval!.changes.filter(change => change.draft);
   const [shown, setShown] = useState(0);
   const [sent, setSent] = useState(false);
   const [discarding, setDiscarding] = useState(false);
+  const [comments, setComments] = useState<PictureComment[]>([]);
+  const written = comments.filter(comment => comment.text.trim());
   const change = drafts[Math.min(shown, drafts.length - 1)];
   const draft = change.draft!;
   const answer = async (decision: 'allow' | 'deny', reason = '') => {
     setSent(true);
-    // With a reason the window stays open for the corrected draft.
-    if (await dock.answer(decision, reason) && !reason) await backend.close_review().catch(() => {});
+    // With comments the window stays open for the corrected draft.
+    if (await dock.answer(decision, reason, written) && !(written.length || reason)) await backend.close_review().catch(() => {});
     setSent(false);
   };
   const file = nameOf(draft.file);
   return (
     <>
-      <Canvas key={drafts.indexOf(change)} change={change} />
+      <Canvas key={drafts.indexOf(change)} change={change} comments={comments} onComment={comment => setComments([...comments, comment])} />
       <aside className="proposal">
         <h2>Proposed changes</h2>
         <p className="quiet">For {file}. Nothing is in the design yet.</p>
@@ -100,6 +135,7 @@ function Question({ run }: { run: RunState }) {
             ))}
           </span>
         )}
+        <Comments comments={comments} onChange={setComments} />
         <ChangeList change={change} />
         <h2>Checks on the draft</h2>
         <DraftDetails draft={draft} />
@@ -110,7 +146,14 @@ function Question({ run }: { run: RunState }) {
           <b>{draft.changes.length === 1 ? 'One change' : `${draft.changes.length} changes`} for {file}</b>
           <span className="quiet">One Undo takes all of it back. {checkResult(draft)}.</span>
         </span>
-        {discarding ? <Discard onDiscard={reason => answer('deny', reason)} onCancel={() => setDiscarding(false)} waiting={sent} /> : (
+        {discarding ? <Discard onDiscard={reason => answer('deny', reason)} onCancel={() => setDiscarding(false)} waiting={sent} /> : written.length ? (
+          <>
+            <button type="button" disabled={sent} onClick={() => answer('allow')}>Place it as it is</button>
+            <button type="button" className="primary" disabled={sent} onClick={() => answer('deny')}>
+              Send {written.length === 1 ? 'the comment' : `${written.length} comments`}
+            </button>
+          </>
+        ) : (
           <>
             <button type="button" disabled={sent} onClick={() => setDiscarding(true)}>Discard</button>
             <button type="button" className="primary" disabled={sent} onClick={() => answer('allow')}>Place in KiCad</button>

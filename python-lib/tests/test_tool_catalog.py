@@ -124,7 +124,7 @@ class TestInstructionsAreUpToDate:
 
     @pytest.mark.parametrize("name", sorted(TEXTS))
     def test_names_in_code_marks_exist(self, name):
-        known = {*RULES, *CHAT_TOOLS, *GROUPS, "lib_id", "new_issues", "fixed_issues", "power_in", "power_out",
+        known = {*RULES, *CHAT_TOOLS, *GROUPS, "lib_id", "new_issues", "fixed_issues", "not_checked", "hard_to_read", "power_in", "power_out",
                  "open_collector", "no_connect", "near", "name", "kind", "footprint"}
         known |= {*schematic_edits.EDITS, *board_edits.EDITS, board_edits.SYNC}
         used = set(re.findall(r"`([a-z]+(?:_[a-z]+)+)`", self.TEXTS[name]))

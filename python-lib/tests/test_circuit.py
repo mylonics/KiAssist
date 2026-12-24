@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from kiassist_utils.kicad.circuit import Circuit, Part, Pin, read_circuit
+from kiassist_utils.kicad.findings import Dismissals, Finding, Report
 from kiassist_utils.kicad.values import (
     format_value, is_ground, parse_value, rail_voltage, rated_voltage, tolerance,
 )
@@ -66,6 +67,30 @@ def test_circuit():
     assert circuit.supplies() == ["+3V3", "VSYS"] and circuit.is_ground("GND")
     assert circuit.parts["R3"].field_named("MPN") == ""
     assert Part("C1", fields={"Mfr. Part #": "X", "LCSC": "C1"}).field_named("mpn", "mfr part") == "X"
+
+
+def test_report_keeps_the_worst_first_and_each_once():
+    low = Finding("a", "warning", "one", references=("R1",))
+    high = Finding("b", "error", "two", nets=("GND",))
+    report = Report([low, high, Finding("a", "warning", "one, worded differently", references=("R1",))])
+    assert report.sorted_findings() == [high, low]
+
+
+def test_dismissals_are_kept_with_the_project(tmp_path):
+    finding = Finding("i2c-pull-ups", "warning", "No pull-ups on SDA", nets=("/SDA",))
+    other = Finding("i2c-pull-ups", "warning", "No pull-ups on SCL", nets=("/SCL",))
+    Dismissals(tmp_path).dismiss(finding.id, finding.message, " They are on the other board ")
+    kept, dismissed = Dismissals(tmp_path).split([finding, other])
+    assert kept == [other]
+    assert [(d["message"], d["reason"]) for d in dismissed] == [(finding.message, "They are on the other board")]
+    Dismissals(tmp_path).restore(finding.id)
+    assert Dismissals(tmp_path).split([finding, other]) == ([finding, other], [])
+
+
+def test_unreadable_dismissals_do_not_stop_a_review(tmp_path):
+    (tmp_path / ".kiassist").mkdir()
+    (tmp_path / ".kiassist" / "review.json").write_text("not json")
+    assert Dismissals(tmp_path).all() == {}
 
 
 @pytest.mark.kicad

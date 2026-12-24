@@ -40,6 +40,7 @@ CORE_TOOLS: Tuple[str, ...] = (
     "pcb_get_footprint",
     "pcb_run_drc",
     "library_search",
+    "design_check",
     "datasheet_read",
     "calculate",
     "kicad_status",
@@ -87,8 +88,9 @@ GROUPS: Dict[str, ToolGroup] = {
         ("part_lookup", "part_import"),
     ),
     "project": ToolGroup(
-        "bill of materials and design rules, the project notes (KIASSIST.md), new projects",
-        ("project_get_context", "project_read_memory", "project_write_memory",
+        "requirements of the user that every draft is checked against, bill of materials and design rules, "
+        "the project notes (KIASSIST.md), new projects",
+        ("project_requirement", "project_get_context", "project_read_memory", "project_write_memory",
          "project_create", "kicad_get_project_info"),
     ),
     "web": ToolGroup("search the web", ("web_search",)),
