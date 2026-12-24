@@ -2,11 +2,24 @@
 import { memo, useEffect, useState, type ReactNode } from 'react';
 import { renderMarkdown } from '../shared/markdown';
 import type { RunPart, SessionMessage, StreamToolEntry } from '../types/backend';
+import type { KnownNames } from '../shared/names';
 import { Placed } from './Changes';
+import { useDock } from './store';
 
-export const Text = memo(({ text }: { text: string }) => (
-  <div className="text" dangerouslySetInnerHTML={{ __html: renderMarkdown(text) }} />
+export const Text = memo(({ text, names }: { text: string; names?: KnownNames }) => (
+  <div className="text" dangerouslySetInnerHTML={{ __html: renderMarkdown(text, false, names) }} />
 ));
+
+/** How the model came to its answer, if it says so. */
+export function Thoughts({ text }: { text?: string }) {
+  if (!text?.trim()) return null;
+  return (
+    <details className="more thoughts">
+      <summary>Thoughts</summary>
+      <Text text={text} />
+    </details>
+  );
+}
 
 /** Seconds since *start*, counted while mounted. */
 function useSeconds(start: number): number {
@@ -44,6 +57,7 @@ export function Step({ step, since }: { step: StreamToolEntry; since: number }) 
 
 /** Text and tool calls in the order they came. */
 export function Reply({ parts, steps, since = 0 }: { parts: RunPart[]; steps: StreamToolEntry[]; since?: number }) {
+  const { names } = useDock();
   const shown: ReactNode[] = [];
   let group: number[] = [];
   const flush = () => {
@@ -67,32 +81,48 @@ export function Reply({ parts, steps, since = 0 }: { parts: RunPart[]; steps: St
       if (steps[part.index]) group.push(part.index);
     } else if (part.text.trim()) {
       flush();
-      shown.push(<Text key={`text-${index}`} text={part.text} />);
+      if (part.type === 'user') shown.push(<Question key={`user-${index}`} text={part.text} />);
+      else shown.push(<Text key={`text-${index}`} text={part.text} names={names} />);
     }
   });
   flush();
   return shown;
 }
 
-export function Question({ text, selection }: { text: string; selection?: string }) {
+export function Question({ text, selection, onEdit }: {
+  text: string; selection?: string; onEdit?: () => void;
+}) {
   return (
     <div className="question">
-      <div className="bubble">{text}</div>
-      {selection && <div className="quiet">with {selection} selected</div>}
+      {text && <div className="bubble">{text}</div>}
+      <div className="quiet">
+        {selection && `with ${selection} selected`}
+        {onEdit && <button type="button" className="link edit" onClick={onEdit}>Edit</button>}
+      </div>
     </div>
   );
 }
 
 /** An entry of the saved chat. */
-export const Entry = memo(({ message }: { message: SessionMessage }) => {
+export const Entry = memo(({ message, onEdit }: {
+  message: SessionMessage; onEdit?: (message: SessionMessage) => void;
+}) => {
   const meta = message.meta ?? {};
-  if (message.role === 'user') return <Question text={message.content} selection={meta.selection} />;
+  if (message.role === 'user') {
+    return (
+      <Question
+        text={message.content} selection={meta.selection}
+        onEdit={onEdit && !message.ui_only ? () => onEdit(message) : undefined}
+      />
+    );
+  }
   const steps = meta.tool_history ?? [];
   const parts: RunPart[] = meta.parts
     ?? [...(message.content ? [{ type: 'text' as const, text: message.content }] : []), ...steps.map((_, index) => ({ type: 'tool' as const, index }))];
   const error = meta.error ?? meta.error_card?.body;
   return (
     <div className="reply">
+      <Thoughts text={meta.thinking} />
       <Reply parts={parts} steps={steps} />
       {error && <p className="problem" role="alert">{error}</p>}
       {meta.cancelled && <p className="quiet">Stopped</p>}

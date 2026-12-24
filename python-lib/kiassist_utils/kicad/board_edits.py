@@ -10,8 +10,9 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..cancellation import Cancelled, is_cancelled
+from .circuit import reference_key
 from .geometry import MM, mm
-from .schematic_edits import EditError, check_edit, reference_key
+from .schematic_edits import EditError, check_edit
 
 #: ``action: (required, optional)`` keys.
 EDITS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {

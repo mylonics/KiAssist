@@ -15,7 +15,8 @@ Whether a group is loaded is read from the conversation itself (see
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Sequence, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .ai.base import AIMessage, ToolSchema
 from .context.skills import list_skills, read_skill
@@ -112,8 +113,8 @@ def _load_tools_schema() -> ToolSchema:
     }
 
 
-def _load_skill_schema() -> List[ToolSchema]:
-    skills = list_skills()
+def _load_skill_schema(project_dir: Optional[Path]) -> List[ToolSchema]:
+    skills = list_skills(project_dir)
     if not skills:
         return []
     lines = "\n".join(f"* {skill.name}: {skill.description}" for skill in skills)
@@ -131,7 +132,7 @@ def _load_skill_schema() -> List[ToolSchema]:
     }]
 
 
-def build_tool_list(schemas: Sequence[ToolSchema]) -> List[ToolSchema]:
+def build_tool_list(schemas: Sequence[ToolSchema], project_dir: Optional[Path] = None) -> List[ToolSchema]:
     """Return every tool for a request, those to be loaded later marked ``deferred``.
 
     The order never changes, because a different tool list makes the provider
@@ -144,7 +145,7 @@ def build_tool_list(schemas: Sequence[ToolSchema]) -> List[ToolSchema]:
     others = [name for name in by_name if name not in CORE_TOOLS and name not in grouped]
     return [
         *(by_name[name] for name in (*CORE_TOOLS, *others) if name in by_name),
-        *_load_skill_schema(),
+        *_load_skill_schema(project_dir),
         _load_tools_schema(),
         PAGE_TOOL_SCHEMA,
         *({**by_name[name], "deferred": True} for name in grouped if name in by_name),
@@ -168,12 +169,14 @@ def visible_tools(
     return visible
 
 
-def answer_chat_tool(name: str, arguments: Mapping[str, Any]) -> Tuple[str, bool, List[str]]:
+def answer_chat_tool(
+    name: str, arguments: Mapping[str, Any], project_dir: Optional[Path] = None
+) -> Tuple[str, bool, List[str]]:
     """Answer ``load_tools`` or ``load_skill``: ``(text, is_error, tools to load)``."""
     if name == LOAD_SKILL_NAME:
-        text = read_skill(str(arguments.get("name", "")))
+        text = read_skill(str(arguments.get("name", "")), project_dir)
         if text is None:
-            known = ", ".join(skill.name for skill in list_skills())
+            known = ", ".join(skill.name for skill in list_skills(project_dir))
             return f"There is no such skill. Skills: {known}.", True, []
         return text, False, []
 

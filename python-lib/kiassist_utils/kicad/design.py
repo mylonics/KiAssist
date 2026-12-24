@@ -194,6 +194,19 @@ def read_current(design: Design) -> Files:
     return read_open(design, editor) if editor else read_saved(design)
 
 
+def fingerprint(path: str | os.PathLike) -> str:
+    """Return a text that changes with the design at *path*, saved or not."""
+    design = find_design(path)
+    try:
+        files = read_current(design)
+    except KiCadError:  # open in a KiCad that does not answer
+        files = read_saved(design)
+    digest = hashlib.sha256()
+    for name in sorted(files):
+        digest.update(b"\0%s\0" % name.encode() + files[name])
+    return digest.hexdigest()
+
+
 class _Copies:
     """Copies of designs with changes that are not saved in KiCad."""
 

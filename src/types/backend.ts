@@ -87,6 +87,8 @@ export interface DraftSummary {
   issue_count: number;
   /** Changes that the user did not want. */
   left_out: string[];
+  /** The only nets that may change, as the assistant announced them; `null` when it did not. */
+  only_nets?: string[] | null;
   /** Single changes can be left out. */
   can_skip: boolean;
   /** "open" or "files" once it is in the design, by where it was placed. */
@@ -124,8 +126,14 @@ export interface ApprovalRequest {
 
 export type ApprovalDecision = 'allow' | 'allow_edits' | 'deny';
 
-/** A reply in the order it came. */
-export type RunPart = { type: 'text'; text: string } | { type: 'tool'; index: number };
+/** What the user added and the assistant has not got yet. */
+export interface Correction {
+  id: string;
+  text: string;
+}
+
+/** A reply in the order it came.  `user` is what the user added. */
+export type RunPart = { type: 'text' | 'user'; text: string } | { type: 'tool'; index: number };
 
 /** One reply of the model, as `Run.snapshot()` in runs.py. */
 export interface RunState {
@@ -147,6 +155,7 @@ export interface RunState {
   activity: string | null;
   activity_ms: number;
   approval: ApprovalRequest | null;
+  corrections: Correction[];
   usage: Record<string, number>;
   context_window: number;
   log_id: string | null;
@@ -174,6 +183,12 @@ export interface KiCadSelection {
   label: string;
 }
 
+/** Parts and nets of the open project. */
+export interface DesignNames extends ApiResult {
+  references: string[];
+  nets: string[];
+}
+
 /** What happens in KiAssist, for every window. */
 export type BackendEvent =
   | { type: 'state'; project_path: string | null; session_id: string | null; edits_allowed: boolean; run: RunState | null }
@@ -188,6 +203,8 @@ export type BackendEvent =
   | { type: 'activity'; stream_id: string; label: string | null }
   | { type: 'tool'; stream_id: string; index: number; step: StreamToolEntry }
   | { type: 'approval'; stream_id: string; approval: ApprovalRequest | null }
+  | { type: 'corrections'; stream_id: string; corrections: Correction[] }
+  | { type: 'part'; stream_id: string; part: RunPart }
   | { type: 'usage'; stream_id: string; usage: Record<string, number>; context_window: number }
   | { type: 'log'; stream_id: string; log_id: string | null };
 
@@ -644,6 +661,9 @@ export interface BackendApi {
   send_message: (message: string, model?: string) => Promise<SendMessageResult>;
   // Streaming API
   start_stream_message: (message: string, model?: string | null, raw_mode?: boolean, replaceFromId?: string | null, selection?: KiCadSelection | null) => Promise<StartStreamResult>;
+  /** Add to the running reply; `code` is "finished" when there is none any more. */
+  correct_stream: (message: string, selection?: KiCadSelection | null) => Promise<ApiResult & { correction_id?: string; code?: string }>;
+  withdraw_correction: (correctionId: string) => Promise<ApiResult>;
   steer_stream: (message: string, model?: string | null, selection?: KiCadSelection | null) => Promise<StartStreamResult>;
   cancel_stream: (streamId?: string | null) => Promise<ApiResult>;
   get_kicad_setup: () => Promise<KiCadSetup>;
@@ -656,7 +676,9 @@ export interface BackendApi {
   open_review: () => Promise<ApiResult>;
   close_review: () => Promise<ApiResult>;
   undo_draft: (draftId: string) => Promise<ApiResult>;
-  respond_to_approval: (streamId: string, approvalId: string, decision: ApprovalDecision) => Promise<ApiResult>;
+  respond_to_approval: (streamId: string, approvalId: string, decision: ApprovalDecision, reason?: string) => Promise<ApiResult>;
+  show_in_kicad: (references?: string[], nets?: string[], ids?: string[], board?: boolean | null) => Promise<ApiResult>;
+  get_design_names: () => Promise<DesignNames>;
   set_edits_allowed: (allowed: boolean) => Promise<ApiResult & { edits_allowed?: boolean }>;
   // LLM interaction log
   get_llm_log: (sinceId?: string | null) => Promise<LLMLogResult>;

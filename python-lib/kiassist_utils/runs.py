@@ -1,5 +1,8 @@
 """One reply of the model: its text, its tool calls and what it waits for.
 
+The user can add to the task while the model works.  Such a correction reaches
+the model with the next tool results, so nothing that was done is lost.
+
 A run publishes an event for everything that happens to it.  A window can
 start from :meth:`Run.snapshot` and follow the events from there.
 """
@@ -38,11 +41,14 @@ class Run:
         self.thread: Optional[threading.Thread] = None
         self.text = ""
         self.thinking = ""
-        #: Text and tool calls in the order they came.
+        #: Text, tool calls and corrections in the order they came.
         self.parts: List[Dict[str, Any]] = []
         self.tool_history: List[Dict[str, Any]] = []
         self.activity: Optional[str] = None
         self.approval: Optional[Dict[str, Any]] = None
+        #: What the user added and the model has not got yet.
+        self._corrections: List[Dict[str, Any]] = []
+        self._closed = False
         self.usage: Dict[str, int] = {}
         self.context_window = 0
         self.log_id: Optional[str] = None
@@ -53,7 +59,7 @@ class Run:
         self.done = False
         self._in_thinking = False
         self._activity_since = 0.0
-        self._answer: Optional[str] = None
+        self._answer: Any = None
         self._answered = threading.Event()
 
     # ------------------------------------------------------------ watching
@@ -78,6 +84,7 @@ class Run:
                 "activity": self.activity,
                 "activity_ms": int((time.monotonic() - self._activity_since) * 1000) if self.activity else 0,
                 "approval": self.approval,
+                "corrections": self._shown_corrections(),
                 "usage": dict(self.usage),
                 "context_window": self.context_window,
                 "log_id": self.log_id,
@@ -168,7 +175,52 @@ class Run:
             )
             self._publish("tool", index=index, step=dict(step))
 
-    # ------------------------------------------------------------ approval
+    # --------------------------------------------------------- corrections
+
+    def _shown_corrections(self) -> List[Dict[str, str]]:
+        return [{"id": entry["id"], "text": entry["shown"]} for entry in self._corrections]
+
+    def add_correction(self, text: str, shown: str, **more: Any) -> Optional[str]:
+        """Take a message for the model's next step; returns its id.
+
+        ``None`` means that there is no next step: the reply is finished, or
+        about to be, and the message has to be sent as one of its own.
+        """
+        with self._events.lock:
+            if self._closed or self.done or self.cancel.is_set():
+                return None
+            entry = {"id": uuid.uuid4().hex, "text": text, "shown": shown, **more}
+            self._corrections.append(entry)
+            self._publish("corrections", corrections=self._shown_corrections())
+            return entry["id"]
+
+    def withdraw_correction(self, correction_id: str) -> bool:
+        """Take a correction back.  False when the model has it already."""
+        with self._events.lock:
+            left = [entry for entry in self._corrections if entry["id"] != correction_id]
+            if len(left) == len(self._corrections):
+                return False
+            self._corrections = left
+            self._publish("corrections", corrections=self._shown_corrections())
+            return True
+
+    def take_corrections(self, last_chance: bool = False) -> List[Dict[str, Any]]:
+        """Return the corrections for the model and show them where they came in.
+
+        With *last_chance* and none waiting, no more are taken from here on.
+        """
+        with self._events.lock:
+            taken, self._corrections = self._corrections, []
+            if last_chance and not taken:
+                self._closed = True
+            for entry in taken:
+                self.parts.append({"type": "user", "text": entry["shown"]})
+                self._publish("part", part=dict(self.parts[-1]))
+            if taken:
+                self._publish("corrections", corrections=[])
+            return taken
+
+    # ----------------------------------------------- questions to the user
 
     def ask(self, approval: Dict[str, Any]) -> None:
         """Show changes that wait for :meth:`answer`."""
@@ -187,18 +239,18 @@ class Run:
             self._publish("approval", approval=approval)
             return True
 
-    def answer(self, approval_id: str, decision: str) -> bool:
+    def answer(self, approval_id: str, answer: Any) -> bool:
         """Take the user's answer.  False when that question is not open."""
         with self._events.lock:
             if self.approval is None or self.approval["id"] != approval_id:
                 return False
-            self._answer = decision
+            self._answer = answer
             self.approval = None
             self._publish("approval", approval=None)
             self._answered.set()
             return True
 
-    def wait_for_answer(self, timeout: float) -> Optional[str]:
+    def wait_for_answer(self, timeout: float) -> Any:
         """Return the answer, or ``None`` when there is none yet."""
         return self._answer if self._answered.wait(timeout) else None
 

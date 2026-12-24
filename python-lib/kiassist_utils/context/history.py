@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Any
 
 from ..ai.base import AIMessage, AIToolCall, AIToolResult
+from ..config_store import keep_private
 
 
 # ---------------------------------------------------------------------------
@@ -273,6 +274,18 @@ class ConversationStore:
                 self._rewrite(kept)
             return removed
 
+    def add_to_message(self, session_id: str, entry_id: str, note: str) -> None:
+        """Add *note* to a user message for the model.  Windows go on showing the message as it was."""
+        with _lock_for(self._history_path):
+            entries = list(self._iter_entries())
+            for entry in entries:
+                if entry.get("id") == entry_id and entry.get("session_id") == session_id:
+                    text = entry.get("content", "")
+                    entry["meta"] = {"display_text": text, **(entry.get("meta") or {})}
+                    entry["content"] = f"{text}\n\n{note}"
+                    self._rewrite(entries)
+                    return
+
     def list_sessions(self) -> List[Dict[str, Any]]:
         """Return metadata for every session in the history file.
 
@@ -355,17 +368,9 @@ class ConversationStore:
     # ------------------------------------------------------------------
 
     def _ensure_store_dir(self) -> None:
-        if self._store_dir.is_dir():
-            return
         self._store_dir.mkdir(parents=True, exist_ok=True)
-        # Keep KiAssist's private data out of the user's project VCS.
         if self._store_dir.name == ".kiassist" and self._store_dir != _global_home():
-            try:
-                (self._store_dir / ".gitignore").write_text(
-                    "# KiAssist chat history and caches\n*\n", encoding="utf-8",
-                )
-            except OSError:
-                pass
+            keep_private(self._store_dir)
 
     def _iter_entries(self):
         """Yield parsed JSON dicts from the history file, skipping bad lines."""

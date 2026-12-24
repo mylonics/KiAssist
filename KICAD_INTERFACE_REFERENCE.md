@@ -42,6 +42,7 @@ touch its files.
 | `checks.py` | ERC and DRC, before and after |
 | `pictures.py` | pictures with the changes marked |
 | `drafts.py` | make, place, undo |
+| `circuit.py`, `values.py` | parts, pins and nets of a design, and what they mean |
 | `libraries.py` | lets KiCad load a library before it is saved |
 | `editor.py` | status, nets, showing parts, new projects |
 | `selection.py` | what is open and selected, for the dock and the model |

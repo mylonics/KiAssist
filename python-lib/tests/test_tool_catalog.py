@@ -90,16 +90,37 @@ class TestSkillFiles:
         monkeypatch.setattr(skills, "find_agents_dir", lambda: None)
         assert list_skills() == [] and read_skill("b") is None
 
+    def test_own_skills_and_those_of_a_project(self, tmp_path, monkeypatch):
+        home, project = tmp_path / "home", tmp_path / "project"
+        monkeypatch.setattr(skills, "find_agents_dir", lambda: tmp_path / "app")
+        monkeypatch.setenv("KIASSIST_HOME", str(home))
+        text = "---\nname: {0}\ndescription: {1}\n---\n{1}\n"
+        self._write(tmp_path / "app", "a", text.format("a", "ours"))
+        self._write(home, "a", text.format("a", "mine"))
+        self._write(home, "b", text.format("b", "mine"))
+        self._write(project / ".kiassist", "b", text.format("b", "the project's"))
+        assert [(s.name, s.description, s.source) for s in list_skills(project)] == [
+            ("a", "mine", "user"), ("b", "the project's", "project"),
+        ]
+        assert read_skill("a", project) == "mine"
+        assert "file of the project" in read_skill("b", project)  # it may come from anybody
+        [schema] = [t for t in build_tool_list(SCHEMAS, project) if t["name"] == "load_skill"]
+        assert schema["inputSchema"]["properties"]["name"]["enum"] == ["a", "b"]
+
     def test_bundled_skills_are_all_valid(self):
         folders = {path.name for path in (find_agents_dir() / "skills").iterdir() if path.is_dir()}
         assert {skill.name for skill in list_skills()} == folders
+
+
+#: Without the skills that whoever runs the tests has made.
+BUNDLED = [skill for skill in list_skills() if skill.source == "KiAssist"]
 
 
 class TestInstructionsAreUpToDate:
     """The instructions once described tools that no longer existed."""
 
     TEXTS = {"kicad-assistant": (find_agents_dir() / "kicad-assistant.md").read_text(encoding="utf-8")}
-    TEXTS.update({skill.name: skill.instructions for skill in list_skills()})
+    TEXTS.update({skill.name: skill.instructions for skill in BUNDLED})
 
     @pytest.mark.parametrize("name", sorted(TEXTS))
     def test_names_in_code_marks_exist(self, name):
@@ -109,7 +130,7 @@ class TestInstructionsAreUpToDate:
         used = set(re.findall(r"`([a-z]+(?:_[a-z]+)+)`", self.TEXTS[name]))
         assert used <= known
 
-    @pytest.mark.parametrize("skill", list_skills(), ids=lambda skill: skill.name)
+    @pytest.mark.parametrize("skill", BUNDLED, ids=lambda skill: skill.name)
     def test_skill_says_how_to_get_its_tools(self, skill):
         for group, content in GROUPS.items():
             if any(f"`{tool}`" in skill.instructions for tool in content.tools):

@@ -19,8 +19,10 @@ import webview
 
 from .api_key import ApiKeyStore
 from .ai.base import EFFORT_LEVELS, AIMessage, AIProvider, AIToolCall, AIToolResult
+from .call_guard import CallGuard
 from .local_llm import LocalModelManager
-from .kicad.design import current_file
+from .design_api import DesignCalls
+from .kicad.design import current_file, fingerprint
 from .kicad import selection as kicad_selection, setup as kicad_setup
 from .kicad.drafts import drafts
 from .kicad.session import KiCadError, running_editors
@@ -39,12 +41,13 @@ from .requirements_wizard import (
 from .context.history import ConversationStore
 from .context.prompts import SystemPromptBuilder
 from .context.requirements import RequirementsManager, ContextState
+from .context.skills import list_skills
 from .context.project_files import project_dir as project_folder, project_signature
 from .context.tokens import ContextWindowManager, usage_to_tokens
 from .context.tool_results import PAGE_TOOL_NAME
 from .ai.llm_logger import llm_logger
 from .config_keys import ConfigKeys
-from .config_store import kiassist_home, load_config, update_config
+from .config_store import kiassist_home, load_config, project_store, update_config
 from .events import EventHub
 from .llama_engine import EngineManager
 from . import tool_texts
@@ -196,6 +199,24 @@ def _sanitize_tool_pairs(msgs: List[AIMessage]) -> List[AIMessage]:
     return result
 
 
+#: Marks history entries that are shown as part of the reply they belong to.
+_INLINE: Dict[str, Any] = {"inline": True}
+
+
+def _as_messages(corrections: List[Dict[str, Any]]) -> List[AIMessage]:
+    return [AIMessage(role="user", content=entry["text"]) for entry in corrections]
+
+
+def _fingerprints(paths: Any) -> Dict[str, str]:
+    found = {}
+    for path in paths:
+        try:
+            found[path] = fingerprint(path)
+        except (KiCadError, OSError) as exc:
+            logger.debug("Could not look at %s: %s", path, exc)
+    return found
+
+
 async def _iterate_with_cancel(agen: Any, cancel: threading.Event, poll: float = 0.2):
     """Iterate an async generator, stopping promptly when *cancel* is set.
 
@@ -226,7 +247,7 @@ async def _iterate_with_cancel(agen: Any, cancel: threading.Event, poll: float =
             await it.aclose()
 
 
-class KiAssistAPI:
+class KiAssistAPI(DesignCalls):
     """The backend.  Windows call its public methods through :mod:`.server`."""
 
     #: Set by :func:`main`.  Without it there is no dock.
@@ -280,6 +301,7 @@ class KiAssistAPI:
         self._prompt_builder = SystemPromptBuilder()
         # Every tool the model can use, read from the MCP server once.
         self._tool_list: Optional[List[Dict[str, Any]]] = None
+        self._tool_skills: tuple = ()  # the skills that list names
         # ContextWindowManager is provider-specific; cache one per
         # provider name so we don't pay for re-instantiation each turn.
         self._ctx_managers: Dict[str, "ContextWindowManager"] = {}
@@ -302,6 +324,8 @@ class KiAssistAPI:
         self._tool_runner = ToolRunner()
         # Chat sessions in which the user allowed edits without asking.
         self._edits_allowed: set[str] = set()
+        # The designs as the model of each chat last saw them, by path.
+        self._seen_designs: Dict[str, Dict[str, str]] = {}
         # Part import progress (polled by frontend)
         self._import_progress = ""
         # Persistent event loop for async streaming (avoids closing the loop
@@ -1253,7 +1277,9 @@ class KiAssistAPI:
         Empty when the MCP server could not be loaded; the next message tries
         again.
         """
-        if self._tool_list is None:
+        folder = self._project_folder()
+        skills = tuple((skill.name, skill.description) for skill in list_skills(folder))
+        if self._tool_list is None or skills != self._tool_skills:
             try:
                 # Loads modules, which can take a while when much else goes on.
                 schemas = asyncio.run_coroutine_threadsafe(
@@ -1262,8 +1288,12 @@ class KiAssistAPI:
             except Exception:  # noqa: BLE001 - the chat works without tools
                 logger.exception("Could not read the tool list")
                 return []
-            self._tool_list = build_tool_list(schemas)
+            self._tool_list, self._tool_skills = build_tool_list(schemas, folder), skills
         return self._tool_list
+
+    def _project_folder(self) -> Optional[Path]:
+        """Return the folder of the open project."""
+        return project_folder(self._current_project_path) if self._current_project_path else None
 
     def _get_context_window_manager(
         self, provider: AIProvider
@@ -2007,8 +2037,8 @@ class KiAssistAPI:
         on a worker thread.  :attr:`events` tells how it goes.
 
         Only one stream runs at a time; a second call while a stream is
-        active returns ``code="busy"`` (use :meth:`steer_stream` to
-        interrupt, or :meth:`cancel_stream`).
+        active returns ``code="busy"`` (use :meth:`correct_stream` to add to
+        it, :meth:`steer_stream` to interrupt, or :meth:`cancel_stream`).
 
         Args:
             message: The user message.
@@ -2167,6 +2197,7 @@ class KiAssistAPI:
                         step = run.start_tool("tools_disabled", "Tools are off for this message", {})
                         run.finish_tool(step, reason, reason, is_error=True)
 
+                self._note_changed_design(run, store)
                 ctx_mgr_for_history = self._get_context_window_manager(provider)
                 msgs = self._build_conversation_messages(
                     store, run.session_id, ctx_mgr=ctx_mgr_for_history,
@@ -2209,16 +2240,27 @@ class KiAssistAPI:
         use_tools: bool,
         store: "ConversationStore",
     ) -> tuple:
-        """Stream model output, running tool rounds, until the model is done.
+        """Stream model output, running tools, until the model is done.
+
+        After every step the model also gets what the user added meanwhile.
 
         Returns ``(final_round_text, last_usage)``.
         """
         ctx_mgr = self._get_context_window_manager(provider)
         if ctx_mgr is not None:
             ctx_mgr.reset()  # sizes from another chat do not apply
+        guard = CallGuard()
         last_usage: Dict[str, int] = {}
         tool_round = 0
         text_this_round = ""
+
+        def add(message: AIMessage, meta: Optional[Dict[str, Any]] = None) -> None:
+            msgs.append(message)
+            try:
+                store.append(run.session_id, message, meta=meta)
+            except Exception as persist_exc:  # noqa: BLE001 - the reply goes on without it
+                logger.warning("Could not save a step of the reply: %s", persist_exc)
+
         while True:
             accumulated_tool_calls: List[Any] = []
             text_this_round = ""
@@ -2250,22 +2292,27 @@ class KiAssistAPI:
             if run.cancel.is_set():
                 break
 
-            if not text_this_round and not accumulated_tool_calls and not saw_thinking:
-                if tool_round == 0:
-                    # The provider closed the stream without producing
-                    # anything; explain why instead of an empty bubble.
-                    raise RuntimeError(self._diagnose_empty_stream(run.provider))
-                break  # model finished after tool calls without more text
-
-            if not accumulated_tool_calls or not use_tools:
-                if stop_reason in ("max_tokens", "model_context_window_exceeded"):
-                        run.add_text(
-                            "\n\n_The reply reached the model's length limit and is "
-                            "incomplete. Ask me to continue._"
-                        )
-                break
+            if not text_this_round and not accumulated_tool_calls and not saw_thinking and not tool_round:
+                # The provider closed the stream without producing
+                # anything; explain why instead of an empty bubble.
+                raise RuntimeError(self._diagnose_empty_stream(run.provider))
 
             tool_round += 1
+            if not accumulated_tool_calls or not use_tools:
+                if stop_reason in ("max_tokens", "model_context_window_exceeded"):
+                    run.add_text(
+                        "\n\n_The reply reached the model's length limit and is "
+                        "incomplete. Ask me to continue._"
+                    )
+                    break
+                if not (more := self._what_is_left(run)):
+                    break
+                if text_this_round:
+                    add(AIMessage(role="assistant", content=text_this_round, provider_content=provider_content), _INLINE)
+                for message in more:
+                    add(message, _INLINE)
+                continue
+
             if tool_round > self._MAX_TOOL_ROUNDS:
                 logger.warning("Exceeded max tool rounds (%d); stopping.", self._MAX_TOOL_ROUNDS)
                 run.add_text(
@@ -2274,24 +2321,17 @@ class KiAssistAPI:
                 )
                 break
 
-            assistant_msg = AIMessage(
+            add(AIMessage(
                 role="assistant", content=text_this_round, tool_calls=accumulated_tool_calls,
                 provider_content=provider_content,
-            )
-            msgs.append(assistant_msg)
-            try:
-                store.append(run.session_id, assistant_msg)
-            except Exception as persist_exc:
-                logger.debug("Failed to persist assistant tool-call turn: %s", persist_exc)
-
-            tool_results = await self._run_tool_calls(run, accumulated_tool_calls, ctx_mgr)
-
-            tool_msg = AIMessage(role="tool", tool_results=tool_results)
-            msgs.append(tool_msg)
-            try:
-                store.append(run.session_id, tool_msg)
-            except Exception as persist_exc:
-                logger.debug("Failed to persist tool-result turn: %s", persist_exc)
+            ))
+            add(AIMessage(role="tool", tool_results=await self._run_tool_calls(
+                run, accumulated_tool_calls, ctx_mgr, guard,
+            )))
+            if corrections := run.take_corrections():
+                guard.clear()
+                for message in _as_messages(corrections):
+                    add(message, _INLINE)
 
             if run.cancel.is_set():
                 break
@@ -2315,6 +2355,28 @@ class KiAssistAPI:
 
         return text_this_round, last_usage
 
+    def _what_is_left(self, run: Run) -> List[AIMessage]:
+        """Return what the user added meanwhile, when the model wants to stop."""
+        return _as_messages(run.take_corrections(last_chance=True))
+
+    def _note_changed_design(self, run: Run, store: "ConversationStore") -> None:
+        """Tell the model with the user's message when the design is another one now."""
+        known = self._seen_designs.get(run.session_id)
+        if not known:
+            return
+        now = _fingerprints(known)
+        changed = [Path(path).name for path in known if now.get(path) != known[path]]
+        if changed:
+            store.add_to_message(run.session_id, run.user_entry_id or "", (
+                f"[KiAssist: {' and '.join(changed)} changed after your last reply. What you read before is outdated. "
+                "Read again what you need.]"
+            ))
+
+    def _remember_designs(self, run: Run) -> None:
+        """Remember the designs as the model knows them after this reply."""
+        if any(step["name"].startswith(("schematic_", "pcb_", "kicad_")) for step in run.tool_history):
+            self._seen_designs[run.session_id] = _fingerprints(self._design_files())
+
     # ------------------------------------------------------------------
     # Tool calls: checks, approval and execution
     # ------------------------------------------------------------------
@@ -2324,13 +2386,16 @@ class KiAssistAPI:
         run: Run,
         calls: List[AIToolCall],
         ctx_mgr: Optional["ContextWindowManager"],
+        guard: CallGuard,
     ) -> List[AIToolResult]:
         """Check, approve and run one round of tool calls.
 
         Every call gets exactly one result, whatever happens, so that the
-        history stays well-formed.
+        history stays well-formed.  *guard* knows what was called before in
+        this reply.
         """
-        refused = await self._check_tool_calls(run, calls)
+        repeated = {tc.id: text for tc in calls if (text := guard.refusal(tc.name, tc.arguments))}
+        refused = {**await self._check_tool_calls(run, [tc for tc in calls if tc.id not in repeated]), **repeated}
         results: List[AIToolResult] = []
         for tc in calls:
             label = tool_texts.running(tc.name)
@@ -2345,9 +2410,11 @@ class KiAssistAPI:
                 run.set_activity(label)
                 logger.info("Dispatching tool: %s", tc.name)
                 if tc.name in (LOAD_TOOLS_NAME, LOAD_SKILL_NAME):
-                    content, is_error, loaded = answer_chat_tool(tc.name, tc.arguments)
+                    content, is_error, loaded = answer_chat_tool(tc.name, tc.arguments, self._project_folder())
                 else:
                     content, is_error = await self._run_tool(tc, run.cancel, ctx_mgr)
+                if not run.cancel.is_set():
+                    guard.record(tc.name, tc.arguments, content, is_error)
             results.append(AIToolResult(
                 tool_call_id=tc.id, content=content, is_error=is_error, tool_names=loaded,
             ))
@@ -2357,6 +2424,15 @@ class KiAssistAPI:
             )
         run.set_activity(None)
         return results
+
+    async def _wait_for_user(self, run: Run, ask: Any, prompt: Dict[str, Any]) -> Dict[str, Any]:
+        """Show *prompt* and return the user's answer, ``{}`` when they stop the reply."""
+        run.set_activity(None)
+        ask(prompt)
+        while not run.cancel.is_set():
+            if answer := await asyncio.to_thread(run.wait_for_answer, 0.2):
+                return answer
+        return {}
 
     async def _run_tool(
         self,
@@ -2430,16 +2506,16 @@ class KiAssistAPI:
             ):
                 to_ask.append((tc, call))
         if to_ask and not run.cancel.is_set():
-            decision = await self._ask_for_approval(run, to_ask)
+            decision, reason = await self._ask_for_approval(run, to_ask)
             if decision == "deny" and not run.cancel.is_set():
                 for tc, _call in to_ask:
-                    refused[tc.id] = tool_texts.DECLINED
+                    refused[tc.id] = tool_texts.declined(reason)
         return refused
 
     async def _ask_for_approval(
         self, run: Run, calls: List[tuple[AIToolCall, CallReview]]
-    ) -> str:
-        """Show the changes in the chat and wait for the user's answer."""
+    ) -> tuple[str, str]:
+        """Show the changes in the chat and return the user's decision and reason."""
         approval = {
             "id": uuid.uuid4().hex,
             "changes": [
@@ -2457,15 +2533,11 @@ class KiAssistAPI:
             # "Allow edits for this chat" is no use for changes that always ask.
             "can_allow_edits": any(not call.always_ask for _tc, call in calls),
         }
-        run.set_activity(None)
-        run.ask(approval)
-        while not run.cancel.is_set():
-            if decision := await asyncio.to_thread(run.wait_for_answer, 0.2):
-                return decision
-        return "deny"
+        answer = await self._wait_for_user(run, run.ask, approval)
+        return answer.get("decision", "deny"), answer.get("reason", "")
 
     def respond_to_approval(
-        self, stream_id: str, approval_id: str, decision: str
+        self, stream_id: str, approval_id: str, decision: str, reason: str = "",
     ) -> Dict[str, Any]:
         """Answer the changes that a run waits for.
 
@@ -2475,6 +2547,7 @@ class KiAssistAPI:
             decision:    ``"allow"`` for these changes, ``"allow_edits"`` to
                          also allow later edits in this chat without asking
                          (deleting still asks), or ``"deny"``.
+            reason:      What the user wants instead, for the model.
         """
         if decision not in ("allow", "allow_edits", "deny"):
             return {"success": False, "error": f"Unknown decision: {decision}"}
@@ -2490,7 +2563,7 @@ class KiAssistAPI:
                             drafts.replace(change["arguments"]["draft_id"], change["draft"]["draft_id"])
                 except KiCadError as exc:
                     return {"success": False, "error": str(exc)}
-            run.answer(approval_id, decision)
+            run.answer(approval_id, {"decision": decision, "reason": reason.strip()})
             if decision == "allow_edits":
                 self._allow_edits(run.session_id, True)
         return {"success": True}
@@ -2591,6 +2664,7 @@ class KiAssistAPI:
             meta["thinking"] = run.thinking
         if run.tool_history:
             meta["tool_history"] = run.tool_history
+        if any(part["type"] != "text" for part in run.parts):
             meta["parts"] = run.parts
         if display_text.strip() != (final_round_text or "").strip():
             meta["display_text"] = display_text
@@ -2619,6 +2693,7 @@ class KiAssistAPI:
         except Exception as persist_exc:
             logger.warning("Failed to persist assistant response: %s", persist_exc)
 
+        self._remember_designs(run)
         run.finish(entry_id)
 
         if log_id:
@@ -2894,6 +2969,30 @@ class KiAssistAPI:
         except Exception as exc:
             return {"success": False, "error": str(exc)}
 
+    def correct_stream(self, message: str, selection: Optional[Dict[str, Any]] = None) -> dict:
+        """Give the model a message while it works, without stopping it.
+
+        It gets the message together with the results of the tools that run at
+        the moment, or as soon as it wants to finish.
+
+        Returns:
+            ``correction_id``, or ``code="finished"`` when the reply is over.
+            Then the message has to be sent as one of its own.
+        """
+        run = self._run
+        text = message
+        if selection and selection.get("items"):
+            text = f"{message}\n\n{kicad_selection.note(selection)}"
+        correction = run.add_correction(text, message) if run is not None else None
+        if correction is None:
+            return {"success": False, "code": "finished", "error": "The reply is finished already."}
+        return {"success": True, "correction_id": correction}
+
+    def withdraw_correction(self, correction_id: str) -> dict:
+        """Take back a message that the model has not got yet."""
+        run = self._run
+        return {"success": run is not None and run.withdraw_correction(correction_id)}
+
     def steer_stream(
         self, message: str, model: Optional[str] = None, selection: Optional[Dict[str, Any]] = None,
     ) -> dict:
@@ -3113,7 +3212,7 @@ class KiAssistAPI:
             raw = get_raw_context(project_path)
             self._raw_context_cache = raw
             try:
-                cache_dir.mkdir(parents=True, exist_ok=True)
+                project_store(project_dir)
                 import json as _json
                 cache_file.write_text(
                     _json.dumps(
@@ -5971,7 +6070,7 @@ class KiAssistAPI:
         """
         role = entry.get("role")
         meta = entry.get("meta") or {}
-        if role == "tool":
+        if role == "tool" or meta.get("inline"):
             return None
         if role == "assistant" and entry.get("tool_calls") and not meta:
             return None

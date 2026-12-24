@@ -4,7 +4,7 @@ AI assistance for KiCad: a desktop app that chats about your project, reads and 
 
 - **Choose your model.** You can use Google Gemini, Anthropic Claude or OpenAI with your own API key. You can use Ollama or LM Studio. Or you can run Gemma models entirely on your computer through the built-in llama.cpp engine.
 - **Project-aware chat.** KiAssist uses the open KiCad project as context. Conversations are saved per project, and the model can call KiCad tools, for example to list symbols, add parts, wire nets or search libraries.
-- **Changes you see first.** Every edit is worked out on a copy and checked with ERC or DRC. You see a picture and the list of changes before it goes into your design, where one Undo takes it back.
+- **Changes you see first.** Every edit is worked out on a copy and checked with ERC or DRC. You see a picture and the list of changes before it goes into your design, where one Undo takes it back. You can leave parts of a change out, or say what should be different.
 - **Beside your schematic.** The dock sits in KiCad's Schematic Editor and knows what you selected. The same tools also work in Claude Code.
 - **Library tools.** You can import parts (LCSC, ZIP, KiCad libraries), generate symbols with AI, and scan and fix libraries.
 - **Desktop app.** The window is Python + [pywebview](https://pywebview.flowrl.com/) + Vue 3, the dock is React, and it runs on Windows, macOS and Linux.
@@ -126,7 +126,7 @@ KiAssist runs GGUF models with the official [llama.cpp](https://github.com/ggml-
 | `~/.kiassist/llama.cpp/` | The llama-server engine (override: `KIASSIST_ENGINE_DIR`) |
 | `~/.kiassist/logs/` | `kiassist.log` (rotating) and `llama-server.log` |
 | `~/.kiassist/history.jsonl` | Chats held while no project is selected |
-| `<project>/.kiassist/` | That project's chat history and context cache (git-ignored automatically) |
+| `<project>/.kiassist/` | That project's chat history and caches, which git ignores, and your skills, which it keeps |
 | `%APPDATA%\KiAssist` or `~/.config/kiassist` | Recent projects, library index cache |
 
 Set `KIASSIST_HOME` to relocate everything under `~/.kiassist` (useful for portable installs and tests).

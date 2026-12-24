@@ -74,7 +74,7 @@ const checkResult = computed(() => {
     <p v-if="draft.left_out.length" class="quiet">Left out: {{ draft.left_out.join('; ') }}</p>
     <p v-for="warning in draft.warnings" :key="warning" class="warning">{{ warning }}</p>
     <details v-if="draft.nets.length">
-      <summary>Nets that change</summary>
+      <summary>Nets that change{{ draft.only_nets?.length ? `: only ${draft.only_nets.join(', ')}` : '' }}</summary>
       <ul><li v-for="net in draft.nets" :key="net">{{ net }}</li></ul>
     </details>
     <details v-if="draft.new_issues.length" open>

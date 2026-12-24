@@ -9,6 +9,8 @@ elsewhere — used by the test-suite and for portable installs):
 * ``llama.cpp/`` — the llama-server engine
 * ``logs/`` — application and llama-server logs
 
+What belongs to a project is in ``.kiassist`` next to it (:func:`project_store`).
+
 ``config.json`` is shared by several components (the API key store, the
 main API, the importer), often from different pywebview worker threads.
 All writes go through :func:`update_config`, which serialises
@@ -37,6 +39,38 @@ def kiassist_home() -> Path:
     """Return the per-user KiAssist data directory (not created)."""
     override = os.environ.get("KIASSIST_HOME")
     return Path(override) if override else Path.home() / ".kiassist"
+
+
+_GITIGNORE = """\
+# KiAssist's chats and caches stay on this computer.
+# What was decided about the design is worth sharing.
+*
+!.gitignore
+!review.json
+!requirements_checks.json
+!blocks/
+!blocks/*.json
+!skills/
+!skills/**
+"""
+
+
+def keep_private(folder: Path) -> None:
+    """Keep chats and caches in *folder* out of the user's version control."""
+    file = folder / ".gitignore"
+    try:
+        if not file.is_file() or file.read_text(encoding="utf-8") == "# KiAssist chat history and caches\n*\n":
+            file.write_text(_GITIGNORE, encoding="utf-8")
+    except OSError as exc:
+        logger.warning("Could not write %s: %s", file, exc)
+
+
+def project_store(project_dir: Union[str, "os.PathLike[str]"]) -> Path:
+    """Return the folder for KiAssist's data about a project, and create it."""
+    folder = Path(project_dir) / ".kiassist"
+    folder.mkdir(parents=True, exist_ok=True)
+    keep_private(folder)
+    return folder
 
 
 def config_path() -> Path:

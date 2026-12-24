@@ -2,7 +2,7 @@
 import { useState } from 'react';
 import { backend } from '../shared/backend';
 import type { ApprovalChange, RunState } from '../types/backend';
-import { checkResult, DraftDetails, Placed, usePictures } from './Changes';
+import { checkResult, Discard, DraftDetails, Placed, usePictures } from './Changes';
 import { Step } from './Message';
 import { PictureViewer } from './Picture';
 import { nameOf, useDock } from './store';
@@ -77,11 +77,13 @@ function Question({ run }: { run: RunState }) {
   const drafts = run.approval!.changes.filter(change => change.draft);
   const [shown, setShown] = useState(0);
   const [sent, setSent] = useState(false);
+  const [discarding, setDiscarding] = useState(false);
   const change = drafts[Math.min(shown, drafts.length - 1)];
   const draft = change.draft!;
-  const answer = async (decision: 'allow' | 'deny') => {
+  const answer = async (decision: 'allow' | 'deny', reason = '') => {
     setSent(true);
-    if (await dock.answer(decision)) await backend.close_review().catch(() => {});
+    // With a reason the window stays open for the corrected draft.
+    if (await dock.answer(decision, reason) && !reason) await backend.close_review().catch(() => {});
     setSent(false);
   };
   const file = nameOf(draft.file);
@@ -108,8 +110,12 @@ function Question({ run }: { run: RunState }) {
           <b>{draft.changes.length === 1 ? 'One change' : `${draft.changes.length} changes`} for {file}</b>
           <span className="quiet">One Undo takes all of it back. {checkResult(draft)}.</span>
         </span>
-        <button type="button" disabled={sent} onClick={() => answer('deny')}>Discard</button>
-        <button type="button" className="primary" disabled={sent} onClick={() => answer('allow')}>Place in KiCad</button>
+        {discarding ? <Discard onDiscard={reason => answer('deny', reason)} onCancel={() => setDiscarding(false)} waiting={sent} /> : (
+          <>
+            <button type="button" disabled={sent} onClick={() => setDiscarding(true)}>Discard</button>
+            <button type="button" className="primary" disabled={sent} onClick={() => answer('allow')}>Place in KiCad</button>
+          </>
+        )}
       </footer>
     </>
   );
@@ -131,7 +137,7 @@ export function Review() {
         <div className="steps">{steps.map((step, index) => <Step key={index} step={step} since={dock.activitySince} />)}</div>
         {placed.map(id => <Placed key={id} draftId={id} />)}
       </nav>
-      {waiting ? <Question run={run!} /> : (
+      {waiting ? <Question key={run!.approval!.id} run={run!} /> : (
         <div className="viewer loading">
           {dock.connected ? 'No change is waiting for your answer.' : 'KiAssist is not running.'}
         </div>

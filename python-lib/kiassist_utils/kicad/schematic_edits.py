@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 from ..cancellation import Cancelled, is_cancelled
 from .changeset import SheetKey, sheet_key
 from .geometry import GRID, MM, Box, Pin, Point, drawing_box, item_box, mm, snap, symbol_box, symbol_pins, turned
+from .circuit import reference_key
 from .session import KiCadError
 
 
@@ -53,12 +54,6 @@ def _power_types() -> Tuple[int, ...]:
     return tuple(
         number for name, number in types.SchematicSymbolType.items() if "POWER" in name
     )
-
-
-def reference_key(reference: str) -> Tuple[str, int]:
-    """Sort ``R2`` before ``R10``."""
-    match = re.fullmatch(r"(.*?)(\d*)", reference)
-    return match[1], int(match[2] or 0)
 
 
 def pin_nets(schematic: Any) -> PinNets:

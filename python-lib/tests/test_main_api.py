@@ -1031,3 +1031,44 @@ def test_project_libraries_are_found_by_folder_and_by_file(api, tmp_path, monkey
     api.importer_add_variant("Device", "R", "R_new", {}, "")
     assert seen["project_dir"] == str(project)
     assert api._library_index._project_dir == str(project)
+
+
+class TestShow:
+    @pytest.fixture
+    def opened(self, api, tmp_path, monkeypatch):
+        """The API with a project whose circuit has two parts."""
+        from kiassist_utils.kicad.circuit import Circuit, Part, Pin
+
+        for name in ("board.kicad_pro", "board.kicad_sch", "board.kicad_pcb"):
+            (tmp_path / name).write_text("")
+        circuit = Circuit([
+            Part("R1", pins=[Pin("R1", "1", net="/SDA"), Pin("R1", "2", net="+3V3")]),
+            Part("U1", pins=[Pin("U1", "4", net="/SDA"), Pin("U1", "5", net="Net-(U1-FB)"), Pin("U1", "6")]),
+        ])
+        monkeypatch.setattr("kiassist_utils.design_api.read_circuit", lambda path: circuit)
+        assert api.set_project_path(str(tmp_path))["success"]
+        return api
+
+    def test_names_to_click_on(self, api, opened):
+        names = opened.get_design_names()
+        assert names["references"] == ["R1", "U1"] and sorted(names["nets"]) == ["+3V3", "/SDA"]
+
+    def test_no_project_is_open(self, api):
+        assert not api.show_in_kicad(["R1"])["success"]
+        assert api.get_design_names()["references"] == []
+
+    def test_show_looks_in_the_schematic_first(self, opened, tmp_path, monkeypatch):
+        from kiassist_utils.kicad.session import KiCadError
+
+        asked = []
+
+        def show(path, references, ids, nets):
+            asked.append(Path(path).suffix)
+            if path.endswith(".kicad_sch"):
+                raise KiCadError("The schematic is not open.")
+            return {"shown": 1}
+
+        monkeypatch.setattr("kiassist_utils.design_api.kicad_editor.show", show)
+        assert opened.show_in_kicad(["R1"]) == {"success": True, "shown": 1}
+        assert opened.show_in_kicad(["R1"], board=False) == {"success": False, "error": "The schematic is not open."}
+        assert asked == [".kicad_sch", ".kicad_pcb", ".kicad_sch"]

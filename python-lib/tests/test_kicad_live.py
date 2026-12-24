@@ -15,7 +15,7 @@ import pytest
 
 from kiassist_utils.kicad.cli import MIN_API_VERSION, find_kicad_cli, run_kicad_cli
 from kiassist_utils.kicad.drafts import drafts
-from kiassist_utils.kicad.editor import read_nets
+from kiassist_utils.kicad.editor import find_items, read_nets
 from kiassist_utils.kicad.session import KiCadError, windowless
 from kiassist_utils.kicad_parser.analyzer import LibraryAnalyzer
 from kiassist_utils.kicad_parser.pcb import PCBBoard
@@ -86,6 +86,15 @@ class TestSchematic:
         parts = {part.reference: part.value for part in Schematic.load(schematic).symbols}
         assert parts["R1"] == "10k" and parts["C1"] == "100nF"
 
+    def test_only_the_named_nets_may_change(self, project):
+        schematic = str(project / "kicad11.kicad_sch")
+        with pytest.raises(KiCadError, match=r"nets that are not in nets: C1\.2 from not connected to GND"):
+            drafts.make(schematic, CAPACITOR, ["+5V"])
+        assert drafts.make(schematic, CAPACITOR, ["+5V", "GND"]).to_dict()["only_nets"] == ["+5V", "GND"]
+        with pytest.raises(KiCadError, match=r"R1\."):
+            drafts.make(schematic, [{"action": "remove", "references": ["R1"]}], [])
+        assert drafts.make(schematic, [{"action": "edit_symbol", "reference": "R1", "value": "22k"}], [])
+
     def test_changes_that_need_each_other(self, project):
         draft = drafts.make(str(project / "kicad11.kicad_sch"), CAPACITOR)
         with pytest.raises(KiCadError, match="do not work without"):
@@ -145,6 +154,16 @@ class TestBoard:
         drafts.place(drafts.make(str(project / "kicad11.kicad_sch"), CAPACITOR).id)
         codes = {issue["code"] for issue in _call("pcb_run_drc", path=str(board))["data"]["issues"]}
         assert "missing_footprint" in codes
+
+
+class TestFinding:
+    def test_parts_and_nets(self, project):
+        with windowless(project / "kicad11.kicad_sch") as kicad:
+            _view, sheet, items, seen = find_items(kicad.get_schematic(), {"R1", "R99"}, set(), ["+5V", "nope"])
+            assert sheet == "/" and seen == {"R1", "+5V"} and len(items) > 1
+        with windowless(project / "kicad11.kicad_pcb") as kicad:
+            _view, sheet, items, seen = find_items(kicad.get_board(), {"R1"}, set(), ["gnd"])
+            assert sheet == "" and "R1" in seen and items
 
 
 class TestLibraries:

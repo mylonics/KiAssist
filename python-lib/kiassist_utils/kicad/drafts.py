@@ -15,18 +15,19 @@ import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Sequence, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 from .board_edits import SYNC, BoardEditor, sync_settings
 from .changeset import (
     ChangeSet, Item, Snapshot, apply_changes, compare, is_schematic, read_items, sheet_key, still_the_same, take_snapshot,
 )
 from .checks import Issue, new_and_fixed, run_checks
+from .circuit import reference_key, short_net_name
 from .design import (
     Design, Files, editor_of, find_design, format_version, read_current, read_open, replace_files, write_copy,
 )
 from .pictures import Picture, board_picture, sheet_pictures
-from .schematic_edits import EditError, PinNets, SchematicEditor, joined_nets, pin_nets, reference_key
+from .schematic_edits import EditError, PinNets, SchematicEditor, joined_nets, pin_nets
 from .session import KiCadError, connect, libraries_ready, open_document, windowless
 
 logger = logging.getLogger(__name__)
@@ -70,6 +71,8 @@ class Draft:
     #: What was asked for, to work it out again without some of it.
     path: str = ""
     edits: List[Dict[str, Any]] = field(default_factory=list, repr=False)
+    #: The nets that may change, as the assistant announced them.
+    only_nets: Optional[List[str]] = None
     #: Changes of the assistant's draft that the user does not want.
     left_out: List[str] = field(default_factory=list)
     state: str = "draft"  #: then ``"open"`` or ``"files"`` by where it was placed, or ``"undone"``
@@ -112,7 +115,7 @@ class Draft:
             "changes": self.sentences, "nets": _cut(nets), "warnings": self.warnings(), "check": self.check,
             "new_issues": _cut([issue.to_dict() for issue in self.new_issues]),
             "fixed_issues": _cut([str(issue) for issue in self.fixed_issues]),
-            "issue_count": self.issue_count, "left_out": self.left_out,
+            "issue_count": self.issue_count, "left_out": self.left_out, "only_nets": self.only_nets,
             "can_skip": len(self.edits) > 1 and not self.sync,
         }
         if pictures:
@@ -138,6 +141,32 @@ def _different(before: PinNets, after: PinNets) -> Dict[Tuple[str, str], Tuple[s
         # can change while the connection stays the same.  Still worth a line.
         if pin in after and _shown(old) != _shown(new) and not pin[0].startswith("#"):
             found[pin] = (old, new)
+    return found
+
+
+def _not_announced(before: PinNets, after: PinNets, nets: Sequence[str]) -> List[str]:
+    """Return the pins that change their net although it is not one of *nets*.
+
+    A new net that KiCad has to name itself is nobody's surprise.  When a net
+    only gets another name, one of the two is enough.
+    """
+    announced = {short_net_name(str(net)) for net in nets}
+    pins_of: Dict[str, List[Tuple[str, str]]] = {}
+    for pin, net in before.items():
+        pins_of.setdefault(net, []).append(pin)
+
+    def is_fine(old: str, new: str) -> bool:
+        was, now = _shown(old) != "not connected", _shown(new) != "not connected"
+        named_by_kicad = new.startswith("Net-(") and new not in pins_of
+        if was and now and new not in pins_of and all(after.get(pin, new) == new for pin in pins_of[old]):
+            return named_by_kicad or bool({short_net_name(old), short_net_name(new)} & announced)
+        return (not was or short_net_name(old) in announced) and (not now or named_by_kicad or short_net_name(new) in announced)
+
+    found = []
+    for pin in sorted({**before, **after}, key=lambda pin: (*reference_key(pin[0]), reference_key(pin[1]))):
+        old, new = before.get(pin, ""), after.get(pin, "")
+        if not pin[0].startswith("#") and _shown(old) != _shown(new) and not is_fine(old, new):
+            found.append(f"{pin[0]}.{pin[1]} from {_shown(old)} to {_shown(new)}")
     return found
 
 
@@ -223,10 +252,15 @@ class DraftStore:
     # ---------------------------------------------------------------- make
 
     @_plain_errors
-    def make(self, path: str, changes: Sequence[Dict[str, Any]]) -> Draft:
-        """Work out *changes* on a copy of the design at *path*."""
+    def make(self, path: str, changes: Sequence[Dict[str, Any]], nets: Optional[Sequence[str]] = None) -> Draft:
+        """Work out *changes* on a copy of the design at *path*.
+
+        With *nets* it is an error when a pin joins or leaves any other net.
+        """
         if isinstance(changes, (str, dict)) or not changes:
             raise EditError('changes must be a list, for example [{"action": "add_symbol", ...}].')
+        if isinstance(nets, str):
+            nets = [nets]
         design = find_design(path)
         sync = None
         if any(isinstance(change, dict) and change.get("action") == SYNC for change in changes):
@@ -242,7 +276,7 @@ class DraftStore:
             if sync:
                 source = read_current(design.partner())
                 write_copy(design.partner(), source, work)
-            draft = self._work_out(design, root, changes, sync)
+            draft = self._work_out(design, root, changes, sync, nets)
             draft.before, draft.source = before, source
             draft.path, draft.edits = str(path), [dict(change) for change in changes]
             draft.after = {name: (work / name).read_bytes() for name in before}
@@ -287,7 +321,9 @@ class DraftStore:
             root = write_copy(draft.design, draft.before, Path(folder).resolve())
             return self._draw(draft, root)
 
-    def _work_out(self, design: Design, root: Path, changes: Sequence[Dict[str, Any]], sync: Any) -> Draft:
+    def _work_out(
+        self, design: Design, root: Path, changes: Sequence[Dict[str, Any]], sync: Any, only_nets: Optional[Sequence[str]],
+    ) -> Draft:
         from kipy.proto.common.types import DocumentType
 
         first = root.with_suffix(".kicad_sch") if sync else root
@@ -329,6 +365,11 @@ class DraftStore:
             nets = _different(old_nets, new_nets)
             if not changed:
                 raise EditError("These changes leave the design as it is.")
+            if only_nets is not None and (surprises := _not_announced(old_nets, new_nets, only_nets)):
+                raise EditError(
+                    "This would also change pins on nets that are not in nets: " + "; ".join(_cut(surprises))
+                    + ". Correct the changes, or name those nets as well if that is what you want."
+                )
             if sync:
                 sentences = _describe_sync(changed, nets)
             elif not design.is_board:
@@ -343,7 +384,10 @@ class DraftStore:
                 )
                 for sheet in document.iter_sheets()
             } if not design.is_board else {}
-        return Draft("", design, sentences, notes, changed, nets, added, fixed, len(issues), sync, sheets)
+        return Draft(
+            "", design, sentences, notes, changed, nets, added, fixed, len(issues), sync, sheets,
+            only_nets=None if only_nets is None else [str(net) for net in only_nets],
+        )
 
     @staticmethod
     def _draw(draft: Draft, root: Path) -> List[Picture]:
@@ -413,6 +457,7 @@ class DraftStore:
 
     @staticmethod
     def _placed(draft: Draft, where: str, note: str) -> Dict[str, Any]:
+        note += f" What you read of {draft.design.root.name} before is outdated now."
         result: Dict[str, Any] = {"placed": True, "changes": draft.sentences, "where": where, "note": note}
         if draft.left_out:
             result["left_out"] = draft.left_out

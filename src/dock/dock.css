@@ -274,6 +274,30 @@ pre {
   color: inherit;
 }
 
+.name {
+  padding: 0;
+  border: 0;
+  border-bottom: 1px dotted currentcolor;
+  border-radius: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+}
+
+.name:hover:not(:disabled) {
+  background: var(--tint);
+}
+
+.question .edit {
+  margin-inline-start: 8px;
+  font-size: 12px;
+}
+
+.thoughts .text {
+  margin-top: 4px;
+  color: var(--muted);
+}
+
 /* Steps */
 
 .steps {
@@ -498,7 +522,99 @@ figcaption {
   text-decoration: underline;
 }
 
+.reason {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.field {
+  flex: 1 1 100%;
+  width: 100%;
+  padding: 5px 8px;
+  resize: vertical;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: inherit;
+  font: inherit;
+}
+
+.field::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+/* Questions and plans */
+
+.tabs {
+  display: flex;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.tabs button {
+  border-color: transparent;
+}
+
+.tabs button[aria-pressed='true'] {
+  border-color: var(--line);
+  background: var(--raised);
+  font-weight: 600;
+}
+
+.badge {
+  margin-inline-start: 5px;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: var(--tint);
+  color: var(--accent);
+}
+
+.chats button {
+  display: grid;
+  width: 100%;
+  padding: 9px 12px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.chats button[aria-current='true'] {
+  background: var(--tint);
+}
+
 /* Composer */
+
+.waiting {
+  display: grid;
+  gap: 6px;
+  max-height: 160px;
+  margin: 0 10px 8px;
+  overflow: auto;
+}
+
+.waiting li {
+  padding: 6px 10px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+}
+
+.waiting .quiet,
+.waiting button {
+  font-size: 12px;
+}
+
+.waiting .row {
+  justify-content: space-between;
+}
+
+.waiting p {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
 
 .notice {
   margin: 0 10px 8px;
@@ -520,6 +636,14 @@ figcaption {
 
 .composer:focus-within {
   border-color: var(--accent);
+}
+
+.composer .tools {
+  flex-wrap: wrap;
+}
+
+.composer .send {
+  margin-inline-start: auto;
 }
 
 .composer textarea {
@@ -550,7 +674,7 @@ figcaption {
 }
 
 .composer .model {
-  flex: 1;
+  flex: 1 1 60px;
   min-width: 0;
   overflow: hidden;
   color: var(--muted);
@@ -755,4 +879,9 @@ figcaption {
 
 .review footer button {
   padding: 7px 16px;
+}
+
+.review footer .reason {
+  flex: 1;
+  flex-wrap: nowrap;
 }

@@ -10,6 +10,15 @@ from .tool_catalog import LOAD_SKILL_NAME, LOAD_TOOLS_NAME
 
 #: What the model is told when the user said no.
 DECLINED = "The user declined this change. Do not try it again; ask what they would like instead."
+_DECLINED_BECAUSE = "The user declined this change and says: "
+
+
+def declined(reason: str) -> str:
+    """Return what the model is told when the user said no, and why."""
+    if not reason:
+        return DECLINED
+    return f"{_DECLINED_BECAUSE}{reason}\nMake a corrected draft that follows this. Ask only if it is unclear."
+
 
 _RUNNING: Dict[str, str] = {
     "web_search": "Searching the web",
@@ -120,6 +129,8 @@ def outcome(name: str, content: str, is_error: bool) -> str:
     """Return the result of a call in a few words."""
     if content == DECLINED:
         return "You declined"
+    if content.startswith(_DECLINED_BECAUSE):
+        return f"You declined: {content.removeprefix(_DECLINED_BECAUSE).splitlines()[0]}"
     try:
         answer = json.loads(content)
     except ValueError:

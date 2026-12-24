@@ -1269,7 +1269,7 @@ def kicad_status() -> Dict[str, Any]:
 
 
 @_tool
-def kicad_draft(path: str, changes: List[Dict[str, Any]]) -> Dict[str, Any]:
+def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[str]] = None) -> Dict[str, Any]:
     """Work out changes to a schematic or board on a copy, and check them.
 
     This is the only way to edit a design.  Nothing in the design changes until
@@ -1314,11 +1314,13 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]]) -> Dict[str, Any]:
     Args:
         path:    Absolute path of the project, the schematic or one of its sheets, or the board.
         changes: The changes, made in this order.
+        nets:    The nets whose connections you mean to change, for example ``["+3V3", "GND"]``, or ``[]`` for none.
+                 The draft fails when it would join or leave any other net, so always give it for a schematic.
     """
     if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pro", ".kicad_sch", ".kicad_pcb"})):
         return _err(err)
     try:
-        return _ok(drafts.make(path, changes).to_dict())
+        return _ok(drafts.make(path, changes, nets).to_dict())
     except KiCadError as exc:
         return _err(str(exc))
 
@@ -1354,16 +1356,19 @@ def kicad_undo(draft_id: str) -> Dict[str, Any]:
 
 
 @_tool
-def kicad_show(path: str, references: Optional[List[str]] = None, ids: Optional[List[str]] = None) -> Dict[str, Any]:
-    """Select parts in the open KiCad and move the view to them.
+def kicad_show(
+    path: str, references: Optional[List[str]] = None, ids: Optional[List[str]] = None, nets: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Select parts or nets in the open KiCad and move the view to them.
 
     Args:
         path:       Absolute path of the schematic or board.
         references: Parts to show, for example ``["R5", "U1"]``.
         ids:        Other items to show, for example from an ERC issue.
+        nets:       Nets to show, for example ``["+3V3"]``.
     """
     try:
-        return _ok(kicad_editor.show(path, references or (), ids or ()))
+        return _ok(kicad_editor.show(path, references or (), ids or (), nets or ()))
     except KiCadError as exc:
         return _err(str(exc))
 

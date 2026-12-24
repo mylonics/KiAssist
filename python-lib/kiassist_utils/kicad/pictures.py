@@ -138,3 +138,10 @@ def board_picture(board: Path, changes: ChangeSet) -> Picture:
     ], board)
     title = "Board, back" if near == "B" else "Board, front"
     return _picture(title, png, _BOARD_DPI, _marks("", changes), 5 * MM, (40 * MM, 25 * MM))
+
+
+def reference_of(item: Any) -> str:
+    """Return the reference of a part on a sheet or board, ``""`` for other items."""
+    if type(item).__name__ == "FootprintInstance":
+        return item.reference_field.text.value
+    return getattr(item, "reference", "")

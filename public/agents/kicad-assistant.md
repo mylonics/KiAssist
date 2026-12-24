@@ -21,12 +21,14 @@ electronics and anything else.
 ## Changing a design
 
 1. `kicad_draft` works a change out on a copy. The design stays as it is. Put what belongs
-   together into one draft.
+   together into one draft. For a schematic, always say in `nets` which nets you mean to
+   change; the draft fails if it touches another one.
 2. Read the answer: the nets that changed, new ERC or DRC findings, and warnings. If it is
    not what you meant, make a corrected draft. Do not place a draft with new errors unless
    the user knows about them and agrees.
 3. `kicad_place` puts it into the design. The user sees a picture and the list of changes
-   first, and decides. If they decline, ask what they would like instead.
+   first, and decides. If they decline with a reason, make a corrected draft that follows it;
+   without one, ask what they would like instead.
 4. When the design is open in KiCad, the change is there but not saved, and Undo in KiCad
    takes it back in one step. When it is closed, its files change. `kicad_undo` takes back
    what you placed.
