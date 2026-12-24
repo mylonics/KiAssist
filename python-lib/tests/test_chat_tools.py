@@ -58,6 +58,12 @@ def ran(api, monkeypatch) -> List[str]:  # noqa: F811
     return calls
 
 
+@pytest.fixture
+def elsewhere(tmp_path_factory) -> Path:
+    """A folder outside the project.  "/elsewhere" would not be a full path on Windows."""
+    return tmp_path_factory.mktemp("elsewhere")
+
+
 def _call(name: str, call_id: str = "c1", /, **arguments: Any) -> AIToolCall:
     return AIToolCall(call_id, name, arguments)
 
@@ -166,8 +172,8 @@ class TestApproval:
         _wait_done(api, stream)
         assert ran == ["symbol_lib_create_symbol"]
 
-    def test_change_outside_the_project_is_refused_without_asking(self, api, monkeypatch, ran):  # noqa: F811
-        model = _Scripted([_call("symbol_lib_create_symbol", path="/etc/a.kicad_sym", name="X")])
+    def test_change_outside_the_project_is_refused_without_asking(self, api, monkeypatch, ran, elsewhere):  # noqa: F811
+        model = _Scripted([_call("symbol_lib_create_symbol", path=str(elsewhere / "a.kicad_sym"), name="X")])
         _use(api, monkeypatch, model)
         _wait_done(api, api.start_stream_message("go")["stream_id"])
         assert ran == []
@@ -375,8 +381,8 @@ class TestPlacingDrafts:
         api.cancel_stream(stream)
         _wait_done(api, stream)
 
-    def test_design_outside_the_project_is_refused(self, api, monkeypatch, ran, draft):  # noqa: F811
-        draft.design.root = Path("/elsewhere/a.kicad_sch")
+    def test_design_outside_the_project_is_refused(self, api, monkeypatch, ran, draft, elsewhere):  # noqa: F811
+        draft.design.root = elsewhere / "a.kicad_sch"
         model = _Scripted([_call("kicad_place", draft_id="d1")])
         _use(api, monkeypatch, model)
         _wait_done(api, api.start_stream_message("go")["stream_id"])
