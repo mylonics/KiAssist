@@ -1077,6 +1077,74 @@ class TestReviewAndShow:
         assert opened.show_in_kicad(["R1"], board=False) == {"success": False, "error": "The schematic is not open."}
         assert asked == [".kicad_sch", ".kicad_pcb", ".kicad_sch"]
 
+    def test_parts_list(self, opened, tmp_path, monkeypatch):
+        from kiassist_utils.kicad.bom import bill_of_materials
+        from kiassist_utils.kicad.circuit import Circuit, Part
+
+        parts = [Part("R1", value="10k", lib_id="Device:R", fields={"LCSC": "C1"})]
+
+        def read(path, boards, prices=False, cancel=None, progress=None):
+            bom = bill_of_materials(Circuit(parts), boards)
+            bom.has_offers = prices
+            return bom
+
+        written = []
+        monkeypatch.setattr("kiassist_utils.design_api.read_bom", read)
+        monkeypatch.setattr("kiassist_utils.design_api.to_csv", lambda bom, style: written.append(bom.has_offers) or "10k\r\n")
+        assert opened.get_bom(5, True)["bom"]["lines"][0]["needed"] == 5
+        assert opened.save_bom(5) == {"success": True, "path": str(tmp_path / "board-parts.csv")}
+        assert (tmp_path / "board-parts.csv").read_bytes().endswith(b"10k\r\n")
+        parts.append(Part("R2", value="1k", lib_id="Device:R"))
+        assert opened.save_bom(5, "jlcpcb")["path"].endswith("board-parts-jlcpcb.csv")
+        assert written == [True, False]  # prices of an older design are not used
+
+    def test_order(self, opened, tmp_path, monkeypatch):
+        from kiassist_utils.kicad.fabrication import NotReady
+        from kiassist_utils.kicad.order_check import STANDARD_LIMITS, Gate, GateItem
+
+        gate = Gate("board", "", [GateItem("x", "blocker", "Not routed.")], [], STANDARD_LIMITS[2], "11.0.0", "")
+
+        def make(path, options):
+            raise NotReady(gate, gate.blockers)
+
+        monkeypatch.setattr("kiassist_utils.design_api.check_for_order", lambda path, bom: gate)
+        monkeypatch.setattr("kiassist_utils.design_api.make_package", make)
+        assert opened.check_order()["check"]["items"][0]["message"] == "Not routed."
+        refused = opened.make_order_files()
+        assert not refused["success"] and refused["check"]["items"][0]["id"] == "x"
+
+    def test_only_folders_of_the_project_are_opened(self, opened, tmp_path, monkeypatch):
+        started = []
+        monkeypatch.setattr("kiassist_utils.design_api.subprocess.Popen", started.append)
+        (tmp_path / "fabrication").mkdir()
+        assert opened.open_order_folder(str(tmp_path / "fabrication"))["success"]
+        assert not opened.open_order_folder(str(tmp_path.parent))["success"]
+        assert not opened.open_order_folder(str(tmp_path / "board.kicad_pcb"))["success"]
+        assert len(started) == 1 and started[0][-1] == str((tmp_path / "fabrication").resolve())
+
+    def test_one_job_at_a_time_and_it_can_be_stopped(self, opened, monkeypatch):
+        import threading
+
+        from kiassist_utils.cancellation import Cancelled, is_cancelled
+
+        started = threading.Event()
+
+        def slow(path):
+            started.set()
+            while not is_cancelled():
+                time.sleep(0.01)
+            raise Cancelled("Stopped by the user.")
+
+        monkeypatch.setattr("kiassist_utils.design_api.list_versions", slow)
+        answers = []
+        thread = threading.Thread(target=lambda: answers.append(opened.list_design_versions()))
+        thread.start()
+        assert started.wait(5)
+        assert "still working" in opened.check_order()["error"]
+        opened.cancel_design_job()
+        thread.join(5)
+        assert not answers[0]["success"] and answers[0]["cancelled"]
+
     def test_the_reviewer_stays_in_the_project(self, opened, tmp_path):
         schematic = str(tmp_path / "board.kicad_sch")
         sheet = str(tmp_path / "power.kicad_sch")

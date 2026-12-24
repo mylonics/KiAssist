@@ -1,0 +1,106 @@
+{
+  "name": "connector-esd",
+  "title": "Connector with ESD protection",
+  "description": "A pin header for a cable to another board or a sensor, with supply, ground, and a diode on each signal that keeps electrostatic discharge away from the chips.",
+  "parameters": [
+    {
+      "name": "signals",
+      "description": "Nets of the signals, in the order of the pins",
+      "type": "list",
+      "default": [
+        "SDA",
+        "SCL"
+      ]
+    }
+  ],
+  "ports": [
+    {
+      "name": "VCC",
+      "description": "Supply for the other side, on pin 1",
+      "net": "+3V3"
+    },
+    {
+      "name": "GND",
+      "description": "Ground, on the last pin",
+      "net": "GND"
+    }
+  ],
+  "calculation": [
+    {
+      "name": "n",
+      "formula": "count(signals)"
+    },
+    {
+      "stop_if": "n > 8",
+      "message": "This block takes up to 8 signals. Use an ESD array for more."
+    },
+    {
+      "stop_if": "VCC == GND",
+      "message": "VCC and GND need different nets."
+    }
+  ],
+  "changes": [
+    {
+      "action": "add_block",
+      "parts": [
+        {
+          "name": "j",
+          "lib_id": "Connector_Generic:Conn_01x{pad(n + 2, 2)}",
+          "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x{pad(n + 2, 2)}_P2.54mm_Vertical"
+        },
+        {
+          "repeat": "n",
+          "items": [
+            {
+              "name": "d{i}",
+              "lib_id": "Diode:ESD9B5.0ST5G"
+            }
+          ]
+        }
+      ],
+      "connections": [
+        {
+          "net": "{VCC}",
+          "pins": [
+            "j.1"
+          ]
+        },
+        {
+          "repeat": "n",
+          "items": [
+            {
+              "net": "{item(signals, i)}",
+              "pins": [
+                "j.{i + 1}",
+                "d{i}.1"
+              ]
+            }
+          ]
+        },
+        {
+          "net": "{GND}",
+          "pins": [
+            "j.{n + 2}",
+            {
+              "repeat": "n",
+              "items": [
+                "d{i}.2"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": [
+    "The diodes are for signals of up to 5 V. Each adds about 15 pF, which is fine for I²C, UART and buttons but too much for USB data lines.",
+    "Place the diodes next to the connector, with a short way to ground, so that a discharge gets there before the chips."
+  ],
+  "sources": [
+    {
+      "title": "onsemi ESD9B datasheet",
+      "page": "1 and 2",
+      "url": "https://www.onsemi.com/pdf/datasheet/esd9b-d.pdf"
+    }
+  ]
+}

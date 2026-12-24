@@ -14,7 +14,7 @@ from typing import Any, Dict, List
 import pytest
 
 from kiassist_utils.kicad.cli import MIN_API_VERSION, find_kicad_cli, run_kicad_cli
-from kiassist_utils.kicad.drafts import drafts
+from kiassist_utils.kicad.drafts import DraftStore, drafts
 from kiassist_utils.kicad.editor import find_items, read_nets
 from kiassist_utils.kicad.requirements_check import Requirement, Requirements
 from kiassist_utils.kicad.session import KiCadError, windowless
@@ -95,6 +95,19 @@ class TestSchematic:
         parts = {part.reference: part.value for part in Schematic.load(schematic).symbols}
         assert parts["R1"] == "10k" and parts["C1"] == "100nF"
 
+    def test_undo_after_a_restart(self, project):
+        schematic, before = project / "kicad11.kicad_sch", _content(project)
+        draft = drafts.make(str(schematic), [{"action": "edit_symbol", "reference": "R1", "value": "22k"}, *CAPACITOR])
+        drafts.place(draft.id)
+        later = DraftStore()
+        found = later.get(draft.id)
+        assert found.to_dict(pictures=True) == draft.to_dict(pictures=True)
+        assert [item.content for item in found.changes.created] == [item.content for item in draft.changes.created]
+        assert later.before_pictures(draft.id)[0].title == draft.pictures[0].title
+        later.undo(draft.id)
+        assert _content(project) == before
+        assert DraftStore().get(draft.id).state == "undone"
+
     def test_comments_say_what_they_are_about(self, project):
         draft = drafts.make(str(project / "kicad11.kicad_sch"), CAPACITOR)
         [picture] = draft.to_dict(pictures=True)["pictures"]
@@ -154,6 +167,16 @@ class TestSchematic:
         ]
         found = drafts.make(str(project / "kicad11.kicad_sch"), same_place).to_dict()["hard_to_read"]
         assert any(line.startswith("Symbols overlap") for line in found)
+
+    def test_a_ready_circuit(self, project):
+        path = str(project / "kicad11.kicad_sch")
+        answer = _call("block_draft", path=path, name="rc-low-pass", parameters={"cutoff": "2kHz"}, ports={"IN": "RAW"})
+        assert answer["status"] == "ok", answer
+        draft = answer["data"]
+        assert set(draft["only_nets"]) == {"RAW", "OUT", "GND"} and draft["hard_to_read"] == []
+        assert any("Calculated" in line for line in draft["about"])
+        drafts.place(draft["draft_id"])
+        assert '"RAW"' in (project / "kicad11.kicad_sch").read_text()
 
     def test_a_power_symbol_is_removed_by_what_erc_calls_it(self, project):
         path = str(project / "kicad11.kicad_sch")

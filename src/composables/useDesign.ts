@@ -1,21 +1,40 @@
 /**
- * What the design view shows of the open project: its check and requirements.
+ * What the design view shows: checks, parts, orders and versions of
+ * the open project.  Shared by its tabs, so that changing tabs loses nothing.
  */
 import { reactive, ref, shallowRef } from 'vue';
-import type { ApiResult, BackendApi, BackendEvent, DesignReview } from '../types/backend';
+import type {
+  ApiResult, BackendApi, BackendEvent, Bom, Comparison, DesignReview, DesignVersion, OrderCheck, OrderPackage,
+} from '../types/backend';
 import { onEvent } from '../shared/backend';
 import { getApi, normalizeError } from './useApi';
 
-export type DesignTab = 'check';
+export type DesignTab = 'check' | 'parts' | 'order' | 'versions';
 
 const isOpen = ref(false);
 const tab = ref<DesignTab>('check');
+/** Something that takes a while is running; only one thing at a time. */
+const busy = ref(false);
+/** What it is doing. */
+const stage = ref('');
 const error = ref('');
 /** The design changed after this was made. */
-const outdated = reactive({ check: false });
+const outdated = reactive({ check: false, parts: false, order: false });
 
 const review = shallowRef<DesignReview | null>(null);
 const requirements = shallowRef<{ id: string; text: string }[]>([]);
+
+const boards = ref(5);
+const bom = shallowRef<Bom | null>(null);
+const savedAs = ref('');
+
+const orderCheck = shallowRef<OrderCheck | null>(null);
+/** Why the user accepts what stands in the way, by its id. */
+const accepted = ref<Record<string, string>>({});
+const orderFiles = shallowRef<OrderPackage | null>(null);
+
+const versions = shallowRef<DesignVersion[] | null>(null);
+const comparison = shallowRef<Comparison | null>(null);
 
 async function attempt<T extends ApiResult>(work: (api: BackendApi) => Promise<T>): Promise<T | null> {
   const api = getApi();
@@ -31,6 +50,17 @@ async function attempt<T extends ApiResult>(work: (api: BackendApi) => Promise<T
   }
 }
 
+async function job<T extends ApiResult>(work: (api: BackendApi) => Promise<T>): Promise<T | null> {
+  if (busy.value) return null;
+  busy.value = true;
+  try {
+    return await attempt(work);
+  } finally {
+    busy.value = false;
+    stage.value = '';
+  }
+}
+
 async function loadCheck() {
   const found = await attempt(api => api.get_review());
   if (found?.review) {
@@ -41,8 +71,15 @@ async function loadCheck() {
 }
 
 function forget() {
+  bom.value = null;
+  savedAs.value = '';
+  orderCheck.value = null;
+  accepted.value = {};
+  orderFiles.value = null;
+  versions.value = null;
+  comparison.value = null;
   error.value = '';
-  outdated.check = false;
+  Object.assign(outdated, { check: false, parts: false, order: false });
 }
 
 async function open(at?: DesignTab) {
@@ -65,17 +102,66 @@ function handleEvent(event: BackendEvent) {
       review.value = event.review;
       outdated.check = false;
       break;
+    case 'job':
+      stage.value = event.stage;
+      break;
     case 'draft': // was placed or taken back
+      Object.assign(outdated, { parts: true, order: true });
       if (isOpen.value) void loadCheck();
       break;
   }
 }
 onEvent(handleEvent);
 
+async function loadBom(prices: boolean) {
+  const found = await job(api => api.get_bom(boards.value, prices));
+  if (!found?.bom) return;
+  bom.value = found.bom;
+  savedAs.value = '';
+  outdated.parts = false;
+}
+
+async function saveBom(style: 'general' | 'jlcpcb') {
+  const saved = await job(api => api.save_bom(boards.value, style));
+  if (saved?.path) savedAs.value = saved.path;
+}
+
+function showCheck(check: OrderCheck) {
+  orderCheck.value = check;
+  outdated.order = false;
+  // An id changes with what was found, so a reason never covers something new.
+  const ids = new Set(check.items.map(item => item.id));
+  accepted.value = Object.fromEntries(Object.entries(accepted.value).filter(([id]) => ids.has(id)));
+}
+
+async function checkOrder() {
+  const found = await job(api => api.check_order());
+  if (found?.check) showCheck(found.check);
+}
+
+async function makeOrder(options: { jlcpcb: boolean; drawing: boolean; step: boolean }) {
+  orderFiles.value = null;
+  const made = await job(api => api.make_order_files(accepted.value, options.jlcpcb, options.drawing, options.step));
+  if (made?.check) showCheck(made.check);
+  if (made?.package) orderFiles.value = made.package;
+}
+
+async function loadVersions() {
+  versions.value = (await job(api => api.list_design_versions()))?.versions ?? [];
+}
+
+async function compareWith(version: string) {
+  const found = await job(api => api.compare_design(version, true));
+  if (found?.comparison) comparison.value = found.comparison;
+}
+
 export function useDesign() {
   return {
-    isOpen, tab, error, outdated, review, requirements, open, loadCheck,
+    isOpen, tab, busy, stage, error, outdated, review, requirements, boards, bom,
+    savedAs, orderCheck, accepted, orderFiles, versions, comparison,
+    open, loadCheck, loadBom, saveBom, checkOrder, makeOrder, loadVersions, compareWith,
     close: () => { isOpen.value = false; },
+    stop: () => attempt(api => api.cancel_design_job()),
     startCheck: (withModel: boolean) => attempt(api => api.start_review(withModel)),
     stopCheck: () => attempt(api => api.cancel_review()),
     dismiss: (id: string, reason: string) => attempt(api => api.dismiss_finding(id, reason)),
@@ -83,6 +169,7 @@ export function useDesign() {
     show: (references: string[], nets: string[] = [], ids: string[] = [], board: boolean | null = null) => (
       attempt(api => api.show_in_kicad(references, nets, ids, board))
     ),
+    openFolder: (folder: string) => attempt(api => api.open_order_folder(folder)),
     async removeRequirement(id: string) {
       await attempt(api => api.remove_requirement(id));
       await loadCheck();

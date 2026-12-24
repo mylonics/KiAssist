@@ -1,0 +1,147 @@
+{
+  "name": "usb-c-sink",
+  "title": "USB-C connector as a 5 V input",
+  "description": "A USB-C connector that takes 5 V from any charger or computer, with the two CC resistors that tell the source to switch on. Without data lines.",
+  "parameters": [
+    {
+      "name": "capacitance",
+      "description": "Capacitor on the 5 V input",
+      "unit": "F",
+      "default": "4.7uF",
+      "min": "1uF",
+      "max": "10uF"
+    },
+    {
+      "name": "power_flags",
+      "description": "Where to put PWR_FLAG, which tells KiCad's ERC that power comes in here. A net may have only one source, so leave it out when ERC says that two power outputs are connected.",
+      "choices": [
+        "both",
+        "supply",
+        "none"
+      ],
+      "default": "both"
+    }
+  ],
+  "ports": [
+    {
+      "name": "VBUS",
+      "description": "The 5 V from the cable",
+      "net": "VBUS"
+    },
+    {
+      "name": "GND",
+      "description": "Ground",
+      "net": "GND"
+    }
+  ],
+  "changes": [
+    {
+      "action": "add_block",
+      "parts": [
+        {
+          "name": "j",
+          "lib_id": "Connector:USB_C_Receptacle_PowerOnly_6P",
+          "value": "USB-C",
+          "footprint": "Connector_USB:USB_C_Receptacle_GCT_USB4125-xx-x_6P_TopMnt_Horizontal"
+        },
+        {
+          "name": "r1",
+          "lib_id": "Device:R",
+          "value": "5.1k",
+          "footprint": "Resistor_SMD:R_0603_1608Metric"
+        },
+        {
+          "name": "r2",
+          "lib_id": "Device:R",
+          "value": "5.1k",
+          "footprint": "Resistor_SMD:R_0603_1608Metric"
+        },
+        {
+          "name": "c",
+          "lib_id": "Device:C",
+          "value": "{capacitance}",
+          "footprint": "Capacitor_SMD:C_0805_2012Metric"
+        },
+        {
+          "when": "power_flags != 'none'",
+          "items": [
+            {
+              "name": "flag",
+              "lib_id": "power:PWR_FLAG"
+            }
+          ]
+        },
+        {
+          "when": "power_flags == 'both'",
+          "items": [
+            {
+              "name": "flag_gnd",
+              "lib_id": "power:PWR_FLAG"
+            }
+          ]
+        }
+      ],
+      "connections": [
+        {
+          "net": "{VBUS}",
+          "pins": [
+            "j.VBUS",
+            "c.1",
+            {
+              "when": "power_flags != 'none'",
+              "items": [
+                "flag.1"
+              ]
+            }
+          ]
+        },
+        {
+          "pins": [
+            "j.CC1",
+            "r1.1"
+          ]
+        },
+        {
+          "pins": [
+            "j.CC2",
+            "r2.1"
+          ]
+        },
+        {
+          "net": "{GND}",
+          "pins": [
+            "j.GND",
+            "j.SHIELD",
+            "r1.2",
+            "r2.2",
+            "c.2",
+            {
+              "when": "power_flags == 'both'",
+              "items": [
+                "flag_gnd.1"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": [
+    "Each CC pin needs its own resistor of 5.1 kΩ and 1 %. With a shared one, some cables give no power.",
+    "Every source gives 5 V and 500 mA. Draw more only after measuring on the CC pins what the source offers.",
+    "All capacitors on {VBUS} together may have at most 10 µF, or switch the rest on slowly.",
+    "Consider a TVS diode on {VBUS}: long cables can make more than 5 V for a moment."
+  ],
+  "sources": [
+    {
+      "title": "STMicroelectronics AN5225",
+      "page": "10",
+      "url": "https://www.st.com/resource/en/application_note/an5225-usb-typec-and-power-delivery-technology-stmicroelectronics.pdf"
+    },
+    {
+      "title": "Texas Instruments TUSB422 datasheet",
+      "page": "7",
+      "url": "https://www.ti.com/lit/ds/symlink/tusb422.pdf"
+    }
+  ]
+}

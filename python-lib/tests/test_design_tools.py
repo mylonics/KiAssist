@@ -9,8 +9,11 @@ from typing import Any, Dict
 import pytest
 
 from kiassist_utils import mcp_server
+from kiassist_utils.kicad.bom import bill_of_materials
 from kiassist_utils.kicad.circuit import Circuit, Part, Pin
+from kiassist_utils.kicad.fabrication import NotReady
 from kiassist_utils.kicad.findings import Dismissals
+from kiassist_utils.kicad.order_check import STANDARD_LIMITS, Gate, GateItem
 from kiassist_utils.mcp_server import in_process_call
 from kiassist_utils.tool_policy import Access, review
 from kiassist_utils.tool_texts import outcome
@@ -79,3 +82,37 @@ def test_calculate():
 def test_datasheet_errors_say_what_to_do(schematic):
     message = call("datasheet_read", source="", project_path=schematic)["message"]
     assert "a web address" in message
+
+
+class TestOrder:
+    def test_what_is_in_the_way_is_for_the_user_to_accept(self, schematic):
+        plain = review("order_files", {"path": schematic})
+        assert not plain.always_ask and plain.summary == "Make the files to order the board"
+        despite = review("order_files", {"path": schematic, "accepted": {"unrouted-1": "They are test points"}})
+        assert despite.access is Access.WRITE and despite.always_ask
+        assert despite.summary.endswith("although unrouted-1: They are test points")
+
+    def test_the_parts(self, schematic, monkeypatch):
+        monkeypatch.setattr(mcp_server, "read_bom", lambda path, boards, prices: bill_of_materials(CIRCUIT, boards))
+        data = call("design_bom", path=schematic, boards=5)["data"]
+        assert data["lines"][0]["needed"] == 5 and outcome("design_bom", json.dumps({"data": data}), False) == "2 parts"
+
+    def test_a_blocker(self, schematic, monkeypatch):
+        gate = Gate(
+            "board", "", [GateItem("unrouted-1", "blocker", "5 connections are not routed.")], [], STANDARD_LIMITS[2],
+            "11.0.0", "",
+        )
+
+        def refuse(path, options):
+            assert options.accepted == {}
+            raise NotReady(gate, gate.blockers)
+
+        monkeypatch.setattr(mcp_server, "check_for_order", lambda path, bom: gate)
+        monkeypatch.setattr(mcp_server, "make_package", refuse)
+        data = call("order_check", path=schematic)["data"]
+        assert not data["ready"] and data["items"][0]["id"] == "unrouted-1"
+        assert "not routed" in call("order_files", path=schematic)["message"]
+
+    def test_only_kicad_files(self, tmp_path):
+        for tool in ("design_bom", "order_check", "order_files", "design_compare"):
+            assert call(tool, path=str(tmp_path / "notes.txt"))["status"] == "error"

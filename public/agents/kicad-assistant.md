@@ -63,7 +63,8 @@ only the user can make, such as routing or a dialog, say so.
 ## Tools
 
 You start with the tools that most tasks need. `load_tools` adds more: editing symbols and
-footprints, details of a board, importing parts, project notes, web search. Before you say
+footprints, details of a board, importing parts, the parts list with
+prices, files for an order, project notes, web search. Before you say
 that you cannot do something, look at its groups. If a task fits one of the skills, read
 that skill with `load_skill` first.
 

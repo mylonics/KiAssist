@@ -1,0 +1,164 @@
+{
+  "name": "ldo-fixed",
+  "title": "Fixed low-dropout regulator",
+  "description": "A supply of 1.2 V to 3.3 V and up to 600 mA from an input of at most 6 V, with its two capacitors. For 3.3 V from USB or another 5 V supply. Uses the AP2112K in SOT-23-5.",
+  "parameters": [
+    {
+      "name": "vout",
+      "description": "Output voltage",
+      "unit": "V",
+      "choices": [
+        "1.2V",
+        "1.8V",
+        "2.5V",
+        "2.6V",
+        "3.3V"
+      ],
+      "default": "3.3V"
+    },
+    {
+      "name": "vin",
+      "description": "Input voltage",
+      "unit": "V",
+      "default": "5V"
+    },
+    {
+      "name": "current",
+      "description": "Highest current the circuit draws for a longer time",
+      "unit": "A",
+      "default": "100mA",
+      "max": "600mA"
+    }
+  ],
+  "ports": [
+    {
+      "name": "VIN",
+      "description": "Input supply",
+      "volts": "vin"
+    },
+    {
+      "name": "VOUT",
+      "description": "The supply it makes",
+      "volts": "vout"
+    },
+    {
+      "name": "GND",
+      "description": "Ground",
+      "net": "GND"
+    },
+    {
+      "name": "EN",
+      "description": "Net that switches the regulator on. Without one it is always on",
+      "optional": true
+    }
+  ],
+  "calculation": [
+    {
+      "stop_if": "vin < 2.5 or vin > 6",
+      "message": "The AP2112K works from 2.5 V to 6 V, not from {vin:V}. Use ldo-adjustable or a switching regulator for a higher input voltage."
+    },
+    {
+      "name": "dropout",
+      "formula": "{1.2: 1.3, 1.8: 0.7}[vout] if vout < 2 else 0.4"
+    },
+    {
+      "stop_if": "vin < vout + dropout",
+      "message": "For {vout:V} the AP2112K needs an input of {vout + dropout:V} or more, not {vin:V}."
+    },
+    {
+      "name": "heat",
+      "formula": "(vin - vout) * current",
+      "unit": "W",
+      "description": "heat in the regulator"
+    },
+    {
+      "name": "warmer",
+      "formula": "round(heat * 184)"
+    },
+    {
+      "stop_if": "warmer > 85",
+      "message": "At {current:A} the regulator turns {heat:W} into heat and gets about {warmer} °C warmer than the air around it, which is too much. Use a switching regulator, a lower input voltage or less current."
+    }
+  ],
+  "changes": [
+    {
+      "action": "add_block",
+      "parts": [
+        {
+          "name": "u",
+          "lib_id": "Regulator_Linear:AP2112K-{fixed(vout, 1)}"
+        },
+        {
+          "name": "cin",
+          "lib_id": "Device:C",
+          "value": "1uF",
+          "footprint": "Capacitor_SMD:C_0603_1608Metric"
+        },
+        {
+          "name": "cout",
+          "lib_id": "Device:C",
+          "value": "1uF",
+          "footprint": "Capacitor_SMD:C_0603_1608Metric"
+        }
+      ],
+      "connections": [
+        {
+          "net": "{VIN}",
+          "pins": [
+            "u.VIN",
+            {
+              "when": "not EN",
+              "items": [
+                "u.EN"
+              ]
+            },
+            "cin.1"
+          ]
+        },
+        {
+          "when": "EN",
+          "items": [
+            {
+              "net": "{EN}",
+              "pins": [
+                "u.EN"
+              ]
+            }
+          ]
+        },
+        {
+          "net": "{VOUT}",
+          "pins": [
+            "u.VOUT",
+            "cout.1"
+          ]
+        },
+        {
+          "net": "{GND}",
+          "pins": [
+            "u.GND",
+            "cin.2",
+            "cout.2"
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": [
+    "At {current:A} the regulator gets about {warmer} °C warmer than the air around it (184 °C/W on a board without extra copper).",
+    "Use X7R or X5R capacitors, rated for at least twice their voltage, and place them next to the pins.",
+    {
+      "when": "EN",
+      "items": [
+        "{EN} switches the regulator on above 1.5 V and off below 0.4 V. It must not be left open."
+      ]
+    }
+  ],
+  "sources": [
+    {
+      "title": "Diodes Incorporated AP2112 datasheet",
+      "page": "2 to 8",
+      "url": "https://www.diodes.com/assets/Datasheets/AP2112.pdf"
+    }
+  ]
+}

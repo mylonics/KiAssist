@@ -17,6 +17,10 @@ Everything that talks to KiCad itself lives in this package:
   :mod:`~kiassist_utils.kicad.findings` holds what a design review found.
 * :mod:`~kiassist_utils.kicad.power_tree` follows the supplies and lists pinouts,
   :mod:`~kiassist_utils.kicad.calculator` has the usual formulas.
+* :mod:`~kiassist_utils.kicad.bom` lists the parts to buy,
+  :mod:`~kiassist_utils.kicad.order_check` says whether a board can be ordered and
+  :mod:`~kiassist_utils.kicad.fabrication` makes the files for it.
+* :mod:`~kiassist_utils.kicad.versions` says what changed since an earlier version.
 * :mod:`~kiassist_utils.kicad.changeset` compares designs and applies changes.
 * :mod:`~kiassist_utils.kicad.checks` runs ERC and DRC.
 * :mod:`~kiassist_utils.kicad.pictures` draws a design with its changes marked.

@@ -1,0 +1,119 @@
+{
+  "name": "decoupling",
+  "title": "Decoupling capacitors",
+  "description": "A row of capacitors for the supply pins of a chip, one for each pin, and a larger one for all of them.",
+  "parameters": [
+    {
+      "name": "count",
+      "description": "Number of supply pins, each with a capacitor",
+      "type": "integer",
+      "default": 4,
+      "min": 1,
+      "max": 12
+    },
+    {
+      "name": "capacitance",
+      "description": "Capacitor for each pin",
+      "unit": "F",
+      "default": "100nF"
+    },
+    {
+      "name": "bulk",
+      "description": "The larger capacitor",
+      "unit": "F",
+      "default": "10uF",
+      "optional": true
+    },
+    {
+      "name": "size",
+      "description": "Size of the small capacitors",
+      "choices": [
+        "0402",
+        "0603"
+      ],
+      "default": "0402"
+    }
+  ],
+  "ports": [
+    {
+      "name": "VCC",
+      "description": "Supply of the chip",
+      "net": "+3V3"
+    },
+    {
+      "name": "GND",
+      "description": "Ground",
+      "net": "GND"
+    }
+  ],
+  "changes": [
+    {
+      "action": "add_block",
+      "parts": [
+        {
+          "repeat": "count",
+          "items": [
+            {
+              "name": "c{i}",
+              "lib_id": "Device:C",
+              "value": "{capacitance}",
+              "footprint": "Capacitor_SMD:{'C_0402_1005Metric' if size == '0402' else 'C_0603_1608Metric'}"
+            }
+          ]
+        },
+        {
+          "when": "bulk",
+          "items": [
+            {
+              "name": "bulk",
+              "lib_id": "Device:C",
+              "value": "{bulk}",
+              "footprint": "Capacitor_SMD:C_0805_2012Metric"
+            }
+          ]
+        }
+      ],
+      "connections": [
+        {
+          "net": "{VCC}",
+          "pins": [
+            {
+              "repeat": "count",
+              "items": [
+                "c{i}.1"
+              ]
+            },
+            {
+              "when": "bulk",
+              "items": [
+                "bulk.1"
+              ]
+            }
+          ]
+        },
+        {
+          "net": "{GND}",
+          "pins": [
+            {
+              "repeat": "count",
+              "items": [
+                "c{i}.2"
+              ]
+            },
+            {
+              "when": "bulk",
+              "items": [
+                "bulk.2"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": [
+    "The datasheet of the chip comes first: some pins need another value.",
+    "On the board, place one small capacitor next to each supply pin, with a short way to ground.",
+    "Ceramic capacitors lose capacitance with voltage. Choose them rated for at least twice the supply."
+  ]
+}

@@ -61,6 +61,11 @@ class ToolGroup:
 
 
 GROUPS: Dict[str, ToolGroup] = {
+    "blocks": ToolGroup(
+        "ready circuits with their values worked out, such as regulators, USB-C, crystal, pull-ups, protection, "
+        "filters: list, draft, and keep circuits of the user for the next time",
+        ("block_list", "block_draft", "block_save"),
+    ),
     "schematic_details": ToolGroup(
         "list all symbols of a sheet, find pins by name, supply pins, quick checks without KiCad",
         ("schematic_list_symbols", "schematic_find_pins", "schematic_get_power_pins",
@@ -70,6 +75,11 @@ GROUPS: Dict[str, ToolGroup] = {
         "layers, nets, all parts, tracks and vias of a board",
         ("pcb_get_layer_stackup", "pcb_list_nets", "pcb_list_footprints", "pcb_list_tracks",
          "pcb_list_vias"),
+    ),
+    "order": ToolGroup(
+        "the parts to buy with price and stock, check a board before it is ordered, make the files for the "
+        "order, what changed since an earlier version",
+        ("design_bom", "order_check", "order_files", "design_compare"),
     ),
     "symbol_library": ToolGroup(
         "read, create and change symbols in .kicad_sym libraries",

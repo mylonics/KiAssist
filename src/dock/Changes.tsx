@@ -46,6 +46,7 @@ export function DraftDetails({ draft }: { draft: DraftSummary }) {
   return (
     <>
       {draft.warnings.map(warning => <p key={warning} className="warning">{warning}</p>)}
+      <DraftLines title="How it was worked out" lines={draft.about} open />
       <DraftLines title="Hard to read" lines={draft.hard_to_read} />
       {draft.new_issues.length > 0 ? (
         <details className="more" open>
@@ -166,7 +167,7 @@ export function Placed({ draftId }: { draftId: string }) {
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     let current = true;
-    // Drafts live as long as the app; an old chat has none.
+    // Only the latest drafts are kept; an old chat may have none.
     const load = () => backend.get_draft(draftId).then(result => { if (current) setDraft(result.draft ?? null); }, () => {});
     void load();
     const stop = onEvent((event) => {

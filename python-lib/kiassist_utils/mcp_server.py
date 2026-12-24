@@ -35,20 +35,24 @@ from mcp.types import ToolAnnotations
 
 logger = logging.getLogger(__name__)
 
-from . import datasheets
+from . import blocks, datasheets
 from .exceptions import PathValidationError
 from .kicad import editor as kicad_editor
+from .kicad.bom import read_bom
 from .kicad.calculator import calculate as run_calculation
 from .kicad.circuit import read_circuit
 from .kicad.design import current_board, current_file, find_design
 from .kicad.drafts import drafts
+from .kicad.fabrication import PackageOptions, make_package
 from .kicad.findings import Dismissals
 from .kicad.libraries import check_library
+from .kicad.order_check import check_for_order
 from .kicad.pictures import design_picture
 from .kicad.png import data_url
 from .kicad.requirements_check import Requirement, Requirements, check_requirements
 from .kicad.rules import check_circuit
 from .kicad.session import KiCadError, running_editors
+from .kicad.versions import compare
 from .kicad_parser.footprint import NEW_FOOTPRINT_FORMAT, Footprint
 from .kicad_parser.library import LibraryDiscovery
 from .kicad_parser.models import Position
@@ -1351,6 +1355,83 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
 
 
 @_tool
+def block_list(name: str = "", project_path: str = "", whole: bool = False) -> Dict[str, Any]:
+    """List circuits that are ready to be drafted, with their values worked out: regulators, USB-C, crystal and more.
+
+    Look here before you draw a usual circuit part by part.  With a name, it
+    returns the parameters and ports of that block.
+
+    Args:
+        name:         A block from the list.
+        project_path: Absolute path of the project, for blocks of its own.
+        whole:        Return the block as it is written, as an example for ``block_save``.
+    """
+    folder = Path(project_path) if project_path else None
+    if folder and folder.is_file():
+        folder = folder.parent
+    try:
+        if name:
+            return _ok(blocks.written(name, folder) if whole else blocks.get(name, folder).to_dict())
+        return _ok([
+            {"name": block.name, "title": block.title, "description": block.description, "origin": block.origin}
+            for block in blocks.list_blocks(folder)
+        ])
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def block_draft(
+    path: str, name: str, parameters: Optional[Dict[str, Any]] = None, ports: Optional[Dict[str, str]] = None,
+    near: str = "", sheet: str = "",
+) -> Dict[str, Any]:
+    """Draft a ready circuit from ``block_list``.  The answer is that of ``kicad_draft``, and it is placed the same way.
+
+    ``about`` says which values were assumed or calculated.  Tell the user
+    about those that matter, and give parameters for what you know.
+
+    Args:
+        path:       Absolute path of the project, the schematic or one of its sheets.
+        name:       The block.
+        parameters: Values by name, for example ``{"vout": "3.3V", "current": "150mA"}``.
+        ports:      Nets of the design by port, for example ``{"VIN": "+5V"}``.
+        near:       Reference of a part to put it next to.  Without, it goes where there is room.
+        sheet:      The sheet, when the schematic has several.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
+        return _err(err)
+    try:
+        changes, about = blocks.expand(
+            name, parameters, ports, near=near, sheet=sheet or None, project_dir=find_design(path).folder,
+        )
+        return _ok(drafts.make(path, changes, blocks.nets_of(changes), about).to_dict())
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def block_save(block: Dict[str, Any], project_path: str = "", overwrite: bool = False) -> Dict[str, Any]:
+    """Keep a circuit as a block, so that it can be drafted again with other values.
+
+    Read a similar one with ``block_list`` and ``whole`` first and follow its
+    form.  The block is worked out once with its defaults, and refused if that
+    fails.  Give its sources, and draft it once to see that it is right.
+
+    Args:
+        block:        The block: name, title, description, parameters, ports, calculation, changes, notes, sources.
+        project_path: Absolute path of the project, to keep it there.  Without, it is there for all projects.
+        overwrite:    Replace a block of the same name.
+    """
+    folder = Path(project_path) if project_path else None
+    if folder and folder.is_file():
+        folder = folder.parent
+    try:
+        return _ok({"file": str(blocks.save_block(block, folder, overwrite=overwrite))})
+    except (KiCadError, OSError) as exc:
+        return _err(str(exc))
+
+
+@_tool
 def kicad_place(draft_id: str) -> Dict[str, Any]:
     """Put a draft into the design.
 
@@ -2211,6 +2292,95 @@ def project_requirement(
     except KiCadError as exc:
         return _err(str(exc))
     return _ok({"changed": {"id": done.id, **done.to_dict()} if done else None, "requirements": found})
+
+
+# ===========================================================================
+# Parts, orders and versions
+# ===========================================================================
+
+
+@_tool
+def design_bom(path: str, boards: int = 1, prices: bool = False) -> Dict[str, Any]:
+    """List the parts to buy for a design, grouped by value, footprint and part number.
+
+    ``missing`` says what is not known, such as parts without a part number.
+    ``suggestions`` are parts that would fit a line without one.  Never enter
+    one into the design on your own: show them and let the user choose.
+
+    Args:
+        path:   Absolute path of the project, schematic or board.
+        boards: How many boards the parts are for.
+        prices: Ask JLCPCB for price and stock.  Only part numbers are sent, or a value and size such as
+                "100nF 0402".  This takes some seconds for each part.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
+        return _err(err)
+    try:
+        return _ok(read_bom(path, boards, prices=prices).to_dict())
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def order_check(path: str, boards: int = 0) -> Dict[str, Any]:
+    """Check whether a board can be ordered: ERC, DRC, open connections, outline, limits of the board maker, parts.
+
+    Each item is a ``blocker``, a ``warning`` or ``ok``, with its evidence.
+    Tell the user what is in ``not_checked``.  Nothing is changed.  Solve
+    blockers in the design where you can.
+
+    Args:
+        path:   Absolute path of the project, schematic or board.
+        boards: How many boards to buy parts for.  With 0, prices and stock are not looked up.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
+        return _err(err)
+    try:
+        bom = read_bom(path, boards, prices=True) if boards else None
+        return _ok(check_for_order(path, bom=bom).to_dict())
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def order_files(path: str, jlcpcb: bool = False, accepted: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """Make the files to order a board: Gerber and drill files with a zip, positions, parts list, drawing, STEP.
+
+    They go into a new folder inside the project.  The checks of
+    ``order_check`` run first, and nothing is made while a blocker is left.
+
+    Args:
+        path:     Absolute path of the project, schematic or board.
+        jlcpcb:   Parts list and positions with the columns that JLCPCB's assembly service reads.
+        accepted: Blockers the user accepts: the reason by the id from ``order_check``.  Only what the user has said
+                  yes to, with their own reason.  Never accept one yourself.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
+        return _err(err)
+    try:
+        return _ok(make_package(path, options=PackageOptions(accepted=accepted or {}, jlcpcb=jlcpcb)).to_dict())
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def design_compare(path: str, against: str = "commit") -> Dict[str, Any]:
+    """Say what changed in a design, schematic and board, since an earlier version of it.
+
+    Parts and nets are compared by what they mean, so moving a symbol is no
+    change.  ``new_issues`` and ``solved_issues`` are findings of ERC and DRC.
+
+    Args:
+        path:    Absolute path of the project, schematic or board.
+        against: ``commit`` for the last git commit, ``saved`` for what is saved when KiCad has changes that are not,
+                 the id, tag or branch of a commit, or the absolute path of another KiCad file.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
+        return _err(err)
+    try:
+        return _ok(compare(path, against, pictures=False).to_dict())
+    except KiCadError as exc:
+        return _err(str(exc))
 
 
 # ===========================================================================

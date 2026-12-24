@@ -1,0 +1,98 @@
+{
+  "name": "reset-button",
+  "title": "Reset button",
+  "description": "A push button that pulls a reset or input pin low, with a pull-up resistor and a capacitor against bouncing and noise.",
+  "parameters": [
+    {
+      "name": "pull_up",
+      "description": "Pull-up resistor",
+      "unit": "Ω",
+      "default": "10k",
+      "min": "1k",
+      "max": "1M"
+    },
+    {
+      "name": "capacitance",
+      "description": "Capacitor across the button",
+      "unit": "F",
+      "default": "100nF",
+      "max": "10uF"
+    }
+  ],
+  "ports": [
+    {
+      "name": "VCC",
+      "description": "Supply of the chip",
+      "net": "+3V3"
+    },
+    {
+      "name": "RESET",
+      "description": "The pin, active low",
+      "net": "NRST"
+    },
+    {
+      "name": "GND",
+      "description": "Ground",
+      "net": "GND"
+    }
+  ],
+  "calculation": [
+    {
+      "name": "time",
+      "formula": "pull_up * capacitance",
+      "unit": "s",
+      "description": "time constant"
+    }
+  ],
+  "changes": [
+    {
+      "action": "add_block",
+      "parts": [
+        {
+          "name": "r",
+          "lib_id": "Device:R",
+          "value": "{pull_up}",
+          "footprint": "Resistor_SMD:R_0603_1608Metric"
+        },
+        {
+          "name": "sw",
+          "lib_id": "Switch:SW_Push",
+          "value": "{RESET}",
+          "footprint": "Button_Switch_SMD:SW_SPST_TL3342"
+        },
+        {
+          "name": "c",
+          "lib_id": "Device:C",
+          "value": "{capacitance}",
+          "footprint": "Capacitor_SMD:C_0603_1608Metric"
+        }
+      ],
+      "connections": [
+        {
+          "net": "{VCC}",
+          "pins": [
+            "r.1"
+          ]
+        },
+        {
+          "net": "{RESET}",
+          "pins": [
+            "r.2",
+            "sw.1",
+            "c.1"
+          ]
+        },
+        {
+          "net": "{GND}",
+          "pins": [
+            "sw.2",
+            "c.2"
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": [
+    "Read in the datasheet of the chip what its reset pin needs. Many have a pull-up inside, and some allow only a small capacitor when a programmer drives the pin."
+  ]
+}

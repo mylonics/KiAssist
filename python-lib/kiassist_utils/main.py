@@ -264,7 +264,7 @@ def _pictures_of(tool: str, content: str, sees: bool) -> tuple[str, List[AIImage
     A draft always comes with one: a model that sees its own drawing notices
     texts on top of each other, which no check reports.
     """
-    if tool == "kicad_draft":
+    if tool in ("kicad_draft", "block_draft"):
         try:
             draft = drafts.get(json.loads(content)["data"]["draft_id"])
             return content, [AIImage(draft.pictures[0].for_model())] if sees and draft.pictures else []

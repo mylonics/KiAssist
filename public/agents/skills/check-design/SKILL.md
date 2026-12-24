@@ -1,6 +1,6 @@
 ---
 name: check-design
-description: Review a schematic or board for mistakes and work through ERC or DRC findings. Use for "check my schematic", "is this ready to order" or "fix the ERC errors".
+description: Review a schematic or board for mistakes, work through ERC, DRC and electrical findings, or get a board ready to order. Use for "check my schematic", "is this ready to order" or "fix the ERC errors".
 ---
 
 # Check a design
@@ -13,3 +13,11 @@ description: Review a schematic or board for mistakes and work through ERC or DR
 6. Fix one cause per draft. The draft reports `fixed_issues` and `new_issues`: place it only when it fixes the cause and adds nothing new.
 7. Do not hide findings. Never add a no-connect flag or a power flag only to silence ERC; add one when the pin is really unused or the supply really comes from there.
 8. End with what is left, and what you could not check (`not_checked`).
+
+## Ready to order?
+
+If these tools are missing, load the group `order` with `load_tools`.
+
+1. `order_check` compares the board with its schematic, the design rules and the limits of the board maker. `design_bom` lists the parts; with `prices` it asks for stock.
+2. Solve the blockers in the design. The user can accept one with a reason of their own; never do that for them or suggest a reason.
+3. `order_files` makes the files. Tell the user what was not checked, and to look at the files in a Gerber viewer before they pay.

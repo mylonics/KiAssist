@@ -1,0 +1,192 @@
+{
+  "name": "reverse-polarity",
+  "title": "Protection against reversed supply",
+  "description": "A P-channel MOSFET that blocks when the supply is connected the wrong way round, with much less loss than a diode. For 2.5 V to 24 V and up to 3 A. Uses the AO3401A in SOT-23.",
+  "parameters": [
+    {
+      "name": "vin",
+      "description": "Highest supply voltage",
+      "unit": "V",
+      "default": "5V"
+    },
+    {
+      "name": "current",
+      "description": "Highest current for a longer time",
+      "unit": "A",
+      "default": "1A",
+      "max": "3A"
+    },
+    {
+      "name": "power_flags",
+      "description": "Where to put PWR_FLAG, which tells KiCad's ERC that power comes in here. A net may have only one source, so leave it out when ERC says that two power outputs are connected.",
+      "choices": [
+        "both",
+        "supply",
+        "none"
+      ],
+      "default": "both"
+    }
+  ],
+  "ports": [
+    {
+      "name": "VIN",
+      "description": "The supply as it comes in",
+      "net": "VIN",
+      "volts": "vin"
+    },
+    {
+      "name": "VOUT",
+      "description": "The protected supply",
+      "volts": "vin"
+    },
+    {
+      "name": "GND",
+      "description": "Ground",
+      "net": "GND"
+    }
+  ],
+  "calculation": [
+    {
+      "stop_if": "vin < 2.5 or vin > 24",
+      "message": "This works from 2.5 V to 24 V, not with {vin:V}. The AO3401A blocks 30 V."
+    },
+    {
+      "name": "on",
+      "formula": "0.085 if vin < 4.5 else 0.06 if vin < 10 else 0.05"
+    },
+    {
+      "name": "drop",
+      "formula": "current * on",
+      "unit": "V",
+      "description": "voltage lost"
+    },
+    {
+      "name": "heat",
+      "formula": "1.5 * on * current ** 2",
+      "unit": "W",
+      "description": "heat in the MOSFET when it is warm"
+    },
+    {
+      "name": "warmer",
+      "formula": "round(heat * 125)"
+    },
+    {
+      "stop_if": "warmer > 85",
+      "message": "At {current:A} the MOSFET turns {heat:W} into heat and gets about {warmer} °C warmer than the air around it, which is too much. Use a larger P-channel MOSFET."
+    }
+  ],
+  "changes": [
+    {
+      "action": "add_block",
+      "parts": [
+        {
+          "name": "q",
+          "lib_id": "Transistor_FET:AO3401A",
+          "rotation": 90
+        },
+        {
+          "name": "r",
+          "lib_id": "Device:R",
+          "value": "10k",
+          "footprint": "Resistor_SMD:R_0603_1608Metric"
+        },
+        {
+          "when": "vin > 10",
+          "items": [
+            {
+              "name": "dz",
+              "lib_id": "Diode:BZT52Bxx",
+              "value": "BZT52B10",
+              "footprint": "Diode_SMD:D_SOD-123"
+            }
+          ]
+        },
+        {
+          "when": "power_flags != 'none'",
+          "items": [
+            {
+              "name": "flag",
+              "lib_id": "power:PWR_FLAG"
+            }
+          ]
+        },
+        {
+          "when": "power_flags == 'both'",
+          "items": [
+            {
+              "name": "flag_gnd",
+              "lib_id": "power:PWR_FLAG"
+            }
+          ]
+        }
+      ],
+      "connections": [
+        {
+          "net": "{VIN}",
+          "pins": [
+            "q.D"
+          ]
+        },
+        {
+          "net": "{VOUT}",
+          "pins": [
+            "q.S",
+            {
+              "when": "vin > 10",
+              "items": [
+                "dz.K"
+              ]
+            },
+            {
+              "when": "power_flags != 'none'",
+              "items": [
+                "flag.1"
+              ]
+            }
+          ]
+        },
+        {
+          "pins": [
+            "q.G",
+            "r.1",
+            {
+              "when": "vin > 10",
+              "items": [
+                "dz.A"
+              ]
+            }
+          ]
+        },
+        {
+          "net": "{GND}",
+          "pins": [
+            "r.2",
+            {
+              "when": "power_flags == 'both'",
+              "items": [
+                "flag_gnd.1"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": [
+    "The drain is at the input on purpose: the diode inside the MOSFET then lets the first current through and blocks a reversed supply.",
+    {
+      "when": "vin > 10",
+      "items": [
+        "The Zener diode keeps the gate within the 12 V it may see. Use one of 10 V."
+      ]
+    },
+    "It does not stop current from flowing back to the input when the supply is switched off, and does not protect against too high a voltage."
+  ],
+  "sources": [
+    {
+      "title": "Alpha and Omega AO3401A datasheet",
+      "page": "1 and 2",
+      "url": "https://aosmd.com/sites/default/files/res/data_sheets/AO3401A.pdf"
+    }
+  ]
+}

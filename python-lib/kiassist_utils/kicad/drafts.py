@@ -8,15 +8,16 @@ in KiCad, otherwise into its files.  ``undo`` takes it back.
 from __future__ import annotations
 
 import functools
-import itertools
 import logging
 import tempfile
 import threading
+import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
+from . import saved_drafts
 from .board_edits import SYNC, BoardEditor, sync_settings
 from .changeset import (
     ChangeSet, Item, Snapshot, apply_changes, compare, is_schematic, read_items, sheet_key, still_the_same, take_snapshot,
@@ -80,6 +81,8 @@ class Draft:
     only_nets: Optional[List[str]] = None
     #: What the change makes hard to read in a schematic, such as texts on top of each other.
     hard_to_read: List[Issue] = field(default_factory=list)
+    #: How the changes came about: values that were assumed or calculated, and from which source.
+    about: List[str] = field(default_factory=list)
     #: Changes of the assistant's draft that the user does not want.
     left_out: List[str] = field(default_factory=list)
     state: str = "draft"  #: then ``"open"`` or ``"files"`` by where it was placed, or ``"undone"``
@@ -123,8 +126,8 @@ class Draft:
             "new_issues": _cut([issue.to_dict() for issue in self.new_issues]),
             "fixed_issues": _cut([str(issue) for issue in self.fixed_issues]),
             "issue_count": self.issue_count, "left_out": self.left_out, "only_nets": self.only_nets,
-            "hard_to_read": _cut([str(issue) for issue in self.hard_to_read]),
-            "can_skip": len(self.edits) > 1 and not self.sync,
+            "about": self.about, "hard_to_read": _cut([str(issue) for issue in self.hard_to_read]),
+            "can_skip": self.state == "draft" and len(self.edits) > 1 and not self.sync,
         }
         if pictures:
             found["pictures"] = [picture.to_dict() for picture in self.pictures]
@@ -284,16 +287,20 @@ def _broken_requirements(draft: Draft) -> List[str]:
 
 
 class DraftStore:
-    """The drafts of this session.  Safe to use from several threads."""
+    """The drafts of this session, and placed ones of earlier sessions.
+
+    Safe to use from several threads.
+    """
 
     def __init__(self) -> None:
         self._drafts: "OrderedDict[str, Draft]" = OrderedDict()
-        self._numbers = itertools.count(1)
         self._lock = threading.RLock()
 
     def get(self, draft_id: str) -> Draft:
         with self._lock:
             draft = self._drafts.get(str(draft_id))
+            if draft is None and (draft := saved_drafts.load(str(draft_id))) is not None:
+                self._keep(draft)
         if draft is None:
             raise KiCadError(f"There is no draft {draft_id!r}. Make a new one.")
         return draft
@@ -301,10 +308,14 @@ class DraftStore:
     # ---------------------------------------------------------------- make
 
     @_plain_errors
-    def make(self, path: str, changes: Sequence[Dict[str, Any]], nets: Optional[Sequence[str]] = None) -> Draft:
+    def make(
+        self, path: str, changes: Sequence[Dict[str, Any]], nets: Optional[Sequence[str]] = None,
+        about: Sequence[str] = (),
+    ) -> Draft:
         """Work out *changes* on a copy of the design at *path*.
 
         With *nets* it is an error when a pin joins or leaves any other net.
+        *about* is what the user should know of how the changes came about.
         """
         if isinstance(changes, (str, dict)) or not changes:
             raise EditError('changes must be a list, for example [{"action": "add_symbol", ...}].')
@@ -330,14 +341,19 @@ class DraftStore:
             draft.path, draft.edits = str(path), [dict(change) for change in changes]
             draft.after = {name: (work / name).read_bytes() for name in before}
             draft.pictures = self._draw(draft, root)
+        draft.about = list(about)
         self._note_format(draft)
         draft.notes += _broken_requirements(draft)
         with self._lock:
-            draft.id = f"d{next(self._numbers)}"
-            self._drafts[draft.id] = draft
-            while len(self._drafts) > _KEPT:
-                self._drafts.popitem(last=False)
+            # Not a number: chats of earlier sessions name their drafts too.
+            draft.id = f"d{uuid.uuid4().hex[:6]}"
+            self._keep(draft)
         return draft
+
+    def _keep(self, draft: Draft) -> None:
+        self._drafts[draft.id] = draft
+        while len(self._drafts) > _KEPT:
+            self._drafts.popitem(last=False)
 
     def without(self, draft_id: str, skip: Sequence[int]) -> Draft:
         """Work a draft out again, without the changes numbered *skip* (from 0)."""
@@ -491,6 +507,7 @@ class DraftStore:
             if editor is None:
                 replace_files(draft.design.folder, _touched_files(draft), draft.before)
                 draft.state = "files"
+                saved_drafts.save(draft)
                 return self._placed(
                     draft, "file", "The design is not open in KiCad, so it is saved to its file. kicad_undo takes it back.",
                 )
@@ -514,6 +531,7 @@ class DraftStore:
                     apply_changes(document, draft.changes, f"KiAssist: {draft.summary}"[:200])
                     draft.placed = read_items(document, draft.changes)
             draft.state = "open"
+            saved_drafts.save(draft)
             result = self._placed(
                 draft, "KiCad",
                 "It is in the open design as one step, not saved yet. Ctrl+Z in KiCad or kicad_undo takes it back.",
@@ -575,6 +593,7 @@ class DraftStore:
                         raise KiCadError(f"Some of these items were changed since. {by_hand}")
                     apply_changes(document, changes, f"KiAssist: undo {draft.summary}"[:200])
             draft.state = "undone"
+            saved_drafts.save(draft)
             return {"undone": True, "changes": draft.sentences}
 
 

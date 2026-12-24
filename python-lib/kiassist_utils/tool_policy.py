@@ -71,8 +71,9 @@ RULES: Dict[str, ToolRule] = {
         "pcb_get_footprint", "pcb_list_tracks", "pcb_list_vias", "pcb_run_drc",
         "kicad_status", "kicad_get_project_info", "kicad_draft", "kicad_show", "kicad_picture",
         "project_get_context", "project_read_memory",
-        "library_search", "part_lookup", "web_search",
-        "design_check", "datasheet_read", "calculate",
+        "library_search", "part_lookup", "web_search", "block_list", "block_draft",
+        "design_check", "design_bom", "design_compare",
+        "order_check", "datasheet_read", "calculate",
     ),
     # Schematics and boards.  What a draft does is only known from the draft
     # itself, see _review_draft.
@@ -94,6 +95,8 @@ RULES: Dict[str, ToolRule] = {
     "project_create": ToolRule(
         Access.WRITE, "Create the project {name} in {directory}", ("directory",), new_place=True
     ),
+    "order_files": _write("Make the files to order the board"),
+    "block_save": _write("Keep the circuit block {block}", "project_path"),
     "project_write_memory": _write("Replace the project notes (KIASSIST.md)", "project_path"),
     "project_requirement": _write("Change the requirements: {action} {text}{requirement_id}", "project_path"),
     "part_import": _write(
@@ -150,10 +153,17 @@ def review(name: str, arguments: Mapping[str, Any]) -> CallReview:
         access = Access.READ
     if access is Access.WRITE and arguments.get("overwrite") is True:
         access = Access.DELETE  # replaces what is there
+    # What stands in the way of an order is for the user to accept.
+    accepted = arguments.get("accepted") if name == "order_files" else None
 
-    fields = _Blank({k: _short(v) for k, v in arguments.items()}, _tool=name)
+    shown = dict(arguments)
+    if isinstance(shown.get("block"), Mapping):
+        shown["block"] = shown["block"].get("name", "")
+    fields = _Blank({key: _short(value) for key, value in shown.items()}, _tool=name)
     summary = " ".join(rule.summary.format_map(fields).replace("()", "").split())
-    return CallReview(name, access, summary or name, paths, rule.new_place)
+    if isinstance(accepted, dict):
+        summary += "".join(f"; although {id_}: {_short(reason)}" for id_, reason in accepted.items())
+    return CallReview(name, access, summary or name, paths, rule.new_place, each_time=bool(accepted))
 
 
 def _review_draft(name: str, draft_id: str) -> CallReview:
@@ -213,5 +223,5 @@ def annotations(name: str) -> Dict[str, bool]:
     return {
         "readOnlyHint": rule.access is Access.READ,
         "destructiveHint": rule.access is Access.DELETE,
-        "openWorldHint": name in ("web_search", "part_lookup", "part_import", "datasheet_read"),
+        "openWorldHint": name in ("web_search", "part_lookup", "part_import", "datasheet_read", "design_bom", "order_check"),
     }

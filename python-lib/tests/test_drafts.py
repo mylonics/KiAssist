@@ -7,8 +7,11 @@ import zlib
 
 import pytest
 
-from kiassist_utils.kicad.drafts import _not_announced
+from kiassist_utils.kicad import saved_drafts
+from kiassist_utils.kicad.drafts import DraftStore, _not_announced
 from kiassist_utils.kicad.png import cut_png, png_size
+from kiassist_utils.kicad.session import KiCadError
+
 BEFORE = {
     ("U1", "1"): "+3V3", ("U1", "2"): "/SDA", ("U1", "3"): "Net-(U1-FB)", ("U1", "4"): "",
     ("U2", "1"): "+3V3", ("U2", "2"): "/SDA", ("R1", "1"): "Net-(U1-FB)", ("R1", "2"): "GND",
@@ -43,6 +46,19 @@ def test_nets_that_change_without_being_named(after, nets, surprises):
 def test_removing_a_part_changes_its_nets():
     after = {pin: net for pin, net in BEFORE.items() if pin[0] != "U2"}
     assert _not_announced(BEFORE, after, ["SDA"]) == ["U2.1 from +3V3 to not connected"]
+
+
+@pytest.mark.parametrize("draft_id", ["d1", "nope", "../../config", ""])
+def test_unknown_drafts(draft_id):
+    with pytest.raises(KiCadError, match="There is no draft"):
+        DraftStore().get(draft_id)
+
+
+def test_a_broken_file_is_no_draft(tmp_path):
+    folder = saved_drafts._folder()
+    folder.mkdir(parents=True)
+    (folder / "dabc123.zip").write_bytes(b"nothing")
+    assert saved_drafts.load("dabc123") is None
 
 
 class TestCutPng:

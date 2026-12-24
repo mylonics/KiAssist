@@ -1,4 +1,4 @@
-"""What the windows ask about the open design: its check and requirements, its parts and nets.
+"""What the windows ask about the open design: checks, parts, files to order, versions.
 
 A part of :class:`~kiassist_utils.main.KiAssistAPI`, in a file of its own.  The
 work is done in :mod:`.kicad`; here it is started, stopped and put into words.
@@ -7,17 +7,24 @@ work is done in :mod:`.kicad`; here it is started, stopped and put into words.
 from __future__ import annotations
 
 import logging
+import subprocess
+import sys
 import threading
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from . import datasheets
+from .cancellation import Cancelled, cancel_scope
 from .design_review import DesignReview, ModelReview
 from .kicad import editor as kicad_editor
+from .kicad.bom import Bom, read_bom, to_csv
 from .kicad.circuit import Circuit, read_circuit
 from .kicad.design import find_design
+from .kicad.fabrication import NotReady, PackageOptions, make_package
+from .kicad.order_check import check_for_order, same_parts
 from .kicad.requirements_check import Requirements
 from .kicad.session import KiCadError
+from .kicad.versions import compare, list_versions
 from .tool_policy import Access, review
 
 if TYPE_CHECKING:
@@ -36,8 +43,15 @@ class DesignCalls:
 
     def _start_design_calls(self) -> None:
         self._design_review = DesignReview(self.events)
+        self._job_lock = threading.Lock()
+        self._job_cancel = threading.Event()
+        #: The parts list with prices, so that the order check knows the stock.
+        self._priced_bom: Optional[Bom] = None
+
     def _forget_design(self) -> None:
         """Another project was opened."""
+        self._job_cancel.set()
+        self._priced_bom = None
         self._design_review.reset()
 
     def _design_files(self) -> List[str]:
@@ -161,6 +175,37 @@ class DesignCalls:
             "nets": [net for net in circuit.nets if not net.startswith("Net-(")],
         }
 
+    # ------------------------------------------------------------- slow work
+
+    def _job(self, work: Callable[[str], Mapping[str, Any]]) -> Dict[str, Any]:
+        """Run *work* on the open design; one at a time, since each keeps KiCad busy.
+
+        The event ``job`` says how it goes, and :meth:`cancel_design_job` stops it.
+        """
+        path = self._design_path()
+        if not path:
+            return {"success": False, "error": _NO_PROJECT}
+        if not self._job_lock.acquire(blocking=False):
+            return {"success": False, "error": "KiAssist is still working on something else here. Stop it or wait."}
+        self._job_cancel.clear()
+        try:
+            with cancel_scope(self._job_cancel):
+                return {"success": True, **work(path)}
+        except Cancelled:
+            return {"success": False, "cancelled": True, "error": "Stopped."}
+        except (KiCadError, OSError) as exc:
+            return {"success": False, "error": str(exc)}
+        finally:
+            self._job_lock.release()
+            self._say("")
+
+    def _say(self, stage: str) -> None:
+        self.events.publish("job", stage=stage)
+
+    def cancel_design_job(self) -> Dict[str, Any]:
+        self._job_cancel.set()
+        return {"success": True}
+
     # ------------------------------------------------------- requirements
 
     def get_requirements(self) -> Dict[str, Any]:
@@ -183,3 +228,86 @@ class DesignCalls:
         except KiCadError as exc:
             return {"success": False, "error": str(exc)}
         return {"success": True}
+
+    # ------------------------------------------- parts list, order, versions
+
+    def get_bom(self, boards: int = 1, prices: bool = False) -> Dict[str, Any]:
+        """Return the parts to buy.
+
+        Args:
+            prices: Ask JLCPCB for stock and price.  Only part numbers are sent,
+                    and value and size of resistors, capacitors and inductors
+                    without one.
+        """
+        def work(path: str) -> Dict[str, Any]:
+            bom = read_bom(path, boards, prices=prices, cancel=self._job_cancel, progress=self._say)
+            if prices and path == self._design_path():
+                self._priced_bom = bom
+            return {"bom": bom.to_dict()}
+
+        return self._job(work)
+
+    def save_bom(self, boards: int = 1, style: str = "general") -> Dict[str, Any]:
+        """Write the parts list as CSV next to the project, ``style`` as in :func:`~.kicad.bom.to_csv`."""
+        def work(path: str) -> Dict[str, Any]:
+            bom = read_bom(path, boards)
+            if self._priced_bom and self._priced_bom.boards == boards and same_parts(self._priced_bom, bom):
+                bom = self._priced_bom
+            design = find_design(path)
+            name = f"{design.root.stem}-parts{'-jlcpcb' if style == 'jlcpcb' else ''}.csv"
+            target = design.folder / name
+            target.write_text(to_csv(bom, style), encoding="utf-8-sig", newline="")  # Excel needs the mark
+            return {"path": str(target)}
+
+        return self._job(work)
+
+    def check_order(self) -> Dict[str, Any]:
+        """Return what stands in the way of ordering the board."""
+        def work(path: str) -> Dict[str, Any]:
+            self._say("Checking the board")
+            return {"check": check_for_order(path, bom=self._priced_bom).to_dict()}
+
+        return self._job(work)
+
+    def make_order_files(
+        self, accepted: Optional[Dict[str, str]] = None, jlcpcb: bool = False, drawing: bool = True, step: bool = True,
+    ) -> Dict[str, Any]:
+        """Make the files to order the board.
+
+        Args:
+            accepted: A reason for each thing in the way that the user accepts, by its id.
+        """
+        def work(path: str) -> Dict[str, Any]:
+            self._say("Making the files")
+            options = PackageOptions(accepted=accepted or {}, jlcpcb=jlcpcb, drawing=drawing, step=step, bom=self._priced_bom)
+            try:
+                return {"package": make_package(path, options=options).to_dict()}
+            except NotReady as exc:
+                return {"success": False, "error": "Something stands in the way.", "check": exc.gate.to_dict()}
+
+        return self._job(work)
+
+    def open_order_folder(self, folder: str) -> Dict[str, Any]:
+        """Show a folder of the project in the file manager."""
+        path = Path(folder).resolve()
+        project = self._design_path()
+        if not project or not path.is_dir() or not path.is_relative_to(Path(project).resolve().parent):
+            return {"success": False, "error": "This folder is not there any more."}
+        command = {"darwin": ["open", "-R"], "win32": ["explorer"]}.get(sys.platform, ["xdg-open"])
+        try:
+            subprocess.Popen([*command, str(path)])  # noqa: S603 - a folder, no program
+        except OSError as exc:
+            return {"success": False, "error": str(exc)}
+        return {"success": True}
+
+    def list_design_versions(self) -> Dict[str, Any]:
+        """Return the git commits that changed the design."""
+        return self._job(lambda path: {"versions": [commit.to_dict() for commit in list_versions(path)]})
+
+    def compare_design(self, against: str = "commit", checks: bool = True) -> Dict[str, Any]:
+        """Return what changed since *against*: ``"saved"``, ``"commit"``, or the id of a commit."""
+        def work(path: str) -> Dict[str, Any]:
+            self._say("Comparing")
+            return {"comparison": compare(path, against, checks=checks).to_dict(pictures=True)}
+
+        return self._job(work)

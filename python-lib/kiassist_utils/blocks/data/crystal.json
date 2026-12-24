@@ -1,0 +1,120 @@
+{
+  "name": "crystal",
+  "title": "Crystal with load capacitors",
+  "description": "A crystal for the oscillator of a microcontroller, with the two capacitors calculated from its load capacitance.",
+  "parameters": [
+    {
+      "name": "frequency",
+      "description": "Frequency of the crystal",
+      "unit": "Hz",
+      "default": "8MHz"
+    },
+    {
+      "name": "load",
+      "description": "Load capacitance CL from the datasheet of the crystal",
+      "unit": "F",
+      "default": "15pF",
+      "min": "4pF",
+      "max": "32pF"
+    },
+    {
+      "name": "stray",
+      "description": "Capacitance of the pins and traces together",
+      "unit": "F",
+      "default": "5pF",
+      "min": "1pF",
+      "max": "10pF"
+    }
+  ],
+  "ports": [
+    {
+      "name": "OSC_IN",
+      "description": "Input of the oscillator",
+      "net": "OSC_IN"
+    },
+    {
+      "name": "OSC_OUT",
+      "description": "Output of the oscillator",
+      "net": "OSC_OUT"
+    },
+    {
+      "name": "GND",
+      "description": "Ground",
+      "net": "GND"
+    }
+  ],
+  "calculation": [
+    {
+      "stop_if": "load < stray + 1e-12",
+      "message": "The pins and traces already have {stray:F}, which is too much for a crystal with {load:F}. Choose a crystal with a higher load capacitance."
+    },
+    {
+      "name": "c",
+      "formula": "e24(2 * (load - stray))",
+      "unit": "F",
+      "description": "load capacitors"
+    }
+  ],
+  "changes": [
+    {
+      "action": "add_block",
+      "parts": [
+        {
+          "name": "y",
+          "lib_id": "Device:Crystal_GND24",
+          "value": "{frequency}",
+          "footprint": "Crystal:Crystal_SMD_3225-4Pin_3.2x2.5mm"
+        },
+        {
+          "name": "c1",
+          "lib_id": "Device:C",
+          "value": "{c}",
+          "footprint": "Capacitor_SMD:C_0603_1608Metric"
+        },
+        {
+          "name": "c2",
+          "lib_id": "Device:C",
+          "value": "{c}",
+          "footprint": "Capacitor_SMD:C_0603_1608Metric"
+        }
+      ],
+      "connections": [
+        {
+          "net": "{OSC_IN}",
+          "pins": [
+            "y.1",
+            "c1.1"
+          ]
+        },
+        {
+          "net": "{OSC_OUT}",
+          "pins": [
+            "y.3",
+            "c2.1"
+          ]
+        },
+        {
+          "net": "{GND}",
+          "pins": [
+            "y.2",
+            "y.4",
+            "c1.2",
+            "c2.2"
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": [
+    "Take the load capacitance from the datasheet of the crystal, and check in that of the chip that it can drive this crystal. Some need a resistor at the output.",
+    "Use C0G capacitors, and place them and the crystal next to the pins of the chip.",
+    "The crystal has four pins, of which 2 and 4 are its case. Check the pins of the one you buy."
+  ],
+  "sources": [
+    {
+      "title": "STMicroelectronics AN2867",
+      "page": "12 and 13",
+      "url": "https://www.st.com/resource/en/application_note/an2867-oscillator-design-guide-for-stm8afals-and-stm32-microcontrollers-stmicroelectronics.pdf"
+    }
+  ]
+}

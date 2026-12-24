@@ -1,0 +1,185 @@
+{
+  "name": "ldo-adjustable",
+  "title": "Adjustable linear regulator",
+  "description": "A supply of any voltage from 1.5 V to 37 V, set by two resistors. The input has to be 3 V to 40 V higher. Uses the LM317 in SOT-223.",
+  "parameters": [
+    {
+      "name": "vout",
+      "description": "Output voltage",
+      "unit": "V",
+      "default": "5V",
+      "min": "1.5V",
+      "max": "37V"
+    },
+    {
+      "name": "vin",
+      "description": "Input voltage",
+      "unit": "V",
+      "default": "12V"
+    },
+    {
+      "name": "current",
+      "description": "Highest current the circuit draws for a longer time",
+      "unit": "A",
+      "default": "100mA",
+      "max": "1.5A"
+    },
+    {
+      "name": "always",
+      "description": "Current that the circuit always draws, also when it sleeps. With 5 mA or more the resistors can use less",
+      "unit": "A",
+      "default": 0
+    }
+  ],
+  "ports": [
+    {
+      "name": "VIN",
+      "description": "Input supply",
+      "volts": "vin"
+    },
+    {
+      "name": "VOUT",
+      "description": "The supply it makes",
+      "volts": "vout"
+    },
+    {
+      "name": "GND",
+      "description": "Ground",
+      "net": "GND"
+    }
+  ],
+  "calculation": [
+    {
+      "stop_if": "vin - vout < 3",
+      "message": "The LM317 needs up to 3 V more at its input than at its output, so {vin:V} is too low for {vout:V}. Use at least {vout + 3:V}."
+    },
+    {
+      "stop_if": "vin - vout > 40",
+      "message": "The input of the LM317 may be at most 40 V higher than its output."
+    },
+    {
+      "name": "r1",
+      "formula": "240 if always >= 0.005 else 120",
+      "unit": "Ω",
+      "description": "upper resistor"
+    },
+    {
+      "name": "r2",
+      "formula": "e96((vout - 1.25) / (1.25 / r1 + 50e-6))",
+      "unit": "Ω",
+      "description": "lower resistor"
+    },
+    {
+      "name": "result",
+      "formula": "1.25 * (1 + r2 / r1) + 50e-6 * r2",
+      "unit": "V",
+      "description": "output voltage"
+    },
+    {
+      "name": "power",
+      "formula": "(result - 1.25) ** 2 / r2"
+    },
+    {
+      "stop_if": "power > 0.17",
+      "message": "The lower resistor would turn {power:W} into heat. Give the current that the circuit always draws, if it is 5 mA or more."
+    },
+    {
+      "name": "r2_size",
+      "formula": "'R_0603_1608Metric' if power < 0.06 else 'R_0805_2012Metric' if power < 0.08 else 'R_1206_3216Metric'"
+    },
+    {
+      "name": "heat",
+      "formula": "(vin - vout) * current",
+      "unit": "W",
+      "description": "heat in the regulator"
+    },
+    {
+      "name": "warmer",
+      "formula": "round(heat * 66.8)"
+    },
+    {
+      "stop_if": "warmer > 85",
+      "message": "At {current:A} the regulator turns {heat:W} into heat and gets about {warmer} °C warmer than the air around it, which is too much. Use a switching regulator, a lower input voltage or less current."
+    }
+  ],
+  "changes": [
+    {
+      "action": "add_block",
+      "parts": [
+        {
+          "name": "u",
+          "lib_id": "Regulator_Linear:LM317_SOT-223"
+        },
+        {
+          "name": "cin",
+          "lib_id": "Device:C",
+          "value": "100nF",
+          "footprint": "Capacitor_SMD:C_0603_1608Metric"
+        },
+        {
+          "name": "cout",
+          "lib_id": "Device:C",
+          "value": "1uF",
+          "footprint": "Capacitor_SMD:C_0603_1608Metric"
+        },
+        {
+          "name": "r1",
+          "lib_id": "Device:R",
+          "value": "{r1}",
+          "footprint": "Resistor_SMD:R_0603_1608Metric"
+        },
+        {
+          "name": "r2",
+          "lib_id": "Device:R",
+          "value": "{r2}",
+          "footprint": "Resistor_SMD:{r2_size}"
+        }
+      ],
+      "connections": [
+        {
+          "net": "{VIN}",
+          "pins": [
+            "u.VI",
+            "cin.1"
+          ]
+        },
+        {
+          "net": "{VOUT}",
+          "pins": [
+            "u.VO",
+            "cout.1",
+            "r1.1"
+          ]
+        },
+        {
+          "pins": [
+            "u.ADJ",
+            "r1.2",
+            "r2.1"
+          ]
+        },
+        {
+          "net": "{GND}",
+          "pins": [
+            "r2.2",
+            "cin.2",
+            "cout.2"
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": [
+    "At {current:A} the regulator gets about {warmer} °C warmer than the air around it (66.8 °C/W).",
+    "The reference of the LM317 may be 1.2 V to 1.3 V, so the output is right to about 4 %. Use resistors of 1 %.",
+    "The resistors draw {1.25 / r1:A}. The LM317 needs a load of up to 10 mA to regulate.",
+    "The capacitors have to be rated for more than {vin:V} at the input and {vout:V} at the output."
+  ],
+  "sources": [
+    {
+      "title": "Texas Instruments LM317 datasheet SLVS044Z",
+      "page": "6 to 8 and 15",
+      "url": "https://www.ti.com/lit/ds/symlink/lm317.pdf"
+    }
+  ]
+}

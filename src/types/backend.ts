@@ -83,6 +83,8 @@ export interface DraftSummary {
   check: 'ERC' | 'DRC';
   /** The last entry may be text such as "3 more". */
   new_issues: (DraftIssue | string)[];
+  /** How the changes came about: what was assumed or calculated, and from which source. */
+  about?: string[];
   /** What the change makes hard to read, such as texts on top of each other. */
   hard_to_read?: string[];
   fixed_issues: string[];
@@ -294,8 +296,94 @@ export type BackendEvent =
   | { type: 'corrections'; stream_id: string; corrections: Correction[] }
   | { type: 'part'; stream_id: string; part: RunPart }
   | { type: 'review'; review: DesignReview }
+  | { type: 'job'; stage: string }
   | { type: 'usage'; stream_id: string; usage: Record<string, number>; context_window: number }
   | { type: 'log'; stream_id: string; log_id: string | null };
+
+export interface Offer {
+  lcsc: string;
+  mpn: string;
+  manufacturer: string;
+  description: string;
+  package: string;
+  stock: number;
+  basic: boolean;
+  url: string;
+  checked: string;
+}
+
+export interface BomLine {
+  references: string[];
+  quantity: number;
+  needed: number;
+  value: string;
+  footprint: string;
+  mpn: string;
+  manufacturer: string;
+  lcsc: string;
+  status: '' | 'found' | 'open' | 'unclear' | 'not_found' | 'no_answer';
+  note: string;
+  offer?: Offer & { buy: number; unit_price: number | null; cost: number | null; enough_stock: boolean };
+  suggestions?: Offer[];
+}
+
+export interface Bom {
+  boards: number;
+  lines: BomLine[];
+  not_placed: BomLine[];
+  excluded: BomLine[];
+  part_count: number;
+  missing: string[];
+  cost?: {
+    currency: string;
+    total: number;
+    per_board: number;
+    complete: boolean;
+    without_price: string[];
+    not_basic: number;
+    checked: string;
+    note: string;
+  };
+}
+
+/** What stands in the way of ordering a board. */
+export interface OrderCheck {
+  ready: boolean;
+  summary: string;
+  items: { id: string; status: 'blocker' | 'warning' | 'ok'; message: string; evidence: string[] }[];
+  not_checked: string[];
+  limits: { name: string; source: string; date: string };
+}
+
+export interface OrderPackage {
+  folder: string;
+  summary: string;
+  files: { name: string; what: string; bytes: number }[];
+  accepted: { id: string; message: string; reason: string }[];
+  settings: string[];
+  notes: string[];
+  warnings: string[];
+  not_checked: string[];
+}
+
+export interface DesignVersion {
+  id: string;
+  short: string;
+  date: string;
+  subject: string;
+}
+
+export interface Comparison {
+  before: string;
+  after: string;
+  same: boolean;
+  schematic: string[];
+  board: string[];
+  new_issues: string[];
+  solved_issues: string[];
+  notes: string[];
+  pictures: { title: string; before: DraftPicture | null; after: DraftPicture | null }[];
+}
 
 /** What is missing before KiAssist works inside KiCad. */
 export interface KiCadSetup extends ApiResult {
@@ -780,8 +868,18 @@ export interface BackendApi {
   dismiss_finding: (findingId: string, reason?: string) => Promise<ApiResult>;
   restore_finding: (findingId: string) => Promise<ApiResult>;
   show_in_kicad: (references?: string[], nets?: string[], ids?: string[], board?: boolean | null) => Promise<ApiResult>;
+  cancel_design_job: () => Promise<ApiResult>;
   get_requirements: () => Promise<ApiResult & { requirements: { id: string; text: string }[] }>;
   remove_requirement: (id: string) => Promise<ApiResult>;
+  get_bom: (boards: number, prices: boolean) => Promise<ApiResult & { bom?: Bom }>;
+  save_bom: (boards: number, style: 'general' | 'jlcpcb') => Promise<ApiResult & { path?: string }>;
+  check_order: () => Promise<ApiResult & { check?: OrderCheck }>;
+  make_order_files: (
+    accepted: Record<string, string>, jlcpcb: boolean, drawing: boolean, step: boolean,
+  ) => Promise<ApiResult & { package?: OrderPackage; check?: OrderCheck }>;
+  open_order_folder: (folder: string) => Promise<ApiResult>;
+  list_design_versions: () => Promise<ApiResult & { versions?: DesignVersion[] }>;
+  compare_design: (against: string, checks: boolean) => Promise<ApiResult & { comparison?: Comparison }>;
   get_design_names: () => Promise<DesignNames>;
   set_edits_allowed: (allowed: boolean) => Promise<ApiResult & { edits_allowed?: boolean }>;
   // LLM interaction log

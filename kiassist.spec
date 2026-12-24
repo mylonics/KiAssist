@@ -32,6 +32,8 @@ for entry in ui_dist.iterdir():
         continue
     datas.append((str(entry), f"dist/{entry.name}" if entry.is_dir() else "dist"))
 
+datas.append((str(python_lib_dir / "kiassist_utils" / "blocks" / "data"), "kiassist_utils/blocks/data"))
+
 # ------------------------------------------------------------- imports
 binaries = []
 hiddenimports = collect_submodules("kiassist_utils") + collect_submodules("keyring.backends")
