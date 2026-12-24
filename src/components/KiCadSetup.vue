@@ -3,6 +3,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useKiCadSetup } from '../composables/useKiCadSetup';
 import { backend } from '../shared/backend';
+import RouterSetup from './RouterSetup.vue';
 
 const { status, error, ready, check: look, setUp: change } = useKiCadSetup();
 const working = ref(false);
@@ -83,6 +84,7 @@ onUnmounted(() => {
         </div>
       </details>
     </template>
+    <RouterSetup />
     <p v-if="error" class="problem" role="alert">{{ error }}</p>
   </div>
 </template>
@@ -105,7 +107,8 @@ ul {
 h3 {
   font-size: 0.9375rem;
 }
-h3:not(:first-child) {
+h3:not(:first-child),
+.router {
   margin-top: 0.75rem;
 }
 ul {

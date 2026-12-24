@@ -18,10 +18,10 @@ def test_every_tool_is_classified_and_says_so_to_clients():
         access = RULES[tool.name].access
         assert tool.annotations.readOnlyHint is (access is Access.READ)
         assert tool.annotations.destructiveHint is (access is Access.DELETE)
-        # A changing tool must name what it changes, or it could write anywhere.
+        # A changing tool must name what it changes, or it could write anywhere.  Else the user is asked each time.
         rule = RULES[tool.name]
         if access is not Access.READ:
-            assert rule.summary and rule.paths
+            assert rule.summary and (rule.paths or rule.new_place)
             assert set(rule.paths) <= set(tool.inputSchema["properties"])
 
 
@@ -54,6 +54,13 @@ def test_names_that_sound_like_changes_are_not_reads():
 def test_review(name, arguments, access, always_ask, summary):
     call = review(name, arguments)
     assert (call.access, call.always_ask, call.summary) == (access, always_ask, summary)
+
+
+def test_programs_are_only_installed_after_a_yes():
+    call = review("router_install", {})
+    assert call.access is Access.WRITE and call.always_ask and path_problem(call, []) is None
+    for word in ("KiCadRoutingTools", "MIT", "80 MB", "GitHub"):  # what the user needs to decide
+        assert word in call.summary
 
 
 def test_what_is_read_outside_the_project(tmp_path):

@@ -17,6 +17,7 @@ from kiassist_utils.kicad.circuit import Circuit, Part, Pin
 from kiassist_utils.kicad.fabrication import NotReady
 from kiassist_utils.kicad.findings import Dismissals
 from kiassist_utils.kicad.order_check import STANDARD_LIMITS, Gate, GateItem
+from kiassist_utils.kicad.session import KiCadError
 from kiassist_utils.mcp_server import in_process_call
 from kiassist_utils.tool_policy import Access, review
 from kiassist_utils.tool_texts import outcome
@@ -159,8 +160,22 @@ def test_the_tools_for_a_board(tmp_path):
     rules = call("pcb_get_rules", path=path)
     assert rules["data"]["net_classes"][0]["name"] == "Default" and rules["data"]["minimums"]["track_width"] >= 0
     assert outcome("pcb_get_rules", json.dumps(rules), False).startswith("1 net class")
+    score = call("pcb_score_placement", path=path)
+    assert score["data"]["connections"] >= 0 and outcome("pcb_score_placement", json.dumps(score), False).startswith("Score ")
     plan = call("design_bench_plan", path=path)
     assert plan["data"]["steps"] and outcome("design_bench_plan", json.dumps(plan), False).endswith(" steps")
+
+
+def test_the_router_is_installed_by_its_tool(monkeypatch):
+    monkeypatch.setattr(mcp_server, "install_router", lambda: {"installed": True, "name": "KiCadRoutingTools", "version": "1.2"})
+    answer = call("router_install")
+    assert outcome("router_install", json.dumps(answer), False) == "KiCadRoutingTools 1.2 is ready"
+
+    def fail():
+        raise KiCadError("There is no internet.")
+
+    monkeypatch.setattr(mcp_server, "install_router", fail)
+    assert call("router_install") == {"status": "error", "message": "There is no internet."}
 
 
 class TestOrder:
@@ -195,6 +210,6 @@ class TestOrder:
     def test_only_kicad_files(self, tmp_path):
         for tool in (
             "design_bom", "order_check", "order_files", "design_compare", "simulate_circuit", "design_bench_plan",
-            "pcb_get_rules", "board_fit_print",
+            "pcb_get_rules", "pcb_score_placement", "board_fit_print",
         ):
             assert call(tool, path=str(tmp_path / "notes.txt"))["status"] == "error"

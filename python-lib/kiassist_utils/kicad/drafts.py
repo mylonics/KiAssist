@@ -23,13 +23,14 @@ from .board_rules import RULE_EDITS, RuleSet, apply_rules, merged_project, read_
 from .changeset import (
     ChangeSet, Item, Snapshot, apply_changes, compare, is_schematic, read_items, sheet_key, still_the_same, take_snapshot,
 )
-from .checks import Issue, item_names, new_and_fixed, run_checks
+from .checks import Issue, item_names, new_and_fixed, new_and_fixed_on_board, run_checks
 from .circuit import circuit_of_files, reference_key, short_net_name
 from .design import (
     Design, Files, editor_of, find_design, format_version, read_current, read_open, read_saved, replace_files, write_copy,
 )
 from .geometry import MM, Box, item_box
 from .pictures import Picture, board_picture, sheet_pictures
+from .placement import compare_placements, score_of
 from .legibility import check_legibility
 from .requirements_check import Requirements, check_requirements
 from .schematic_edits import EditError, PinNets, SchematicEditor, joined_nets, pin_nets
@@ -270,6 +271,19 @@ def _plain_errors(method: Any) -> Any:
     return wrapped
 
 
+#: Board edits that put parts somewhere.
+_PLACING = {"move_footprint", "add_footprint", "repeat_layout"}
+
+
+def _what_it_does_to_the_placement(draft: Draft) -> List[str]:
+    """Compare how long the connections are and how often they cross."""
+    if not draft.design.is_board or not any(edit.get("action") in _PLACING for edit in draft.edits):
+        return []
+    name = draft.design.root.name
+    before, after = (score_of(files[name].decode("utf-8")) for files in (draft.before, draft.after))
+    return [said] if (said := compare_placements(before, after)) else []
+
+
 def _broken_requirements(draft: Draft) -> List[str]:
     """Return what the user asked for and would no longer have."""
     if draft.design.is_board:
@@ -351,7 +365,7 @@ class DraftStore:
                 if taken := [name for name in draft.after if name not in before and (design.folder / name).exists()]:
                     raise EditError(f"There is already a file {taken[0]} in the project. Give the sheet another file name.")
             draft.pictures = self._draw(draft, root)
-        draft.about = list(about)
+        draft.about = [*about, *_what_it_does_to_the_placement(draft)]
         self._note_format(draft)
         draft.notes += _broken_requirements(draft)
         with self._lock:
@@ -451,7 +465,7 @@ class DraftStore:
                     ) from None
                 notes += editor.notes
 
-            if has_fills or any(change.get("action") == "add_zone" for change in changes):
+            if has_fills or any(change.get("action") in ("add_zone", "route") for change in changes):
                 document.refill_zones(max_poll_seconds=120, poll_interval_seconds=0.05)
             new = take_snapshot(document)
             changed = compare(old, new)
@@ -473,7 +487,9 @@ class DraftStore:
             touched = {item.id for item in (*changed.created, *(after for _, after in changed.updated))}
             marks = [] if design.is_board else new_and_fixed(old_marks, check_legibility(document, touched))[0]
             places = _places(document, new)
-            added, fixed = new_and_fixed(old_issues, issues)
+            added, fixed = (
+                new_and_fixed_on_board(old_issues, old, issues, new) if design.is_board else new_and_fixed(old_issues, issues)
+            )
             document.save()
             sheets = {
                 sheet_key(sheet): Sheet(

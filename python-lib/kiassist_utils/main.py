@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import Any, Callable, Dict, List, Optional
 import webview
 
 from .api_key import ApiKeyStore
@@ -30,7 +30,7 @@ from .chat_tools import (
 from .local_llm import LocalModelManager
 from .design_api import DesignCalls
 from .kicad.design import current_file, fingerprint
-from .kicad import selection as kicad_selection, setup as kicad_setup
+from .kicad import router_install, selection as kicad_selection, setup as kicad_setup
 from .kicad.drafts import drafts
 from .kicad.session import KiCadError, running_editors
 from .recent_projects import RecentProjectsStore, validate_kicad_project_path, find_file_in_dir
@@ -6617,6 +6617,24 @@ class KiAssistAPI(DesignCalls):
         except (KiCadError, OSError) as exc:
             return {"success": False, "error": str(exc)}
         return self.get_kicad_setup()
+
+    def get_router(self) -> Dict[str, Any]:
+        """Say if the program that routes boards is installed, and what installing it means."""
+        return {"success": True, **router_install.router_status()}
+
+    def install_router(self) -> Dict[str, Any]:
+        """Download it; the user has read what it is.  Takes a minute or two."""
+        return self._change_router(router_install.install_router)
+
+    def remove_router(self) -> Dict[str, Any]:
+        return self._change_router(router_install.remove_router)
+
+    def _change_router(self, change: Callable[[], Any]) -> Dict[str, Any]:
+        try:
+            change()
+        except (KiCadError, OSError) as exc:
+            return {**self.get_router(), "success": False, "error": str(exc)}
+        return self.get_router()
 
     def open_dock(self) -> Dict[str, Any]:
         """Show the dock in a small window that stays above KiCad."""

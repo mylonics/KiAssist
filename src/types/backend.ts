@@ -454,6 +454,21 @@ export interface KiCadSetup extends ApiResult {
   panel_address?: string;
 }
 
+/** The program that routes boards, and what installing it means. */
+export interface RouterStatus extends ApiResult {
+  installed?: boolean;
+  installing?: boolean;
+  supported?: boolean;
+  name?: string;
+  version?: string;
+  licence?: string;
+  website?: string;
+  folder?: string;
+  /** Only while it is not installed. */
+  download_mb?: number;
+  disk_mb?: number;
+}
+
 export interface StartStreamResult extends ApiResult {
   stream_id?: string;
   session_id?: string;
@@ -928,6 +943,9 @@ export interface BackendApi {
   cancel_stream: (streamId?: string | null) => Promise<ApiResult>;
   get_kicad_setup: () => Promise<KiCadSetup>;
   set_up_kicad: () => Promise<KiCadSetup>;
+  get_router: () => Promise<RouterStatus>;
+  install_router: () => Promise<RouterStatus>;
+  remove_router: () => Promise<RouterStatus>;
   open_dock: () => Promise<ApiResult>;
   open_main_window: () => Promise<ApiResult>;
   get_draft: (draftId: string) => Promise<ApiResult & { draft?: DraftSummary }>;

@@ -54,9 +54,11 @@ from .kicad.order_check import check_for_order
 from .kicad.part_check import PartChecks, compare_with_datasheet, subject_of_library, subject_of_part
 from .kicad.part_search import search_parts
 from .kicad.pictures import design_picture
+from .kicad.placement import placement_of
 from .kicad.png import data_url
 from .kicad.power_tree import pinout, power_tree
 from .kicad.requirements_check import Requirement, Requirements, check_requirements
+from .kicad.router_install import install_router
 from .kicad.rules import check_circuit
 from .kicad.session import KiCadError, running_editors
 from .kicad.simulation import simulate
@@ -1348,6 +1350,8 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
     * add_zone: net, [layers, points, clearance, min_width, solid, priority].  The whole board without points.
     * add_keepout: points, or x, y, width and height; [layers, no (tracks, vias, copper, pads, footprints), name]
     * repeat_layout: source (a sheet, e.g. ``"/Ch1/"``), [targets, dx, dy].  Other copies of that sheet get its layout.
+    * route: [nets].  Draws the tracks that are missing with a separate router, everything without nets.  Tracks that
+      are there stay.  Place the parts, the outline and set the net classes first.  Takes from seconds to 15 minutes.
     * set_net_class: name, [nets (or patterns like ``"/USB_*"``), clearance, track_width, via_diameter, via_drill,
       diff_pair_width, diff_pair_gap]
     * set_minimums: [board_maker (jlcpcb), clearance, track_width, via_diameter, hole, ring, edge_clearance,
@@ -2490,6 +2494,24 @@ def pcb_get_rules(path: str) -> Dict[str, Any]:
 
 
 @_tool
+def pcb_score_placement(path: str) -> Dict[str, Any]:
+    """Say how good the parts of a board are placed for routing: length and crossings of the missing connections.
+
+    Use it to compare two placements of the same board, the lower score is better.  It knows nothing about heat,
+    noise or how the board is used.
+
+    Args:
+        path: Absolute path of the project, schematic or board.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
+        return _err(err)
+    try:
+        return _ok(placement_of(path).to_dict())
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
 def board_fit_print(path: str) -> Dict[str, Any]:
     """Make a PDF of the board in its real size, to print and lay the parts and the enclosure on before it is ordered.
 
@@ -2500,6 +2522,19 @@ def board_fit_print(path: str) -> Dict[str, Any]:
         return _err(err)
     try:
         return _ok(fit_print(path))
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def router_install() -> Dict[str, Any]:
+    """Download the router that the action ``route`` of ``kicad_draft`` needs: KiCadRoutingTools, free, MIT licence.
+
+    About 80 MB with a Python of its own, 270 MB on the disk, all in KiAssist's folder.  Takes a minute or two.
+    Only once ``route`` said that it is missing, and only when the user agreed.
+    """
+    try:
+        return _ok(install_router())
     except KiCadError as exc:
         return _err(str(exc))
 

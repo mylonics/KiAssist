@@ -75,7 +75,7 @@ RULES: Dict[str, ToolRule] = {
         "library_search", "part_search", "part_lookup", "web_search", "block_list", "block_draft",
         "design_check", "design_power_tree", "design_pinout", "design_bom", "design_compare",
         "order_check", "simulate_circuit", "datasheet_read", "calculate",
-        "design_firmware_pins", "design_bench_plan", "part_check_pins", "pcb_get_rules",
+        "design_firmware_pins", "design_bench_plan", "part_check_pins", "pcb_get_rules", "pcb_score_placement",
     ),
     # Schematics and boards.  What a draft does is only known from the draft
     # itself, see _review_draft.
@@ -99,6 +99,10 @@ RULES: Dict[str, ToolRule] = {
     ),
     "order_files": _write("Make the files to order the board"),
     "board_fit_print": _write("Make a PDF of the board in its real size"),
+    "router_install": ToolRule(
+        Access.WRITE, "Download and install the router KiCadRoutingTools (free, MIT licence, about 80 MB) from GitHub and "
+        "PyPI into KiAssist's own folder. It runs as a program on this computer", (), new_place=True,
+    ),
     "block_save": _write("Keep the circuit block {block}", "project_path"),
     "project_write_memory": _write("Replace the project notes (KIASSIST.md)", "project_path"),
     "project_requirement": _write("Change the requirements: {action} {text}{requirement_id}", "project_path"),
@@ -242,6 +246,6 @@ def annotations(name: str) -> Dict[str, bool]:
         "destructiveHint": rule.access is Access.DELETE,
         "openWorldHint": name in (
             "web_search", "part_search", "part_lookup", "part_import", "datasheet_read", "part_check_pins", "design_bom",
-            "order_check",
+            "order_check", "router_install",
         ),
     }

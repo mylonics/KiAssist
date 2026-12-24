@@ -21,6 +21,8 @@ import pytest
 
 from kiassist_utils.ai.base import AIChunk, AIMessage, AIResponse
 from kiassist_utils.context.history import ConversationStore
+from kiassist_utils.kicad import router_install
+from kiassist_utils.kicad.session import KiCadError
 
 # ---------------------------------------------------------------------------
 # Access the main module via sys.modules (avoids the __init__.py function
@@ -1194,3 +1196,24 @@ class TestReviewAndShow:
         provider.supports_tool_calling = lambda: False
         monkeypatch.setattr(opened, "_get_or_create_provider", lambda model: provider)
         assert "can use tools" in opened.start_review(True)["error"]
+
+
+class TestRouter:
+    """The program that routes boards, in the settings."""
+
+    def test_install_and_remove(self, api, monkeypatch):
+        there = []
+        monkeypatch.setattr(router_install, "install_router", lambda: there.append(1))
+        monkeypatch.setattr(router_install, "remove_router", there.clear)
+        monkeypatch.setattr(router_install, "find_router", lambda: there or None)
+        before = api.get_router()
+        assert before["success"] and not before["installed"] and before["licence"] == "MIT" and before["download_mb"] > 0
+        assert api.install_router()["installed"] and not api.remove_router()["installed"]
+
+    def test_it_says_why_it_did_not_work(self, api, monkeypatch):
+        def fail():
+            raise KiCadError("There is no internet.")
+
+        monkeypatch.setattr(router_install, "install_router", fail)
+        answer = api.install_router()
+        assert (answer["success"], answer["error"], answer["installed"]) == (False, "There is no internet.", False)

@@ -114,6 +114,8 @@ class PCBBoard:
     footprints: List[PCBFootprint] = field(default_factory=list)
     tracks: List[PCBTrack] = field(default_factory=list)
     vias: List[PCBVia] = field(default_factory=list)
+    poured: List[str] = field(default_factory=list)  #: nets with a copper area
+    edge: List[Position] = field(default_factory=list)  #: points on the outline
 
     @classmethod
     def load(cls, path: str | os.PathLike) -> "PCBBoard":
@@ -174,10 +176,29 @@ class PCBBoard:
                 drill=_number(node, "drill", default=0.8), layer_from=_text(node, "layers", 1, "F.Cu"),
                 layer_to=_text(node, "layers", 2, "B.Cu"), net=net_of(node), uuid=_text(node, "uuid"),
             ))
+        zones = [node for node in _find_all(tree, "zone") if not _find(node, "keepout")]
+        board.poured = sorted({net_of(node) for node in zones} - {""})
+        board.edge = _outline_points(tree)
         used: List[Any] = [*(pad for fp in board.footprints for pad in fp.pads), *board.tracks, *board.vias]
         found = {*names.values(), *(item.net for item in used), *(net_of(z) for z in _find_all(tree, "zone"))}
         board.nets = sorted(found - {""})
         return board
+
+
+def _outline_points(tree: List[SExpr]) -> List[Position]:
+    """Return points on the lines that are drawn on Edge.Cuts, enough for how far they reach."""
+    found = []
+    for shape in tree[1:]:
+        if not isinstance(shape, list) or not str(shape[0]).startswith("gr_") or _text(shape, "layer") != "Edge.Cuts":
+            continue
+        if center := _find(shape, "center"):
+            middle, end = _parse_position(["at", *center[1:]]), _point(shape, "end")
+            radius = math.hypot(end.x - middle.x, end.y - middle.y)
+            found += [Position(middle.x + x * radius, middle.y + y * radius) for x, y in ((-1, 0), (1, 0), (0, -1), (0, 1))]
+            continue
+        found += [_point(shape, tag) for tag in ("start", "mid", "end") if _find(shape, tag)]
+        found += [Position(float(p[1]), float(p[2])) for p in _find_all(_find(shape, "pts") or [], "xy") if len(p) > 2]
+    return found
 
 
 def _placement(node: List[SExpr]) -> Position:

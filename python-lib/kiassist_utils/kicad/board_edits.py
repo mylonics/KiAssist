@@ -15,6 +15,7 @@ from .board_rules import RULE_EDITS, RuleEditor
 from .circuit import reference_key
 from .geometry import MM, mm
 from .repeat_layout import repeat_layout
+from .router import route
 from .schematic_edits import EditError, check_edit
 
 #: ``action: (required, optional)`` keys.
@@ -29,6 +30,7 @@ EDITS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
     "add_zone": (("net",), ("layers", "points", "clearance", "min_width", "solid", "priority")),
     "add_keepout": ((), ("points", "x", "y", "width", "height", "layers", "no", "name")),
     "repeat_layout": (("source",), ("targets", "dx", "dy")),
+    "route": ((), ("nets",)),
     "remove": ((), ("references", "ids")),
     **RULE_EDITS,
 }
@@ -279,6 +281,11 @@ class BoardEditor:
 
     def _repeat_layout(self, **more: Any) -> str:
         return repeat_layout(self._board, notes=self.notes, **more)
+
+    def _route(self, nets: Sequence[str] = ()) -> str:
+        if isinstance(nets, str):
+            nets = [nets]
+        return route(self._board, self._layer, list(dict.fromkeys(self._net(net).name for net in nets)), self.notes)
 
     def _remove(self, references: Sequence[str] = (), ids: Sequence[str] = ()) -> str:
         if isinstance(references, str) or isinstance(ids, str):
