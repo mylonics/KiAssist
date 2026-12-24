@@ -495,7 +495,7 @@ def test_a_message_with_tools(api, program, monkeypatch):
     assert started["success"], started
     api._run.thread.join(30)
     assert api._run.error is None or api._run.error == ""
-    assert ran == ["schematic_open", "pcb_open"]
+    assert sorted(ran) == ["pcb_open", "schematic_open"]  # at the same time
     assert "schematic_open is fine" in api._run.text and "pcb_open is fine" in api._run.text
     # Every tool at once, as they cannot be added later.
     assert program.got("tools") == [["schematic_open", "pcb_open", "kicad_erc"]]

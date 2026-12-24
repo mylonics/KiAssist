@@ -49,6 +49,7 @@ from typing import (
 from ..proc_utils import bind_child_lifetime
 from .base import (
     AIChunk, AIImage, AIMessage, AIProvider, AIProviderError, AIResponse, AIToolCall, AIToolResult, ToolSchema,
+    mark,
 )
 
 logger = logging.getLogger(__name__)
@@ -315,19 +316,6 @@ class JsonProcess:
 # One chat
 # ---------------------------------------------------------------------------
 
-_Mark = Tuple[str, str, Tuple[str, ...], Tuple[str, ...]]
-
-
-def _mark(message: AIMessage) -> _Mark:
-    """Return what tells a message from others."""
-    return (
-        message.role,
-        message.content.strip(),
-        tuple(call.id for call in message.tool_calls),
-        tuple(result.tool_call_id for result in message.tool_results),
-    )
-
-
 def _what_changed(old: str, new: str) -> str:
     """Return the difference between two system prompts, for the model.
 
@@ -358,7 +346,7 @@ class AgentSession(ABC):
         #: The model's limit, once the program has told it.
         self.context_window = 0
         #: The messages that the program knows.
-        self.seen: List[_Mark] = []
+        self.seen: List[Tuple[Any, ...]] = []
         #: Ends a chat that nobody continues.
         self.idle: Optional[threading.Timer] = None
         #: Calls that the program waits for.
@@ -378,7 +366,7 @@ class AgentSession(ABC):
         """Return what *messages* add to this chat.  Empty when they belong to another one."""
         known = len(self.seen)
         new = list(messages[known:])
-        if not new or not known or [_mark(m) for m in messages[:known]] != self.seen:
+        if not new or not known or [mark(m) for m in messages[:known]] != self.seen:
             return []
         if any(self.tools.get(tool["name"]) != tool for tool in tools):
             return []
@@ -639,9 +627,9 @@ class AgentCliProvider(AIProvider):
                     if session.context_window:
                         self._context_windows[self.program.command, self._model_name] = session.context_window
                     if tools:
-                        session.seen = [_mark(message) for message in messages]
+                        session.seen = [mark(message) for message in messages]
                         if text.strip() or chunk.tool_calls:
-                            session.seen.append(_mark(AIMessage("assistant", text, tool_calls=chunk.tool_calls)))
+                            session.seen.append(mark(AIMessage("assistant", text, tool_calls=chunk.tool_calls)))
                         self._keep(session)
                         finished = True
                 yield chunk

@@ -229,6 +229,16 @@ def parse_tool_arguments(raw: Optional[str]) -> Tuple[Dict[str, Any], str]:
     return parsed, ""
 
 
+def mark(message: AIMessage) -> Tuple[str, str, Tuple[str, ...], Tuple[str, ...]]:
+    """Return what tells a message from others, whether it comes from the disk or was just sent."""
+    return (
+        message.role,
+        message.content.strip(),
+        tuple(call.id for call in message.tool_calls),
+        tuple(result.tool_call_id for result in message.tool_results),
+    )
+
+
 def transcript(messages: Sequence[AIMessage]) -> str:
     """Write *messages* out as plain text, for a model that gets them in one piece."""
     lines: List[str] = []

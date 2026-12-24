@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import tempfile
+import threading
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
@@ -223,6 +224,8 @@ def circuit_of(schematic: Any) -> Circuit:
 
 #: The design last asked for, since questions about one design come in a row.
 _last: Optional[Tuple[Path, Files, Circuit]] = None
+#: Tools that run at the same time mostly want the same circuit.  The first reads it, the others wait for it.
+_reading = threading.Lock()
 
 
 def read_circuit(path: str | os.PathLike) -> Circuit:
@@ -246,15 +249,16 @@ def read_circuit(path: str | os.PathLike) -> Circuit:
 def circuit_of_files(design: Design, files: Files) -> Circuit:
     """Return the circuit in *files*, a version of the schematic *design*."""
     global _last
-    if _last and _last[:2] == (design.root, files):
-        return _last[2]
-    if find_kicad_cli(MIN_API_VERSION) is None:
-        raise KiCadError("KiAssist needs KiCad 11 or newer to read the nets of a design, and it was not found.")
-    with tempfile.TemporaryDirectory(prefix="kiassist-nets-", ignore_cleanup_errors=True) as folder:
-        with windowless(write_copy(design, files, Path(folder).resolve())) as kicad:
-            circuit = circuit_of(kicad.get_schematic())
-    _last = (design.root, files, circuit)
-    return circuit
+    with _reading:
+        if _last and _last[:2] == (design.root, files):
+            return _last[2]
+        if find_kicad_cli(MIN_API_VERSION) is None:
+            raise KiCadError("KiAssist needs KiCad 11 or newer to read the nets of a design, and it was not found.")
+        with tempfile.TemporaryDirectory(prefix="kiassist-nets-", ignore_cleanup_errors=True) as folder:
+            with windowless(write_copy(design, files, Path(folder).resolve())) as kicad:
+                circuit = circuit_of(kicad.get_schematic())
+        _last = (design.root, files, circuit)
+        return circuit
 
 
 # ------------------------------------------------------------ without KiCad
