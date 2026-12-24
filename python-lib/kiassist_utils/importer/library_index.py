@@ -25,7 +25,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar, Dict, List, Optional, Tuple
+from typing import Any, ClassVar, Collection, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -388,6 +388,10 @@ class LibraryIndex:
             return [_symbol_result(sym) for sym in symbols[:max_results]]
         footprints = sorted((f for f in self._footprints if f.library == library_name), key=lambda f: f.name)
         return [{"library": fp.library, "name": fp.name, "path": fp.path} for fp in footprints[:max_results]]
+
+    def symbols_in(self, libraries: Collection[str]) -> List[SymbolEntry]:
+        """Return every symbol of these libraries, with all its texts."""
+        return [symbol for symbol in self._symbols if symbol.library in libraries]
 
     # ------------------------------------------------------------------
     # Status

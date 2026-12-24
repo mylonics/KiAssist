@@ -1007,7 +1007,7 @@ async function doSaveToLibrary(
   <div class="details-panel">
     <!-- Header -->
     <div class="details-header">
-      <button class="back-btn" @click="emit('close')" title="Back to chat">
+      <button class="back-btn" @click="emit('close')" title="Back">
         <span class="material-icons">close</span>
       </button>
       <span class="material-icons header-icon">check_circle</span>

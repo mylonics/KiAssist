@@ -47,6 +47,7 @@ from .kicad.fabrication import PackageOptions, make_package
 from .kicad.findings import Dismissals
 from .kicad.libraries import check_library
 from .kicad.order_check import check_for_order
+from .kicad.part_search import search_parts
 from .kicad.pictures import design_picture
 from .kicad.png import data_url
 from .kicad.power_tree import pinout, power_tree
@@ -1827,6 +1828,42 @@ def project_create(directory: str, name: str) -> Dict[str, Any]:
 
 
 @_tool
+def part_search(
+    words: str, path: str = "", max_price: Optional[float] = None, quantity: int = 1,
+    order: Literal["common", "price"] = "common", limit: int = 6,
+) -> Dict[str, Any]:
+    """Find a part by what it has to do, when there is no part number yet.
+
+    ``in_design`` and ``in_libraries`` are parts the user already has: offer
+    those first.  ``found`` are parts from JLCPCB's catalogue with their values
+    (``specs``), stock and price.  Only *words* is sent there.  ``not_said``
+    lists the words that the entry of a part does not confirm: look them up in
+    its datasheet before you recommend it.
+
+    Args:
+        words:     The kind of part, then its values, as a catalogue has them:
+                   ``"LDO 3.3V 500mA SOT-23-5"``, ``"DC-DC Converters 5V 3A"``,
+                   ``"24-bit ADC SPI"``.  No sentences and no signs such as
+                   ``<``.  Fewer words find more.
+        path:      Absolute path of the project, schematic or board, to look
+                   through its parts and libraries too.
+        max_price: The most one part may cost in US dollars.
+        quantity:  How many are bought, which decides the price and if the stock is enough.
+        order:     ``"common"``: basic parts and large stocks first.
+                   ``"price"``: the cheapest first.
+        limit:     Most parts from the catalogue.
+    """
+    if path and (err := _validate_path(path, allowed_extensions=_DESIGN)):
+        return _err(err)
+    try:
+        return _ok(search_parts(
+            words, path, max_price=max_price, quantity=quantity, order=order, limit=limit,
+        ).to_dict())
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
 def part_lookup(query: str) -> Dict[str, Any]:
     """Look up a part by MPN, supplier PN, or LCSC number — read-only.
 
@@ -1835,8 +1872,8 @@ def part_lookup(query: str) -> Dict[str, Any]:
     Use this **before** :func:`part_import` so the user can confirm the
     correct part was found, especially when the query is ambiguous.
 
-    The agent should call this tool whenever the user says "find a part
-    for …" or pastes an MPN they want to validate.
+    The agent should call this tool whenever the user pastes a part number
+    they want to validate.  Without a number, use :func:`part_search`.
 
     Args:
         query: Manufacturer Part Number (e.g. ``"STM32F103C8T6"``),

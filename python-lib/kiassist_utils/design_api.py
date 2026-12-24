@@ -22,6 +22,7 @@ from .kicad.circuit import Circuit, read_circuit
 from .kicad.design import find_design
 from .kicad.fabrication import NotReady, PackageOptions, make_package
 from .kicad.order_check import check_for_order, same_parts
+from .kicad.part_search import Order, search_parts
 from .kicad.power_tree import pinout, power_tree
 from .kicad.requirements_check import Requirements
 from .kicad.session import KiCadError
@@ -178,13 +179,14 @@ class DesignCalls:
 
     # ------------------------------------------------------------- slow work
 
-    def _job(self, work: Callable[[str], Mapping[str, Any]]) -> Dict[str, Any]:
+    def _job(self, work: Callable[[str], Mapping[str, Any]], *, needs_design: bool = True) -> Dict[str, Any]:
         """Run *work* on the open design; one at a time, since each keeps KiCad busy.
 
         The event ``job`` says how it goes, and :meth:`cancel_design_job` stops it.
+        Work that does not need a design gets ``""`` when none is open.
         """
         path = self._design_path()
-        if not path:
+        if needs_design and not path:
             return {"success": False, "error": _NO_PROJECT}
         if not self._job_lock.acquire(blocking=False):
             return {"success": False, "error": "KiAssist is still working on something else here. Stop it or wait."}
@@ -265,6 +267,18 @@ class DesignCalls:
             return {"bom": bom.to_dict()}
 
         return self._job(work)
+
+    def find_parts(
+        self, words: str, max_price: Optional[float] = None, quantity: int = 1, order: Order = "common",
+    ) -> Dict[str, Any]:
+        """Look for a part among those the user has and at JLCPCB, see :func:`~.kicad.part_search.search_parts`."""
+        def work(path: str) -> Dict[str, Any]:
+            found = search_parts(
+                words, path, max_price=max_price, quantity=quantity, order=order, limit=12, progress=self._say,
+            )
+            return {"parts": found.to_dict()}
+
+        return self._job(work, needs_design=False)
 
     def save_bom(self, boards: int = 1, style: str = "general") -> Dict[str, Any]:
         """Write the parts list as CSV next to the project, ``style`` as in :func:`~.kicad.bom.to_csv`."""

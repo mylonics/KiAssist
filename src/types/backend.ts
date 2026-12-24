@@ -334,6 +334,41 @@ export interface Offer {
   checked: string;
 }
 
+export type PartOrder = 'common' | 'price';
+
+/** A part in JLCPCB's catalogue. */
+export interface FoundPart {
+  mpn: string;
+  manufacturer: string;
+  lcsc: string;
+  category: string;
+  package: string;
+  /** Its values by name, such as "Output Voltage". */
+  specs: Record<string, string>;
+  /** Only when there are no `specs`. */
+  description?: string;
+  stock: number;
+  basic: boolean;
+  min_quantity: number;
+  /** In US dollars, for the quantity that was asked for. */
+  unit_price: number | null;
+  datasheet: string;
+  url: string;
+  /** The words of the search that its entry does not confirm. */
+  not_said: string[];
+}
+
+export interface PartSearch {
+  searched: string;
+  quantity: number;
+  in_design: {
+    references: string[]; value: string; footprint: string; mpn: string; lcsc: string; description: string; not_said: string[];
+  }[];
+  in_libraries: { lib_id: string; value: string; description: string; footprint: string; not_said: string[] }[];
+  found: FoundPart[];
+  notes: string[];
+}
+
 export interface BomLine {
   references: string[];
   quantity: number;
@@ -895,6 +930,9 @@ export interface BackendApi {
   get_pinout: (reference: string) => Promise<ApiResult & { pins?: PinoutRow[] }>;
   get_requirements: () => Promise<ApiResult & { requirements: { id: string; text: string }[] }>;
   remove_requirement: (id: string) => Promise<ApiResult>;
+  find_parts: (
+    words: string, maxPrice: number | null, quantity: number, order: PartOrder,
+  ) => Promise<ApiResult & { parts?: PartSearch }>;
   get_bom: (boards: number, prices: boolean) => Promise<ApiResult & { bom?: Bom }>;
   save_bom: (boards: number, style: 'general' | 'jlcpcb') => Promise<ApiResult & { path?: string }>;
   check_order: () => Promise<ApiResult & { check?: OrderCheck }>;

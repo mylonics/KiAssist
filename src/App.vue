@@ -7,6 +7,7 @@ import LlmActivityPanel from './components/LlmActivityPanel.vue';
 import ProjectContextPanel from './components/ProjectContextPanel.vue';
 import SymbolImporter from './components/SymbolImporter.vue';
 import VariantImporter from './components/VariantImporter.vue';
+import PartSearch from './components/PartSearch.vue';
 import LibraryScanner from './components/LibraryScanner.vue';
 import LibraryScanResults from './components/LibraryScanResults.vue';
 import DesignView from './components/DesignView.vue';
@@ -16,6 +17,7 @@ import ImportConflictDialog from './components/ImportConflictDialog.vue';
 import { useAppSettings } from './composables/useAppSettings';
 import { useDesign } from './composables/useDesign';
 import { useLibraryScanner } from './composables/useLibraryScanner';
+import { usePartSearch } from './composables/usePartSearch';
 import { waitForApi } from './composables/useApi';
 import { combineParts, isSamePart } from './importer/combineParts';
 import type { ImportedComponent } from './types/importer';
@@ -31,8 +33,22 @@ const settingsTab = ref<'models' | 'kicad' | 'fields' | 'libraries' | 'variants'
 const settingsProvider = ref<string | undefined>(undefined);
 const { hasResults: scannerHasResults } = useLibraryScanner();
 const { isOpen: designIsOpen, open: openDesign } = useDesign();
+const { isOpen: partSearchIsOpen, open: openPartSearch } = usePartSearch();
+/** The search is behind the part that was picked from it, and comes back when that is closed. */
+const partSearchWaits = ref(false);
 // The view that was asked for last is shown.
-watch(scannerHasResults, (has) => { if (has) designIsOpen.value = false; });
+watch(scannerHasResults, (has) => { if (has) designIsOpen.value = partSearchIsOpen.value = false; });
+
+function findPart() {
+  designIsOpen.value = partSearchWaits.value = false;
+  openPartSearch();
+}
+
+function showImporter() {
+  designIsOpen.value = false;
+  partSearchWaits.value ||= partSearchIsOpen.value;
+  partSearchIsOpen.value = false;
+}
 
 // Load settings from backend on startup
 const { loadFieldDefaultsFromBackend, loadLibraryDefaultsFromBackend } = useAppSettings();
@@ -91,12 +107,13 @@ const pendingImport = ref<{ component: ImportedComponent; warnings: string[] } |
 
 function openPart(component: ImportedComponent, warnings: string[]) {
   importedPartKey.value += 1;
-  designIsOpen.value = false;
+  showImporter();
   importedComponent.value = component;
   importWarnings.value = warnings;
 }
 
 function addToOpenPart(component: ImportedComponent, warnings: string[]) {
+  showImporter();
   importedComponent.value = combineParts(importedComponent.value!, component);
   importWarnings.value = warnings;
 }
@@ -119,18 +136,20 @@ function handleImporterClose() {
   importedComponent.value = null;
   importWarnings.value = [];
   symbolImporter.value?.resetImporter();
+  if (partSearchWaits.value) partSearchIsOpen.value = true;
+  partSearchWaits.value = false;
 }
 
 function handleContextQuestionsReady(questions: Array<{ question: string; suggestions: string[] }>) {
   // The questions are answered in the chat, so make sure it's visible.
   if (importedComponent.value) handleImporterClose();
-  designIsOpen.value = false;
+  designIsOpen.value = partSearchIsOpen.value = false;
   chatBox.value?.startContextQA(questions);
 }
 
-/** Something in the design view is for the assistant to solve. */
+/** Something in the design view or the part search is for the assistant to solve. */
 function askAssistant(text: string) {
-  designIsOpen.value = false;
+  designIsOpen.value = partSearchIsOpen.value = false;
   void chatBox.value?.ask(text);
 }
 </script>
@@ -145,6 +164,10 @@ function askAssistant(text: string) {
         <button class="settings-btn" @click="openDesign()" title="Check the design, its supplies, parts list, order files and versions">
           <span class="material-icons settings-btn-icon">fact_check</span>
           <span class="settings-btn-text">Check and order</span>
+        </button>
+        <button class="settings-btn" @click="findPart" title="Find a part by what it has to do, with stock and price">
+          <span class="material-icons settings-btn-icon">manage_search</span>
+          <span class="settings-btn-text">Find a part</span>
         </button>
         <div class="left-panel-divider"></div>
         <SymbolImporter
@@ -166,6 +189,7 @@ function askAssistant(text: string) {
     </aside>
     <main class="chat-panel">
       <DesignView v-if="designIsOpen" @ask="askAssistant" />
+      <PartSearch v-else-if="partSearchIsOpen" @ask="askAssistant" @component-imported="handleComponentImported" />
       <ImporterDetails
         v-else-if="importedComponent"
         :key="importedPartKey"
@@ -178,7 +202,7 @@ function askAssistant(text: string) {
            the conversation survives while the importer or scan results
            are shown. -->
       <ChatBox
-        v-show="!importedComponent && !scannerHasResults && !designIsOpen"
+        v-show="!importedComponent && !scannerHasResults && !designIsOpen && !partSearchIsOpen"
         ref="chatBox"
         :activityPanel="activityPanel"
       />

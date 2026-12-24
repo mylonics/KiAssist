@@ -8,6 +8,7 @@ AI assistance for KiCad: a desktop app that chats about your project, reads and 
 - **Checks with evidence.** Electrical rules, your own requirements and, if you like, a model that compares the design with the datasheets. Each finding says how it is known, and what nobody looked at is listed too.
 - **Up to the order.** Supplies and pinouts at a glance, a parts list with stock and prices, a check before you order, the files for the board maker, and what changed since an earlier version.
 - **Beside your schematic.** The dock sits in KiCad's Schematic Editor and knows what you selected. The same tools also work in Claude Code.
+- **Find a part.** Say what it has to do. KiAssist looks through your design and libraries first, then lists parts from JLCPCB with their values, stock and price, side by side if you like, and imports the one you pick.
 - **Library tools.** You can import parts (LCSC, ZIP, KiCad libraries), generate symbols with AI, and scan and fix libraries.
 - **Desktop app.** The window is Python + [pywebview](https://pywebview.flowrl.com/) + Vue 3, the dock is React, and it runs on Windows, macOS and Linux.
 

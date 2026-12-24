@@ -578,7 +578,7 @@ def same_part_number(a: str, b: str) -> bool:
     return bool(left) and left == right
 
 
-def jlcpcb_parts(keyword: str, limit: int = 10) -> List[Dict[str, Any]]:
+def jlcpcb_parts(keyword: str, limit: int = 10, *, basic: bool = False, specs: bool = False) -> List[Dict[str, Any]]:
     """Search JLCPCB's catalogue for a part number or a description.
 
     Works for parts that are out of stock elsewhere, because JLCPCB keeps its
@@ -586,13 +586,19 @@ def jlcpcb_parts(keyword: str, limit: int = 10) -> List[Dict[str, Any]]:
     ``description``, ``datasheet``, ``package``, ``category``, ``stock``,
     ``basic``, ``min_qty``, ``url`` and ``price_breaks`` (quantity and price
     per part in US dollars, smallest quantity first).
+
+    Args:
+        limit: At most 100, or JLCPCB answers nothing.
+        basic: Only ask for basic parts, which are always on JLCPCB's machines.
+        specs: Also return ``specs``, what the part can do by name, such as
+               ``{"Output Voltage": "3.3V"}``.
     """
     try:
         from easyeda2kicad.easyeda.easyeda_api import EasyedaApi  # type: ignore
 
         api = EasyedaApi()
         _rate_limit("jlcpcb")
-        data = api.search_jlcpcb_components(keyword, page_size=limit)
+        data = api.search_jlcpcb_components(keyword, page_size=limit, part_type="base" if basic else None)
     except ImportError:
         logger.debug("easyeda2kicad not available for JLCPCB search")
         return []
@@ -616,6 +622,7 @@ def jlcpcb_parts(keyword: str, limit: int = 10) -> List[Dict[str, Any]]:
                 {"quantity": step["qty"], "price": step["price"]}
                 for step in hit.get("price_breaks") or [] if step.get("qty") and step.get("price") is not None
             ],
+            **({"specs": {spec["name"]: spec["value"] for spec in hit.get("attributes") or []}} if specs else {}),
         }
         for hit in data.get("results") or []
     ]

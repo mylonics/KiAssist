@@ -1145,6 +1145,28 @@ class TestReviewAndShow:
         thread.join(5)
         assert not answers[0]["success"] and answers[0]["cancelled"]
 
+    def test_parts_are_found_with_and_without_a_project(self, api, tmp_path, monkeypatch):
+        from kiassist_utils.kicad.part_search import PartSearch
+        from kiassist_utils.kicad.session import KiCadError
+
+        asked = []
+
+        def search(words, path, **more):
+            asked.append((words, path, more["max_price"], more["quantity"], more["order"]))
+            more["progress"]("Asking JLCPCB")
+            if words == "nobody":
+                raise KiCadError("JLCPCB did not answer. Try again later.")
+            return PartSearch([words], more["quantity"])
+
+        monkeypatch.setattr("kiassist_utils.design_api.search_parts", search)
+        assert api.find_parts("LDO")["parts"]["searched"] == "LDO"
+        for name in ("board.kicad_pro", "board.kicad_sch"):
+            (tmp_path / name).write_text("")
+        assert api.set_project_path(str(tmp_path))["success"]
+        assert api.find_parts("LDO", 0.5, 10, "price")["success"]
+        assert asked == [("LDO", "", None, 1, "common"), ("LDO", str(tmp_path / "board.kicad_sch"), 0.5, 10, "price")]
+        assert api.find_parts("nobody") == {"success": False, "error": "JLCPCB did not answer. Try again later."}
+
     def test_supplies_pins_and_requirements(self, opened):
         from kiassist_utils.kicad.requirements_check import Requirements
 
