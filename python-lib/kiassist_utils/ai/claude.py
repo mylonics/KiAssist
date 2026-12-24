@@ -33,6 +33,7 @@ from typing import AbstractSet, Any, AsyncIterator, Dict, List, Optional, Tuple
 from .base import (
     EFFORT_LEVELS,
     AIChunk,
+    AIImage,
     AIMessage,
     AIProvider,
     AIProviderError,
@@ -250,7 +251,10 @@ def _messages_to_claude(
             continue
 
         if msg.role == "user":
-            if msg.content.strip():
+            if msg.images:
+                text = [{"type": "text", "text": msg.content}] if msg.content.strip() else []
+                result.append({"role": "user", "content": [*map(_image_block, msg.images), *text]})
+            elif msg.content.strip():
                 result.append({"role": "user", "content": msg.content})
 
         elif msg.role == "assistant":
@@ -278,16 +282,24 @@ def _messages_to_claude(
                     {"type": "tool_reference", "tool_name": name}
                     for name in tr.tool_names if name in tool_names
                 ]
+                pictures = [{"type": "text", "text": tr.content}, *map(_image_block, tr.images)] if tr.images else None
                 content.append({
                     "type": "tool_result",
                     "tool_use_id": tr.tool_call_id,
-                    "content": references or tr.content,
+                    "content": references or pictures or tr.content,
                     "is_error": tr.is_error,
                 })
             if content:
                 result.append({"role": "user", "content": content})
 
     return result
+
+
+def _image_block(image: AIImage) -> Dict[str, Any]:
+    return {
+        "type": "image",
+        "source": {"type": "base64", "media_type": image.media_type, "data": image.base64},
+    }
 
 
 @dataclass(frozen=True)
@@ -420,6 +432,9 @@ class ClaudeProvider(AIProvider):
 
     def get_max_output_tokens(self) -> int:
         return self._spec().max_output
+
+    def supports_images(self) -> bool:
+        return True
 
     def supports_tool_calling(self) -> bool:
         return True

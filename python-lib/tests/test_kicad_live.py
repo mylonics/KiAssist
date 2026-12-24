@@ -14,8 +14,9 @@ from typing import Any, Dict, List
 import pytest
 
 from kiassist_utils.kicad.cli import MIN_API_VERSION, find_kicad_cli, run_kicad_cli
-from kiassist_utils.kicad.drafts import drafts
-from kiassist_utils.kicad.editor import read_nets
+from kiassist_utils.kicad.drafts import DraftStore, drafts
+from kiassist_utils.kicad.editor import find_items, read_nets
+from kiassist_utils.kicad.requirements_check import Requirement, Requirements
 from kiassist_utils.kicad.session import KiCadError, windowless
 from kiassist_utils.kicad_parser.analyzer import LibraryAnalyzer
 from kiassist_utils.kicad_parser.pcb import PCBBoard
@@ -73,6 +74,14 @@ class TestSchematic:
         with pytest.raises(KiCadError, match="not in the design"):
             drafts.undo(draft.id)
 
+    def test_a_draft_that_breaks_a_requirement_says_so(self, project):
+        kept = Requirements(project)
+        kept.add(Requirement("No 100nF capacitors, please", "part_absent", part="100nF"))
+        kept.add(Requirement("There is an LED", "part_present", part="no such part"))
+        warnings = drafts.make(str(project / "kicad11.kicad_sch"), CAPACITOR).warnings()
+        assert any("No 100nF capacitors, please" in warning for warning in warnings)
+        assert not any("There is an LED" in warning for warning in warnings)  # it was so before
+
     def test_user_leaves_a_change_out(self, project):
         schematic = project / "kicad11.kicad_sch"
         value = {"action": "edit_symbol", "reference": "R1", "value": "22k"}
@@ -85,6 +94,39 @@ class TestSchematic:
         assert answer["left_out"] == smaller.left_out
         parts = {part.reference: part.value for part in Schematic.load(schematic).symbols}
         assert parts["R1"] == "10k" and parts["C1"] == "100nF"
+
+    def test_undo_after_a_restart(self, project):
+        schematic, before = project / "kicad11.kicad_sch", _content(project)
+        draft = drafts.make(str(schematic), [{"action": "edit_symbol", "reference": "R1", "value": "22k"}, *CAPACITOR])
+        drafts.place(draft.id)
+        later = DraftStore()
+        found = later.get(draft.id)
+        assert found.to_dict(pictures=True) == draft.to_dict(pictures=True)
+        assert [item.content for item in found.changes.created] == [item.content for item in draft.changes.created]
+        assert later.before_pictures(draft.id)[0].title == draft.pictures[0].title
+        later.undo(draft.id)
+        assert _content(project) == before
+        assert DraftStore().get(draft.id).state == "undone"
+
+    def test_comments_say_what_they_are_about(self, project):
+        draft = drafts.make(str(project / "kicad11.kicad_sch"), CAPACITOR)
+        [picture] = draft.to_dict(pictures=True)["pictures"]
+        mark = next(mark for mark in picture["marks"] if mark["kind"] == "added")
+        text = drafts.describe_comments(draft.id, [
+            {"title": picture["title"], "x": mark["x"], "y": mark["y"], "text": "too close"},
+            {"title": picture["title"], "x": 1, "y": 1, "text": "add a title"},
+        ])
+        first, second = text.splitlines()
+        assert "C1" in first and first.endswith(": too close") and "near" not in second
+
+    def test_only_the_named_nets_may_change(self, project):
+        schematic = str(project / "kicad11.kicad_sch")
+        with pytest.raises(KiCadError, match=r"nets that are not in nets: C1\.2 from not connected to GND"):
+            drafts.make(schematic, CAPACITOR, ["+5V"])
+        assert drafts.make(schematic, CAPACITOR, ["+5V", "GND"]).to_dict()["only_nets"] == ["+5V", "GND"]
+        with pytest.raises(KiCadError, match=r"R1\."):
+            drafts.make(schematic, [{"action": "remove", "references": ["R1"]}], [])
+        assert drafts.make(schematic, [{"action": "edit_symbol", "reference": "R1", "value": "22k"}], [])
 
     def test_changes_that_need_each_other(self, project):
         draft = drafts.make(str(project / "kicad11.kicad_sch"), CAPACITOR)
@@ -118,6 +160,45 @@ class TestSchematic:
             drafts.make(str(project / "kicad11.kicad_sch"), [change])
 
 
+    def test_what_is_hard_to_read_is_said(self, project):
+        same_place = [
+            {"action": "add_symbol", "lib_id": "Device:R", "name": name, "x": 100, "y": 100, "value": "1k"}
+            for name in ("one", "two")
+        ]
+        found = drafts.make(str(project / "kicad11.kicad_sch"), same_place).to_dict()["hard_to_read"]
+        assert any(line.startswith("Symbols overlap") for line in found)
+
+    def test_a_ready_circuit(self, project):
+        path = str(project / "kicad11.kicad_sch")
+        answer = _call("block_draft", path=path, name="rc-low-pass", parameters={"cutoff": "2kHz"}, ports={"IN": "RAW"})
+        assert answer["status"] == "ok", answer
+        draft = answer["data"]
+        assert set(draft["only_nets"]) == {"RAW", "OUT", "GND"} and draft["hard_to_read"] == []
+        assert any("Calculated" in line for line in draft["about"])
+        drafts.place(draft["draft_id"])
+        assert '"RAW"' in (project / "kicad11.kicad_sch").read_text()
+
+    def test_a_power_symbol_is_removed_by_what_erc_calls_it(self, project):
+        path = str(project / "kicad11.kicad_sch")
+        lonely = drafts.make(path, [{"action": "add_symbol", "lib_id": "power:GND", "x": 200, "y": 150}])
+        [issue] = [issue for issue in lonely.new_issues if "not connected" in issue.message]
+        drafts.place(lonely.id)
+        draft = drafts.make(path, [{"action": "remove", "ids": list(issue.ids)}])
+        assert len(draft.changes.removed) == 1 and not draft.new_issues
+
+    def test_no_wire_is_tried_on_top_of_another(self, project):
+        """The two became one wire, and the trial could not be taken back."""
+        resistor = {"action": "add_symbol", "lib_id": "Device:R", "value": "1k"}
+        draft = drafts.make(str(project / "kicad11.kicad_sch"), [
+            {**resistor, "name": "a", "x": 180.34, "y": 100.33},
+            {**resistor, "name": "b", "x": 200.66, "y": 100.33},
+            {**resistor, "name": "c", "x": 190.5, "y": 107.95},
+            {"action": "add_wire", "points": ["c.1", [195.58, 104.14]]},  # on the shortest way from a.2 to b.2
+            {"action": "connect", "pins": ["a.2", "b.2"]},
+        ])
+        assert len({net for _, net in draft.nets.values()}) == 1 and len(draft.nets) == 2
+
+
 class TestBoard:
     def test_from_draft_to_undo(self, project):
         board, before = project / "kicad11.kicad_pcb", _content(project)
@@ -137,6 +218,51 @@ class TestBoard:
         assert draft.summary.startswith("Add C1 from the schematic")
         drafts.place(draft.id)
         assert {pad.net for pad in PCBBoard.load(board).get_footprint("C1").pads} == {"+5V", "GND"}
+
+    def test_making_a_board(self, project):
+        board, before = project / "kicad11.kicad_pcb", _content(project)
+        draft = drafts.make(str(board), [
+            {"action": "add_outline", "width": 80, "height": 60, "corner_radius": 2, "replace": True},
+            {"action": "add_mounting_holes", "screw": "M3"},
+            {"action": "add_zone", "net": "GND", "layers": ["B.Cu"]},
+        ])
+        drafts.place(draft.id)
+        text = board.read_text()
+        assert text.count("MountingHole") >= 4
+        assert "filled_polygon" in text  # a new zone is filled in the same draft
+        drafts.undo(draft.id)
+        assert _content(project) == before
+
+    def test_check_compares_with_the_schematic(self, project):
+        board = project / "kicad11.kicad_pcb"
+        codes = {issue["code"] for issue in _call("pcb_run_drc", path=str(board))["data"]["issues"]}
+        assert "missing_footprint" not in codes
+        drafts.place(drafts.make(str(project / "kicad11.kicad_sch"), CAPACITOR).id)
+        codes = {issue["code"] for issue in _call("pcb_run_drc", path=str(board))["data"]["issues"]}
+        assert "missing_footprint" in codes
+
+
+class TestFinding:
+    def test_parts_and_nets(self, project):
+        with windowless(project / "kicad11.kicad_sch") as kicad:
+            _view, sheet, items, seen = find_items(kicad.get_schematic(), {"R1", "R99"}, set(), ["+5V", "nope"])
+            assert sheet == "/" and seen == {"R1", "+5V"} and len(items) > 1
+        with windowless(project / "kicad11.kicad_pcb") as kicad:
+            _view, sheet, items, seen = find_items(kicad.get_board(), {"R1"}, set(), ["gnd"])
+            assert sheet == "" and "R1" in seen and items
+
+
+class TestPictures:
+    def test_a_design_and_a_part_of_it(self, project):
+        sheet = _call("kicad_picture", path=str(project / "kicad11.kicad_sch"))["data"]
+        assert sheet["shows"] == "/" and sheet["images"][0].startswith("data:image/png;base64,")
+        part = _call("kicad_picture", path=str(project / "kicad11.kicad_pcb"), references=["U1"])["data"]
+        assert part["shows"] == "Board, front" and len(part["images"][0]) < len(sheet["images"][0])
+        assert "R99" in _call("kicad_picture", path=str(project / "kicad11.kicad_sch"), references=["R99"])["message"]
+
+    def test_a_draft(self, project):
+        draft = drafts.make(str(project / "kicad11.kicad_sch"), CAPACITOR)
+        assert len(_call("kicad_picture", draft_id=draft.id)["data"]["images"]) == 1
 
 
 class TestLibraries:
@@ -191,3 +317,14 @@ def test_a_kicad_that_was_never_opened_stays_that_way(tmp_path, monkeypatch):
     kicad_cli = find_kicad_cli(MIN_API_VERSION)
     assert run_kicad_cli(kicad_cli.path, ["version"])[0] == 0
     assert list(home.iterdir()) == []
+
+
+def test_parts_are_there_before_the_user_opened_the_symbol_editor(project, tmp_path, monkeypatch):
+    """KiCad writes its library tables only then, and knows no part until it did."""
+    settings = tmp_path / "settings" / ".".join(map(str, find_kicad_cli(MIN_API_VERSION).version[:2]))
+    settings.mkdir(parents=True)
+    (settings / "kicad_common.json").write_text("{}")
+    monkeypatch.setenv("KICAD_CONFIG_HOME", str(settings.parent))
+    draft = drafts.make(str(project / "kicad11.kicad_sch"), CAPACITOR)
+    assert not [issue for issue in draft.new_issues if "librar" in issue.message.lower()]
+    assert [path.name for path in settings.iterdir()] == ["kicad_common.json"]

@@ -753,35 +753,66 @@ class TestProjectCreate:
         assert result["status"] == "error"
 
 class TestLibrarySearch:
-    def test_empty_query_returns_some_libraries(self, tmp_path):
-        # Use the test sym-lib-table fixture as a project-local table.
-        from tests.test_mcp_server import FIXTURE_DIR
-        result = _call(
-            "library_search",
-            query="",
-            kind="symbol",
-            project_path=str(FIXTURE_DIR),
+    @pytest.fixture
+    def project(self, tmp_path, monkeypatch):
+        """A project with one symbol and one footprint library of its own."""
+        monkeypatch.setenv("KICAD_CONFIG_HOME", str(tmp_path / "no-settings"))
+        symbols = "".join(
+            f'(symbol "{name}" (property "Reference" "U" (at 0 0 0)) (property "Value" "{name}" (at 0 0 0)) '
+            f'(property "Description" "{text}" (at 0 0 0)))'
+            for name, text in (("LM358D", "Dual op amp, SOIC"), ("LM358", "Dual op amp"), ("NE555", "Timer"))
         )
-        assert result["status"] == "ok"
-        assert isinstance(result["data"], list)
+        (tmp_path / "chips.kicad_sym").write_text(
+            f'(kicad_symbol_lib (version 20241209) (generator "test") {symbols})', encoding="utf-8")
+        packages = tmp_path / "packages.pretty"
+        packages.mkdir()
+        for name in ("SOIC-8_3.9x4.9mm", "SOIC-8-1EP_3.9x4.9mm", "DIP-8"):
+            (packages / f"{name}.kicad_mod").write_text(f'(footprint "{name}")', encoding="utf-8")
+        for file, tag, name, uri in (
+            ("sym-lib-table", "sym_lib_table", "chips", "${KIPRJMOD}/chips.kicad_sym"),
+            ("fp-lib-table", "fp_lib_table", "packages", "${KIPRJMOD}/packages.pretty"),
+        ):
+            (tmp_path / file).write_text(
+                f'({tag} (version 7) (lib (name "{name}")(type "KiCad")(uri "{uri}")(options "")(descr "Test {name}")))',
+                encoding="utf-8")
+        return tmp_path
 
-    def test_invalid_kind_rejected(self):
-        result = _call("library_search", query="device", kind="bogus")
-        assert result["status"] == "error"
+    def found(self, project, query="", **more):
+        result = _call("library_search", query=query, project_path=str(project), **more)
+        assert result["status"] == "ok", result
+        return [part["lib_id"] for part in result["data"]["found"]]
 
-    def test_substring_match(self):
-        from tests.test_mcp_server import FIXTURE_DIR
-        result = _call(
-            "library_search",
-            query="test",
-            kind="symbol",
-            project_path=str(FIXTURE_DIR),
-        )
-        assert result["status"] == "ok"
-        # Every result's nickname or description must contain "test".
-        for entry in result["data"]:
-            blob = (entry["nickname"] + " " + entry["description"]).lower()
-            assert "test" in blob
+    def test_finds_parts_and_the_plain_one_first(self, project):
+        assert self.found(project, "lm358") == ["chips:LM358", "chips:LM358D"]
+        assert self.found(project, "op amp soic") == ["chips:LM358D"]
+        assert self.found(project, "chips:NE555") == ["chips:NE555"]
+        assert self.found(project, "lm358 timer") == []
+
+    def test_finds_footprints(self, project):
+        assert self.found(project, "SOIC-8", kind="footprint")[0] == "packages:SOIC-8_3.9x4.9mm"
+
+    def test_lists_libraries_and_one_library(self, project):
+        result = _call("library_search", project_path=str(project))["data"]
+        assert result == {"found": [], "libraries": [{"library": "chips", "description": "Test chips"}]}
+        assert self.found(project, library="chips", limit=2) == ["chips:LM358", "chips:LM358D"]
+
+    def test_sees_a_library_that_just_changed(self, project):
+        assert self.found(project, "BC547") == []
+        library = project / "chips.kicad_sym"
+        library.write_text(library.read_text().replace("NE555", "BC547"), encoding="utf-8")
+        assert self.found(project, "BC547") == ["chips:BC547"]
+
+    def test_says_what_is_wrong(self, project, tmp_path):
+        def error(**arguments):
+            result = _call("library_search", project_path=str(project), **arguments)
+            assert result["status"] == "error"
+            return result["message"]
+
+        assert "bogus" in error(query="device", kind="bogus")
+        assert "Close: chips." in error(library="chip")
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        assert "Is KiCad installed" in _call("library_search", query="R", project_path=str(empty))["message"]
 
 
 class TestSchematicQuery:

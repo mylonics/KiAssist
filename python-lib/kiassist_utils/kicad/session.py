@@ -233,10 +233,11 @@ def open_document(socket: str, path: Path) -> Iterator[Any]:
 
 
 def libraries_ready() -> bool:
-    """False until KiCad was opened once: that sets up its own libraries."""
-    from ..kicad_parser.library import _kicad_config_dir
+    """False when neither the user nor KiCad itself has a list of libraries."""
+    from ..kicad_parser.library import _kicad_config_dir, stock_library_table
 
-    return (_kicad_config_dir() / "sym-lib-table").is_file()
+    name = "sym-lib-table"
+    return (_kicad_config_dir() / name).is_file() or stock_library_table(name) is not None
 
 
 _environment_lock = threading.Lock()

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import threading
 from pathlib import Path
 
 from kiassist_utils.ai.base import AIMessage, AIToolCall, AIToolResult
-from kiassist_utils.config_store import config_path, kiassist_home, load_config, update_config
+from kiassist_utils.config_store import config_path, kiassist_home, load_config, project_store, update_config
 from kiassist_utils.context.history import ConversationStore
 
 
@@ -161,3 +162,25 @@ class TestSanitizeToolPairs:
         out = _sanitize_tool_pairs(msgs)
         assert [tc.id for tc in out[0].tool_calls] == ["b"]
         assert [tr.tool_call_id for tr in out[1].tool_results] == ["b"]
+
+
+def test_what_a_project_shares(tmp_path):
+    """Chats stay out of the user's version control, decisions about the design do not."""
+    folder = project_store(tmp_path)
+    for name in ("history.jsonl", "review.json", "images/a.png", "skills/ours/SKILL.md", "skills/ours/more.md", "blocks/ldo.json"):
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text("x")
+    git = ["git", "-c", "init.defaultBranch=main", "-C", str(tmp_path)]
+    subprocess.run([*git, "init", "-q"], check=True)
+    shown = subprocess.run([*git, "ls-files", "-o", "--exclude-standard"], check=True, capture_output=True, text=True)
+    assert set(shown.stdout.split()) == {
+        ".kiassist/.gitignore", ".kiassist/review.json", ".kiassist/skills/ours/SKILL.md",
+        ".kiassist/skills/ours/more.md", ".kiassist/blocks/ldo.json",
+    }
+
+
+def test_an_own_gitignore_is_kept(tmp_path):
+    (tmp_path / ".kiassist").mkdir()
+    (tmp_path / ".kiassist" / ".gitignore").write_text("# mine\n")
+    project_store(tmp_path)
+    assert (tmp_path / ".kiassist" / ".gitignore").read_text() == "# mine\n"

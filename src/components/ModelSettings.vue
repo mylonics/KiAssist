@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import type { ProviderInfo } from '../types/backend';
 import { useProviders } from '../composables/useProviders';
+import { backend } from '../shared/backend';
 
 const props = defineProps<{
   /** Provider whose setup section should be shown first. */
@@ -154,7 +155,24 @@ function providerStatus(info: ProviderInfo): 'ok' | 'missing' | 'neutral' {
   return info.ready ? 'ok' : 'missing';
 }
 
+// ---- How long a reply works before it asks -----------------------------
+const stepLimit = ref<number | null>(null);
+const stepLimitError = ref('');
+
+async function saveStepLimit(event: Event) {
+  const text = (event.target as HTMLInputElement).value.trim();
+  const result = await backend.set_step_limit(text ? Number(text) : null).catch(error => ({ success: false, error: String(error) }));
+  stepLimitError.value = result.success ? '' : result.error ?? 'This was not saved.';
+  if (result.success) await loadStepLimit();
+}
+
+async function loadStepLimit() {
+  const result = await backend.get_step_limit().catch(() => null);
+  if (result?.success) stepLimit.value = result.steps;
+}
+
 onMounted(async () => {
+  void loadStepLimit();
   if (!p.providersLoaded.value) await p.loadProviders();
   selectConfig(configuring.value);
 });
@@ -226,6 +244,17 @@ onMounted(async () => {
             <option v-for="m in p.availableSecondaryModels.value" :key="m.id" :value="m.id">{{ m.name }}</option>
           </select>
         </div>
+      </div>
+      <div class="settings-model-row">
+        <label class="modal-label" for="step-limit">Steps before it asks</label>
+        <p class="settings-hint">After this many steps in one reply the assistant asks if it should go on. Each step uses tokens.</p>
+        <div class="settings-model-selects">
+          <input
+            id="step-limit" class="model-select" type="number" min="1" max="500" :value="stepLimit"
+            :aria-invalid="Boolean(stepLimitError)" @change="saveStepLimit"
+          >
+        </div>
+        <p v-if="stepLimitError" class="settings-hint" role="alert">{{ stepLimitError }}</p>
       </div>
     </section>
 

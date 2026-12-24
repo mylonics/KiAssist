@@ -32,13 +32,17 @@ for entry in ui_dist.iterdir():
         continue
     datas.append((str(entry), f"dist/{entry.name}" if entry.is_dir() else "dist"))
 
+datas.append((str(python_lib_dir / "kiassist_utils" / "blocks" / "data"), "kiassist_utils/blocks/data"))
+datas.append((str(repo_root / "LICENSE"), "."))
+
 # ------------------------------------------------------------- imports
 binaries = []
 hiddenimports = collect_submodules("kiassist_utils") + collect_submodules("keyring.backends")
 
 # Packages imported lazily (inside functions) or shipping data files that
 # static analysis would miss.
-for package in ("mcp", "google.genai", "anthropic", "openai", "kipy", "easyeda2kicad", "cloudscraper", "uvicorn", "websockets"):
+for package in ("mcp", "google.genai", "anthropic", "openai", "kipy", "easyeda2kicad", "cloudscraper", "uvicorn", "websockets",
+                "pypdfium2", "pypdfium2_raw"):
     try:
         pkg_datas, pkg_binaries, pkg_hidden = collect_all(package)
     except Exception as exc:  # optional package not installed

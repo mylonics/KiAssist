@@ -1,0 +1,109 @@
+{
+  "name": "rc-low-pass",
+  "title": "RC low-pass filter",
+  "description": "A resistor and a capacitor that let slow signals through and hold back fast ones, by 20 dB for each factor of ten above the cutoff.",
+  "parameters": [
+    {
+      "name": "cutoff",
+      "description": "Frequency at which the signal is 3 dB lower",
+      "unit": "Hz",
+      "default": "1kHz"
+    },
+    {
+      "name": "resistance",
+      "description": "About how large the resistor should be: much more than the resistance of the source, much less than that of the load",
+      "unit": "Ω",
+      "default": "10k"
+    }
+  ],
+  "ports": [
+    {
+      "name": "IN",
+      "description": "The signal",
+      "net": "IN"
+    },
+    {
+      "name": "OUT",
+      "description": "The filtered signal",
+      "net": "OUT"
+    },
+    {
+      "name": "GND",
+      "description": "Ground",
+      "net": "GND"
+    }
+  ],
+  "calculation": [
+    {
+      "name": "c",
+      "formula": "e6(1 / (2 * pi * resistance * cutoff))",
+      "unit": "F",
+      "description": "capacitor"
+    },
+    {
+      "stop_if": "c < 10e-12 or c > 10e-6",
+      "message": "The capacitor would be {c:F}, which is not a good choice. Use a {'larger' if c > 1e-6 else 'smaller'} resistance."
+    },
+    {
+      "name": "r",
+      "formula": "e24(1 / (2 * pi * c * cutoff))",
+      "unit": "Ω",
+      "description": "resistor"
+    },
+    {
+      "name": "result",
+      "formula": "1 / (2 * pi * r * c)",
+      "unit": "Hz",
+      "description": "cutoff"
+    }
+  ],
+  "changes": [
+    {
+      "action": "add_block",
+      "parts": [
+        {
+          "name": "r",
+          "lib_id": "Device:R",
+          "value": "{r}",
+          "footprint": "Resistor_SMD:R_0603_1608Metric"
+        },
+        {
+          "name": "c",
+          "lib_id": "Device:C",
+          "value": "{c}",
+          "footprint": "Capacitor_SMD:C_0603_1608Metric"
+        }
+      ],
+      "connections": [
+        {
+          "net": "{IN}",
+          "pins": [
+            "r.1"
+          ]
+        },
+        {
+          "net": "{OUT}",
+          "pins": [
+            "r.2",
+            "c.1"
+          ]
+        },
+        {
+          "net": "{GND}",
+          "pins": [
+            "c.2"
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": [
+    "The resistance of the source adds to {r:Ω}, and a load on {OUT} lowers the signal.",
+    {
+      "when": "c <= 1e-9",
+      "items": [
+        "Use a C0G capacitor."
+      ]
+    }
+  ]
+}

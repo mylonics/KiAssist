@@ -194,6 +194,19 @@ def read_current(design: Design) -> Files:
     return read_open(design, editor) if editor else read_saved(design)
 
 
+def fingerprint(path: str | os.PathLike) -> str:
+    """Return a text that changes with the design at *path*, saved or not."""
+    design = find_design(path)
+    try:
+        files = read_current(design)
+    except KiCadError:  # open in a KiCad that does not answer
+        files = read_saved(design)
+    digest = hashlib.sha256()
+    for name in sorted(files):
+        digest.update(b"\0%s\0" % name.encode() + files[name])
+    return digest.hexdigest()
+
+
 class _Copies:
     """Copies of designs with changes that are not saved in KiCad."""
 
@@ -240,6 +253,32 @@ def current_file(path: str | os.PathLike) -> Path:
             return path
         copy = _copies.of(design, read_open(design, found[0]))
         return copy / Path(os.path.abspath(path.expanduser())).relative_to(design.folder)
+    except (KiCadError, OSError, ValueError) as exc:
+        logger.warning("Reading the saved version of %s: %s", path, exc)
+        return path
+
+
+def current_board(path: str | os.PathLike) -> Path:
+    """Like :func:`current_file` for a board, with its schematic next to it.
+
+    The two can be open in KiCad with changes that are not saved.  Then both
+    are copied, so that they can be compared as the user sees them.
+    """
+    path = Path(path)
+    if not session.editor_sockets():
+        return path
+    try:
+        board = find_design(path)
+        designs = [board]
+        if board.root.with_suffix(".kicad_sch").is_file():
+            designs.append(board.partner())
+        found = [session.find_open(design.root) for design in designs]
+        if not any(one and one[1].modified for one in found):
+            return path
+        files: Files = {}
+        for design, one in zip(designs, found):
+            files.update(read_open(design, one[0]) if one else read_saved(design))
+        return _copies.of(board, files) / board.root.name
     except (KiCadError, OSError, ValueError) as exc:
         logger.warning("Reading the saved version of %s: %s", path, exc)
         return path

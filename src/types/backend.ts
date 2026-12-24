@@ -55,7 +55,7 @@ export interface StreamToolEntry {
 export interface ApprovalChange {
   tool: string;
   summary: string;
-  access: 'write' | 'delete';
+  access: 'read' | 'write' | 'delete';
   paths: string[];
   arguments: Record<string, unknown>;
   /** What would change in the design, when this places a draft. */
@@ -83,10 +83,16 @@ export interface DraftSummary {
   check: 'ERC' | 'DRC';
   /** The last entry may be text such as "3 more". */
   new_issues: (DraftIssue | string)[];
+  /** How the changes came about: what was assumed or calculated, and from which source. */
+  about?: string[];
+  /** What the change makes hard to read, such as texts on top of each other. */
+  hard_to_read?: string[];
   fixed_issues: string[];
   issue_count: number;
   /** Changes that the user did not want. */
   left_out: string[];
+  /** The only nets that may change, as the assistant announced them; `null` when it did not. */
+  only_nets?: string[] | null;
   /** Single changes can be left out. */
   can_skip: boolean;
   /** "open" or "files" once it is in the design, by where it was placed. */
@@ -124,8 +130,55 @@ export interface ApprovalRequest {
 
 export type ApprovalDecision = 'allow' | 'allow_edits' | 'deny';
 
-/** A reply in the order it came. */
-export type RunPart = { type: 'text'; text: string } | { type: 'tool'; index: number };
+/** A comment on a picture of a draft.  The place is in millimetres from the page corner. */
+export interface PictureComment {
+  title: string;
+  x: number;
+  y: number;
+  text: string;
+}
+
+/** A question of the assistant, with answers to choose from. */
+export interface AskedQuestion {
+  question: string;
+  why: string;
+  options: { label: string; description: string }[];
+  /** What the assistant uses when the user skips the question. */
+  default: string;
+  several: boolean;
+}
+
+export interface PlanStep {
+  text: string;
+  state: 'open' | 'doing' | 'done' | 'skipped';
+  note: string;
+}
+
+export interface Plan {
+  id: string;
+  title: string;
+  agreed: boolean;
+  steps: PlanStep[];
+  assumptions: string[];
+}
+
+/** What a run asks the user, besides changes to allow. */
+export type RunQuestion =
+  | { id: string; kind: 'question'; questions: AskedQuestion[] }
+  | { id: string; kind: 'plan'; plan: Plan }
+  | { id: string; kind: 'budget'; steps: number };
+
+/** For questions `answers`, with "" for a skipped one or `null` for all; else `decision`. */
+export type RunAnswer = { answers: string[] | null } | { decision: ApprovalDecision; reason?: string };
+
+/** What the user added and the assistant has not got yet. */
+export interface Correction {
+  id: string;
+  text: string;
+}
+
+/** A reply in the order it came.  `user` is what the user added, `note` is from KiAssist itself. */
+export type RunPart = { type: 'text' | 'user' | 'note'; text: string } | { type: 'tool'; index: number };
 
 /** One reply of the model, as `Run.snapshot()` in runs.py. */
 export interface RunState {
@@ -136,6 +189,8 @@ export interface RunState {
   user_text: string;
   /** What was selected in KiCad, in a few words. */
   selection: string;
+  /** Pictures sent with the message, as `data:` URLs. */
+  images: string[];
   /** History entry from which on this run replaced everything. */
   replaces: string | null;
   user_message_id: string | null;
@@ -147,6 +202,9 @@ export interface RunState {
   activity: string | null;
   activity_ms: number;
   approval: ApprovalRequest | null;
+  question: RunQuestion | null;
+  plan: Plan | null;
+  corrections: Correction[];
   usage: Record<string, number>;
   context_window: number;
   log_id: string | null;
@@ -174,9 +232,54 @@ export interface KiCadSelection {
   label: string;
 }
 
+/** Something that may be wrong with the design. */
+export interface Finding {
+  id: string;
+  rule: string;
+  severity: 'error' | 'warning' | 'note';
+  message: string;
+  /** Facts from the design or a datasheet that show it. */
+  evidence: string[];
+  references: string[];
+  nets: string[];
+  /** What would solve it, as something to ask the assistant for. */
+  fix: string;
+  sheet: string;
+  ids: string[];
+  source: 'rules' | 'requirements' | 'ERC' | 'DRC' | 'review';
+}
+
+/** The last check of the design, or the one that runs. */
+export interface DesignReview {
+  /** The schematic that was checked; empty before the first check. */
+  path: string;
+  running: boolean;
+  /** What it is doing. */
+  stage: string;
+  with_model: boolean;
+  model: string;
+  topics_done: number;
+  topics: number;
+  findings: Finding[];
+  dismissed: (Finding & { reason: string })[];
+  checked: string[];
+  not_checked: string[];
+  /** Remarks of the model that did not hold, with the reason. */
+  dropped: string[];
+  tokens: number;
+  error: string;
+  finished: boolean;
+}
+
+/** Parts and nets of the open project. */
+export interface DesignNames extends ApiResult {
+  references: string[];
+  nets: string[];
+}
+
 /** What happens in KiAssist, for every window. */
 export type BackendEvent =
-  | { type: 'state'; project_path: string | null; session_id: string | null; edits_allowed: boolean; run: RunState | null }
+  | { type: 'state'; project_path: string | null; session_id: string | null; edits_allowed: boolean; run: RunState | null; review: DesignReview }
   | { type: 'disconnected' }
   | { type: 'project'; path: string }
   | { type: 'session'; session_id: string | null }
@@ -188,8 +291,121 @@ export type BackendEvent =
   | { type: 'activity'; stream_id: string; label: string | null }
   | { type: 'tool'; stream_id: string; index: number; step: StreamToolEntry }
   | { type: 'approval'; stream_id: string; approval: ApprovalRequest | null }
+  | { type: 'question'; stream_id: string; question: RunQuestion | null }
+  | { type: 'plan'; stream_id: string; plan: Plan | null }
+  | { type: 'corrections'; stream_id: string; corrections: Correction[] }
+  | { type: 'part'; stream_id: string; part: RunPart }
+  | { type: 'review'; review: DesignReview }
+  | { type: 'job'; stage: string }
   | { type: 'usage'; stream_id: string; usage: Record<string, number>; context_window: number }
   | { type: 'log'; stream_id: string; log_id: string | null };
+
+/** A supply: what makes it and what hangs on it.  What is not `certain` is a guess. */
+export interface PowerRail {
+  net: string;
+  volts: number | null;
+  volts_from: string;
+  volts_certain: boolean;
+  feeds: { part: string; value: string; kind: string; from: string[]; from_certain: boolean; certain: boolean; why: string }[];
+  loads: { part: string; pins: string[] }[];
+  connectors: string[];
+  capacitance_text: string;
+  capacitors: string[];
+}
+
+export interface PinoutRow {
+  pin: string;
+  name: string;
+  kind: string;
+  net: string;
+  /** What is at the other end, in a few words. */
+  to: string;
+}
+
+export interface Offer {
+  lcsc: string;
+  mpn: string;
+  manufacturer: string;
+  description: string;
+  package: string;
+  stock: number;
+  basic: boolean;
+  url: string;
+  checked: string;
+}
+
+export interface BomLine {
+  references: string[];
+  quantity: number;
+  needed: number;
+  value: string;
+  footprint: string;
+  mpn: string;
+  manufacturer: string;
+  lcsc: string;
+  status: '' | 'found' | 'open' | 'unclear' | 'not_found' | 'no_answer';
+  note: string;
+  offer?: Offer & { buy: number; unit_price: number | null; cost: number | null; enough_stock: boolean };
+  suggestions?: Offer[];
+}
+
+export interface Bom {
+  boards: number;
+  lines: BomLine[];
+  not_placed: BomLine[];
+  excluded: BomLine[];
+  part_count: number;
+  missing: string[];
+  cost?: {
+    currency: string;
+    total: number;
+    per_board: number;
+    complete: boolean;
+    without_price: string[];
+    not_basic: number;
+    checked: string;
+    note: string;
+  };
+}
+
+/** What stands in the way of ordering a board. */
+export interface OrderCheck {
+  ready: boolean;
+  summary: string;
+  items: { id: string; status: 'blocker' | 'warning' | 'ok'; message: string; evidence: string[] }[];
+  not_checked: string[];
+  limits: { name: string; source: string; date: string };
+}
+
+export interface OrderPackage {
+  folder: string;
+  summary: string;
+  files: { name: string; what: string; bytes: number }[];
+  accepted: { id: string; message: string; reason: string }[];
+  settings: string[];
+  notes: string[];
+  warnings: string[];
+  not_checked: string[];
+}
+
+export interface DesignVersion {
+  id: string;
+  short: string;
+  date: string;
+  subject: string;
+}
+
+export interface Comparison {
+  before: string;
+  after: string;
+  same: boolean;
+  schematic: string[];
+  board: string[];
+  new_issues: string[];
+  solved_issues: string[];
+  notes: string[];
+  pictures: { title: string; before: DraftPicture | null; after: DraftPicture | null }[];
+}
 
 /** What is missing before KiAssist works inside KiCad. */
 export interface KiCadSetup extends ApiResult {
@@ -482,6 +698,8 @@ export interface SessionMessageMeta {
   parts?: RunPart[];
   /** What was selected in KiCad. */
   selection?: string;
+  /** The plan as it was after this reply. */
+  plan?: Plan;
   display_text?: string;
   cancelled?: boolean;
   error?: string;
@@ -499,6 +717,8 @@ export interface SessionMessage {
   timestamp: string | null;
   meta: SessionMessageMeta;
   ui_only: boolean;
+  /** Pictures sent with the message, as `data:` URLs. */
+  images: string[];
 }
 
 export interface ResumeSessionResult extends ApiResult {
@@ -616,6 +836,8 @@ export interface BackendApi {
   // Provider management
   get_providers: () => Promise<ProvidersResult>;
   set_provider: (provider: string, model: string) => Promise<ApiResult>;
+  get_step_limit: () => Promise<ApiResult & { steps: number; default: number }>;
+  set_step_limit: (steps: number | null) => Promise<ApiResult>;
   set_claude_effort: (effort: string | null) => Promise<ApiResult & { effort?: string }>;
   // Dual-model (primary / secondary) configuration
   get_model_config: () => Promise<ModelConfigResult>;
@@ -643,7 +865,11 @@ export interface BackendApi {
   // Chat API
   send_message: (message: string, model?: string) => Promise<SendMessageResult>;
   // Streaming API
-  start_stream_message: (message: string, model?: string | null, raw_mode?: boolean, replaceFromId?: string | null, selection?: KiCadSelection | null) => Promise<StartStreamResult>;
+  start_stream_message: (message: string, model?: string | null, raw_mode?: boolean, replaceFromId?: string | null, selection?: KiCadSelection | null, images?: string[]) => Promise<StartStreamResult>;
+  /** Add to the running reply; `code` is "finished" when there is none any more. */
+  correct_stream: (message: string, selection?: KiCadSelection | null, images?: string[]) => Promise<ApiResult & { correction_id?: string; code?: string }>;
+  withdraw_correction: (correctionId: string) => Promise<ApiResult>;
+  answer_question: (streamId: string, questionId: string, answer: RunAnswer) => Promise<ApiResult>;
   steer_stream: (message: string, model?: string | null, selection?: KiCadSelection | null) => Promise<StartStreamResult>;
   cancel_stream: (streamId?: string | null) => Promise<ApiResult>;
   get_kicad_setup: () => Promise<KiCadSetup>;
@@ -656,7 +882,29 @@ export interface BackendApi {
   open_review: () => Promise<ApiResult>;
   close_review: () => Promise<ApiResult>;
   undo_draft: (draftId: string) => Promise<ApiResult>;
-  respond_to_approval: (streamId: string, approvalId: string, decision: ApprovalDecision) => Promise<ApiResult>;
+  respond_to_approval: (streamId: string, approvalId: string, decision: ApprovalDecision, reason?: string, comments?: PictureComment[]) => Promise<ApiResult>;
+  // Checking the design
+  start_review: (withModel?: boolean) => Promise<ApiResult>;
+  cancel_review: () => Promise<ApiResult>;
+  get_review: () => Promise<ApiResult & { review: DesignReview; outdated: boolean }>;
+  dismiss_finding: (findingId: string, reason?: string) => Promise<ApiResult>;
+  restore_finding: (findingId: string) => Promise<ApiResult>;
+  show_in_kicad: (references?: string[], nets?: string[], ids?: string[], board?: boolean | null) => Promise<ApiResult>;
+  cancel_design_job: () => Promise<ApiResult>;
+  get_power_tree: () => Promise<ApiResult & { tree?: { rails: PowerRail[]; without_source: string[] }; parts?: { reference: string; value: string }[] }>;
+  get_pinout: (reference: string) => Promise<ApiResult & { pins?: PinoutRow[] }>;
+  get_requirements: () => Promise<ApiResult & { requirements: { id: string; text: string }[] }>;
+  remove_requirement: (id: string) => Promise<ApiResult>;
+  get_bom: (boards: number, prices: boolean) => Promise<ApiResult & { bom?: Bom }>;
+  save_bom: (boards: number, style: 'general' | 'jlcpcb') => Promise<ApiResult & { path?: string }>;
+  check_order: () => Promise<ApiResult & { check?: OrderCheck }>;
+  make_order_files: (
+    accepted: Record<string, string>, jlcpcb: boolean, drawing: boolean, step: boolean,
+  ) => Promise<ApiResult & { package?: OrderPackage; check?: OrderCheck }>;
+  open_order_folder: (folder: string) => Promise<ApiResult>;
+  list_design_versions: () => Promise<ApiResult & { versions?: DesignVersion[] }>;
+  compare_design: (against: string, checks: boolean) => Promise<ApiResult & { comparison?: Comparison }>;
+  get_design_names: () => Promise<DesignNames>;
   set_edits_allowed: (allowed: boolean) => Promise<ApiResult & { edits_allowed?: boolean }>;
   // LLM interaction log
   get_llm_log: (sinceId?: string | null) => Promise<LLMLogResult>;

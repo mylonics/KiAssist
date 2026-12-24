@@ -1,12 +1,18 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue';
+import { ref, computed, onMounted, onBeforeUnmount, nextTick, shallowRef, watch } from 'vue';
 import type {
-  ApprovalDecision, ApprovalRequest, BackendEvent, KiCadSelection, RunPart, RunState, SessionInfo, SessionMessage, StreamToolEntry,
+  ApprovalDecision, ApprovalRequest, BackendEvent, Correction, KiCadSelection, Plan, RunAnswer, RunPart, RunQuestion, RunState,
+  SessionInfo, SessionMessage, StreamToolEntry,
 } from '../types/backend';
 import { onEvent } from '../shared/backend';
 import { applyEvent } from '../shared/runs';
+import { addImages, imageFiles } from '../shared/images';
 import { renderMarkdown } from '../shared/markdown';
+import { clickedName, knownNames, NO_NAMES } from '../shared/names';
 import ApprovalCard from './ApprovalCard.vue';
+import AskingCard from './AskingCard.vue';
+import MessageText from './MessageText.vue';
+import PlanProgress from './PlanProgress.vue';
 import PlacedDraft from './PlacedDraft.vue';
 import ToolStep from './ToolStep.vue';
 import type ApiActivityPanel from './ApiActivityPanel.vue';
@@ -107,6 +113,11 @@ interface Message {
   activitySince?: number;
   /** Changes waiting for the user's answer. */
   approval?: ApprovalRequest | null;
+  /** What the assistant asks, or a plan to agree to. */
+  question?: RunQuestion | null;
+  plan?: Plan | null;
+  /** Pictures sent with the message, as `data:` URLs. */
+  images?: string[];
   /** Persistent record of tool calls executed during this turn. */
   toolHistory?: StreamToolEntry[];
   /** Text and tool calls in the order they came. */
@@ -134,6 +145,12 @@ const LEGACY_STORAGE_KEY = 'kiassist-chat-messages';
 const SCROLL_BOTTOM_THRESHOLD = 120; // px from bottom before the scroll-to-bottom button appears
 const MAX_TEXTAREA_HEIGHT = 160; // px cap for the auto-resizing chat input
 
+/** What a message box holds. */
+interface Draft {
+  text: string;
+  images: string[];
+}
+
 const prov = useProviders();
 const {
   selectedProvider, selectedModel, selectedSecondaryProvider, selectedSecondaryModel,
@@ -148,7 +165,18 @@ const copiedMessageId = ref<string | null>(null);
 const copiedChatHistory = ref(false);
 const messages = ref<Message[]>([]);
 const inputMessage = ref('');
-const queuedMessage = ref<string | null>(null);
+const inputImages = ref<string[]>([]);
+const imageProblem = ref('');
+const dropping = ref(false);
+const fileInput = ref<HTMLInputElement | null>(null);
+/** Messages to send one by one after the current response. */
+const queue = ref<Draft[]>([]);
+/** What the user added to the running reply and the model has not got yet. */
+const corrections = ref<Correction[]>([]);
+/** The same with its pictures, by id, to put it back into the message box. */
+const sentCorrections = new Map<string, Draft>();
+/** Parts and nets of the project, which are buttons in the chat. */
+const names = shallowRef(NO_NAMES);
 const isConfirmingClear = ref(false);
 const isScrolledUp = ref(false);
 const showSessionsModal = ref(false);
@@ -225,7 +253,63 @@ function autoResizeTextarea() {
 
 function clearInput() {
   inputMessage.value = '';
+  inputImages.value = [];
+  imageProblem.value = '';
   autoResizeTextarea();
+}
+
+const inputEmpty = computed(() => !inputMessage.value.trim() && !inputImages.value.length);
+
+/** Return what the message box holds, and empty it. */
+function takeInput(): Draft {
+  const draft = { text: inputMessage.value, images: inputImages.value };
+  clearInput();
+  return draft;
+}
+
+/** Put messages that were not sent back in front of what is in the message box. */
+function giveBack(drafts: Draft[]) {
+  const all = [...drafts, { text: inputMessage.value, images: inputImages.value }];
+  inputMessage.value = all.map(draft => draft.text).filter(text => text.trim()).join('\n\n');
+  inputImages.value = all.flatMap(draft => draft.images);
+  autoResizeTextarea();
+}
+
+async function addPictures(files: File[]) {
+  imageProblem.value = '';
+  try {
+    inputImages.value = await addImages(inputImages.value, files);
+  } catch (error) {
+    imageProblem.value = normalizeError(error);
+  }
+}
+
+function pasteOrDrop(event: ClipboardEvent | DragEvent) {
+  dropping.value = false;
+  const files = imageFiles('clipboardData' in event ? event.clipboardData : event.dataTransfer);
+  if (!files.length || contextQAMode.value) return;
+  event.preventDefault();
+  void addPictures(files);
+}
+
+function pickPictures(event: Event) {
+  const input = event.target as HTMLInputElement;
+  void addPictures([...(input.files ?? [])]);
+  input.value = '';
+}
+
+async function loadNames() {
+  const found = await getApi()?.get_design_names().catch(() => null);
+  names.value = found?.success ? knownNames(found) : NO_NAMES;
+}
+
+/** Follow a click on a part or net that is named in the chat. */
+async function followName(event: MouseEvent) {
+  const name = clickedName(event.target);
+  const api = getApi();
+  if (!name || !api) return;
+  const result = await trackedApiCall('show_in_kicad', [name.references, name.nets], () => api.show_in_kicad(name.references, name.nets));
+  prov.setNotice(result.success ? null : { kind: 'error', text: result.error ?? 'KiCad could not show this.' });
 }
 
 const examplePrompts = [
@@ -259,6 +343,8 @@ function fromSessionMessage(m: SessionMessage): Message {
     toolHistory: meta.tool_history,
     parts: meta.parts,
     selection: meta.selection,
+    plan: meta.plan,
+    images: m.images,
     logId: meta.log_id ?? null,
     provider: meta.provider,
     model: meta.model,
@@ -537,8 +623,12 @@ function copyRun(msg: Message, run: RunState) {
     msg.activity = run.activity;
     msg.activitySince = Date.now() - run.activity_ms;
   }
-  const isNewQuestion = run.approval && msg.approval?.id !== run.approval.id;
+  const waits = run.approval ?? run.question;
+  const isNewQuestion = waits && (msg.approval ?? msg.question)?.id !== waits.id;
   msg.approval = run.approval;
+  msg.question = run.question;
+  msg.plan = run.plan;
+  corrections.value = run.done ? [] : run.corrections;
   if (isNewQuestion && !isScrolledUp.value) scrollToBottom();
   msg.logId = run.log_id;
   msg.contextWindow = run.context_window;
@@ -572,18 +662,34 @@ function placedDrafts(msg: Message): string[] {
   return [...new Set(placed.map(entry => String(entry.arguments.draft_id ?? '')))].filter(Boolean);
 }
 
-async function answerApproval(msg: Message, decision: ApprovalDecision) {
+async function answerApproval(msg: Message, decision: ApprovalDecision, reason = '') {
   const api = getApi();
   if (!api || !msg.approval || !msg.streamId) return;
   const { id } = msg.approval;
   const { streamId } = msg;
   const result = await trackedApiCall(
-    'respond_to_approval', [streamId, id, decision],
-    () => api.respond_to_approval(streamId, id, decision),
+    'respond_to_approval', [streamId, id, decision, reason],
+    () => api.respond_to_approval(streamId, id, decision, reason),
   );
   // Ask again with a fresh card when the answer did not arrive.
   if (!result.success && msg.approval?.id === id) msg.approval = null;
 }
+
+async function answerQuestion(msg: Message, answer: RunAnswer): Promise<boolean> {
+  const api = getApi();
+  const { question, streamId } = msg;
+  if (!api || !question || !streamId) return false;
+  const result = await trackedApiCall('answer_question', [streamId, question.id, answer], () => api.answer_question(streamId, question.id, answer));
+  if (!result.success) prov.setNotice({ kind: 'error', text: result.error ?? 'The answer did not arrive.' });
+  return result.success;
+}
+
+/** The last message that shows a plan; a plan that goes on is shown once. */
+const planShownAt = computed(() => {
+  const last = new Map<string, number>();
+  messages.value.forEach((message, index) => { if (message.plan) last.set(message.plan.title, index); });
+  return new Set(last.values());
+});
 
 async function stopAllowingEdits() {
   const api = getApi();
@@ -636,7 +742,7 @@ function bubbleOf(run: RunState): Message {
   // This window shows its own question before the backend knows it.
   question ??= messages.value.find(m => m.sender === 'user' && !m.backendId && !m.note && m.text === run.user_text);
   if (!question) {
-    messages.value.push({ id: generateMessageId(), text: run.user_text, sender: 'user', timestamp: new Date() });
+    messages.value.push({ id: generateMessageId(), text: run.user_text, images: run.images, sender: 'user', timestamp: new Date() });
     question = messages.value[messages.value.length - 1];
   }
   question.backendId = run.user_message_id;
@@ -672,6 +778,11 @@ async function afterRun(run: RunState) {
     error: run.error, cancelled: run.cancelled, text_len: run.text.length, tools: run.tool_history.length, usage: run.usage,
   }, 0, !run.error);
   if (activeStreamId.value === run.stream_id) activeStreamId.value = null;
+  // What the model did not get any more is not lost.
+  const left = run.corrections.map(correction => sentCorrections.get(correction.id)).filter(draft => draft !== undefined);
+  sentCorrections.clear();
+  if (left.length) giveBack(left);
+  void loadNames();
   if (isLoading.value) return;
   if (pendingSessionReload) {
     pendingSessionReload = false;
@@ -685,6 +796,7 @@ function handleEvent(event: BackendEvent) {
     case 'state':
       // First contact, or contact again: a reply may have started or ended since.
       editsAllowed.value = event.edits_allowed;
+      void loadNames();
       if (event.run && (!event.run.done || activeStreamId.value === event.run.stream_id)) showRun(event.run);
       else if (activeStreamId.value) {
         activeStreamId.value = null;
@@ -696,6 +808,8 @@ function handleEvent(event: BackendEvent) {
       showRun(event.run);
       break;
     case 'project':
+      queue.value = [];
+      void loadNames();
       void loadActiveSession();
       break;
     case 'session':
@@ -731,9 +845,11 @@ function pushErrorBubble(error: string, retryText: string, provider?: string, mo
  * @param replaceFromId  history entry to rewind to first (regenerate / edit /
  *                       retry), so the model never sees superseded turns.
  */
-async function sendUserMessage(text: string, replaceFromId: string | null = null, selection: KiCadSelection | null = null) {
-  if (!text.trim()) return;
-  const userMsg: Message = { id: generateMessageId(), text, sender: 'user', timestamp: new Date() };
+async function sendUserMessage(
+  text: string, replaceFromId: string | null = null, selection: KiCadSelection | null = null, images: string[] = [],
+) {
+  if (!text.trim() && !images.length) return;
+  const userMsg: Message = { id: generateMessageId(), text, images, sender: 'user', timestamp: new Date() };
   messages.value.push(userMsg);
   scrollToBottom();
 
@@ -765,14 +881,14 @@ async function sendUserMessage(text: string, replaceFromId: string | null = null
   startingStream.value = true;
   try {
     const start = await trackedApiCall(
-      'start_stream_message', [text, rawMode.value, replaceFromId],
-      () => api.start_stream_message(text, null, rawMode.value, replaceFromId, selection),
+      'start_stream_message', [text, rawMode.value, replaceFromId, `${images.length} pictures`],
+      () => api.start_stream_message(text, null, rawMode.value, replaceFromId, selection, images),
     );
     if (!start.success) {
       if (start.code === 'busy') {
         // Another response is still finishing; send this one right after.
         messages.value.splice(messages.value.indexOf(userMsg), 1);
-        queuedMessage.value = text;
+        queue.value = [{ text, images }, ...queue.value];
         return;
       }
       pushErrorBubble(start.error || 'Unknown error', text, start.provider, start.model);
@@ -787,14 +903,40 @@ async function sendUserMessage(text: string, replaceFromId: string | null = null
 }
 
 async function sendMessage() {
-  if (!inputMessage.value.trim()) return;
   if (contextQAMode.value) {
-    await handleContextAnswer();
+    if (inputMessage.value.trim()) await handleContextAnswer();
     return;
   }
-  const text = inputMessage.value;
-  clearInput();
-  await sendUserMessage(text);
+  if (inputEmpty.value) return;
+  const { text, images } = takeInput();
+  await sendUserMessage(text, null, null, images);
+}
+
+/** Add something to the running reply.  The model gets it with its next step. */
+async function addToReply() {
+  const api = getApi();
+  if (inputEmpty.value || !api) return;
+  const draft = takeInput();
+  const result = await trackedApiCall(
+    'correct_stream', [draft.text, `${draft.images.length} pictures`], () => api.correct_stream(draft.text, null, draft.images),
+  ).catch(error => ({ success: false, error: normalizeError(error), code: '', correction_id: '' }));
+  if (result.success) {
+    sentCorrections.set(result.correction_id ?? '', draft);
+  } else if (result.code === 'finished') {
+    queue.value = [...queue.value, draft];
+    await processQueue();
+  } else {
+    giveBack([draft]);
+    prov.setNotice({ kind: 'error', text: result.error ?? 'This could not be added.' });
+  }
+}
+
+/** Take back what the model has not got yet. */
+async function withdrawCorrection(correction: Correction) {
+  const api = getApi();
+  if (!api) return;
+  const result = await trackedApiCall('withdraw_correction', [correction.id], () => api.withdraw_correction(correction.id));
+  if (!result.success) prov.setNotice({ kind: 'info', text: 'The assistant has this message already.' });
 }
 
 /** Interrupt the current response and continue with a new instruction. */
@@ -827,17 +969,15 @@ async function stopStreaming() {
 }
 
 function queueMessage() {
-  if (!inputMessage.value.trim()) return;
-  queuedMessage.value = inputMessage.value;
-  clearInput();
+  if (inputEmpty.value) return;
+  queue.value = [...queue.value, takeInput()];
 }
 
 async function processQueue() {
-  if (queuedMessage.value && !isLoading.value) {
-    const queued = queuedMessage.value;
-    queuedMessage.value = null;
-    await sendUserMessage(queued);
-  }
+  const [next, ...rest] = queue.value;
+  if (!next || isLoading.value) return;
+  queue.value = rest;
+  await sendUserMessage(next.text, null, null, next.images);
 }
 
 // ---------------------------------------------------------------------------
@@ -848,8 +988,9 @@ async function processQueue() {
 async function resendFrom(index: number, text: string) {
   const replaceFromId =
     messages.value.slice(index).find(m => m.backendId)?.backendId ?? null;
+  const images = messages.value[index]?.images ?? [];
   messages.value.splice(index);
-  await sendUserMessage(text, replaceFromId);
+  await sendUserMessage(text, replaceFromId, null, images);
 }
 
 function precedingUserIndex(index: number): number {
@@ -910,9 +1051,9 @@ function handleKeyPress(event: KeyboardEvent) {
     if (contextQAMode.value) {
       if (!contextBusy.value) sendMessage();
     } else if (isStreaming.value) {
-      // While streaming: Ctrl+Enter = steer, plain Enter = queue
+      // While streaming: Ctrl+Enter = steer, plain Enter = add to the reply
       if (event.ctrlKey) steerMessage();
-      else queueMessage();
+      else addToReply();
     } else if (!isLoading.value) {
       sendMessage();
     }
@@ -1118,6 +1259,13 @@ function selectContextSuggestion(suggestion: string) {
 }
 
 /** Insert text into the chat input (called externally). */
+/** Ask something from elsewhere in the window; after the running reply if there is one. */
+async function ask(text: string) {
+  exitContextQA();
+  if (isLoading.value) queue.value = [...queue.value, { text, images: [] }];
+  else await sendUserMessage(text);
+}
+
 function insertText(text: string) {
   inputMessage.value = text;
   nextTick(() => chatInputRef.value?.focus());
@@ -1157,7 +1305,7 @@ onBeforeUnmount(() => {
   clearInterval(clock);
 });
 
-defineExpose({ insertText, startContextQA, exitContextQA, contextQAMode });
+defineExpose({ ask, insertText, startContextQA, exitContextQA, contextQAMode });
 </script>
 
 <template>
@@ -1256,7 +1404,7 @@ defineExpose({ insertText, startContextQA, exitContextQA, contextQAMode });
     </div>
 
     <div class="messages-wrapper">
-      <div class="chat-messages" ref="messagesContainer">
+      <div class="chat-messages" ref="messagesContainer" @click="followName">
       <div v-if="messages.length === 0" class="welcome-message">
         <span class="material-icons welcome-icon">smart_toy</span>
         <p>Welcome to KiAssist!</p>
@@ -1366,15 +1514,20 @@ defineExpose({ insertText, startContextQA, exitContextQA, contextQAMode });
 
             <template v-if="message.sender === 'assistant'">
               <template v-for="(part, partIndex) in partsOf(message)" :key="partIndex">
-                <div v-if="part.type === 'text'" class="message-text markdown-content" v-html="renderMarkdown(part.text)"></div>
+                <MessageText v-if="part.type === 'text'" class="markdown-content" :text="part.text" :names="names" />
+                <div v-else-if="part.type === 'user'" class="added-text">You added: {{ part.text }}</div>
+                <div v-else-if="part.type === 'note'" class="added-note">{{ part.text }}</div>
                 <ToolStep
-                  v-else-if="message.toolHistory?.[part.index]"
+                  v-else-if="part.type === 'tool' && message.toolHistory?.[part.index]"
                   :step="message.toolHistory[part.index]" :seconds="activitySeconds(message)"
                 />
               </template>
             </template>
             <template v-else>
-              <div class="message-text" v-html="renderMarkdown(message.text, true)"></div>
+              <div v-if="message.images?.length" class="pictures">
+                <img v-for="(image, imageIndex) in message.images" :key="imageIndex" :src="image" :alt="`Picture ${imageIndex + 1}`">
+              </div>
+              <MessageText v-if="message.text" :text="message.text" user />
               <div v-if="message.selection" class="message-selection">Selected in KiCad: {{ message.selection }}</div>
             </template>
 
@@ -1383,8 +1536,13 @@ defineExpose({ insertText, startContextQA, exitContextQA, contextQAMode });
             <ApprovalCard
               v-if="message.isStreaming && message.approval"
               :request="message.approval"
-              @answer="answerApproval(message, $event)"
+              @answer="(decision, reason) => answerApproval(message, decision, reason)"
             />
+            <AskingCard
+              v-if="message.isStreaming && message.question"
+              :key="message.question.id" :question="message.question" :send="answer => answerQuestion(message, answer)"
+            />
+            <PlanProgress v-if="message.plan?.agreed && planShownAt.has(index)" :plan="message.plan" />
 
             <div class="message-footer">
               <span class="message-time">{{ message.timestamp.toLocaleTimeString() }}</span>
@@ -1472,15 +1630,28 @@ defineExpose({ insertText, startContextQA, exitContextQA, contextQAMode });
       </button>
     </div>
 
-    <div v-if="queuedMessage" class="queued-banner">
+    <div v-for="correction in corrections" :key="correction.id" class="queued-banner">
+      <span class="material-icons queued-icon">subdirectory_arrow_right</span>
+      <span class="queued-text">With the next step: {{ correction.text || 'Picture' }}</span>
+      <button class="queued-cancel" @click="withdrawCorrection(correction)" title="Take it back" aria-label="Take it back">
+        <span class="material-icons">close</span>
+      </button>
+    </div>
+    <div v-for="(queued, queuedIndex) in queue" :key="`queued-${queuedIndex}`" class="queued-banner">
       <span class="material-icons queued-icon">schedule</span>
-      <span class="queued-text">Queued: {{ queuedMessage.length > 60 ? queuedMessage.substring(0, 60) + '…' : queuedMessage }}</span>
-      <button class="queued-cancel" @click="queuedMessage = null" title="Cancel queued message">
+      <span class="queued-text">After this response: {{ queued.text || 'Picture' }}</span>
+      <button
+        class="queued-cancel" title="Remove from the queue" aria-label="Remove from the queue"
+        @click="queue = queue.filter(entry => entry !== queued)"
+      >
         <span class="material-icons">close</span>
       </button>
     </div>
 
-    <div class="chat-input">
+    <div
+      class="chat-input" :class="{ dropping }"
+      @paste="pasteOrDrop" @drop="pasteOrDrop" @dragover.prevent="dropping = !contextQAMode" @dragleave="dropping = false"
+    >
       <div
         v-if="usageTotalTokens > 0"
         class="usage-chip"
@@ -1528,35 +1699,53 @@ defineExpose({ insertText, startContextQA, exitContextQA, contextQAMode });
           </button>
         </div>
       </div>
+      <div v-if="inputImages.length && !contextQAMode" class="pictures added">
+        <span v-for="(image, imageIndex) in inputImages" :key="imageIndex">
+          <img :src="image" :alt="`Picture ${imageIndex + 1}`">
+          <button
+            :aria-label="`Remove picture ${imageIndex + 1}`" title="Remove"
+            @click="inputImages = inputImages.filter((_, other) => other !== imageIndex)"
+          >×</button>
+        </span>
+      </div>
+      <p v-if="imageProblem" class="picture-problem" role="alert">{{ imageProblem }}</p>
       <!-- Normal chat input -->
-      <div v-else class="input-row">
+      <div v-if="!contextQAMode" class="input-row">
         <textarea
           ref="chatInputRef"
           v-model="inputMessage"
           @keypress="handleKeyPress"
           @input="autoResizeTextarea"
-          :placeholder="isStreaming ? 'Enter to queue · Ctrl+Enter to steer' : 'Type your message here... (Press Enter to send)'"
+          :placeholder="isStreaming ? 'Add something. The assistant gets it with its next step' : 'Type your message here... (Press Enter to send)'"
           aria-label="Message"
           rows="2"
         />
         <div v-if="!isStreaming" class="send-actions">
-          <button @click="sendMessage" :disabled="!inputMessage.trim() || isLoading" class="send-btn" title="Send message">
+          <button @click="sendMessage" :disabled="inputEmpty || isLoading" class="send-btn" title="Send message">
             <span class="material-icons">send</span>
           </button>
         </div>
-        <div v-else class="send-actions">
+        <div v-else class="send-actions two">
           <button @click="stopStreaming" class="send-btn stop-btn" title="Stop generating (keeps the partial reply)">
             <span class="material-icons">stop</span>
           </button>
-          <button @click="steerMessage()" :disabled="!inputMessage.trim()" class="send-btn steer-btn" title="Steer: interrupt and redirect the model (Ctrl+Enter)">
-            <span class="material-icons">alt_route</span>
+          <button @click="addToReply" :disabled="inputEmpty" class="send-btn" title="Add to this response (Enter)" aria-label="Add to this response">
+            <span class="material-icons">subdirectory_arrow_right</span>
           </button>
-          <button @click="queueMessage()" :disabled="!inputMessage.trim()" class="send-btn queue-btn" title="Queue: send after the current response (Enter)">
-            <span class="material-icons">queue</span>
+          <button @click="queueMessage" :disabled="inputEmpty" class="send-btn queue-btn" title="Send after this response" aria-label="Send after this response">
+            <span class="material-icons">schedule_send</span>
+          </button>
+          <button @click="steerMessage" :disabled="!inputMessage.trim()" class="send-btn steer-btn" title="Stop this response and go on with the message (Ctrl+Enter)" aria-label="Stop and go on with the message">
+            <span class="material-icons">alt_route</span>
           </button>
         </div>
       </div>
       <div class="input-toolbar">
+        <input ref="fileInput" type="file" accept="image/*" multiple hidden @change="pickPictures">
+        <button class="raw-mode-btn" title="Add a picture. You can also paste one." :disabled="contextQAMode" @click="fileInput?.click()">
+          <span class="material-icons">image</span>
+          <span class="raw-label">Picture</span>
+        </button>
         <button
           class="raw-mode-btn"
           :class="{ active: rawMode }"
@@ -2360,12 +2549,107 @@ button:disabled {
   gap: 0.375rem;
 }
 
+.send-actions.two {
+  display: grid;
+  grid-template-columns: auto auto;
+  align-content: start;
+}
+
+.input-row textarea {
+  align-self: flex-start; /* or its height would follow the buttons */
+}
+
 .steer-btn {
   background: linear-gradient(135deg, #e67e22 0%, #d35400 100%);
 }
 
 .queue-btn {
   background: linear-gradient(135deg, #27ae60 0%, #1e8449 100%);
+}
+
+.added-text,
+.added-note {
+  margin: 0.5rem 0;
+  color: var(--text-secondary);
+  font-size: 0.875rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.added-text {
+  padding-left: 0.625rem;
+  border-left: 3px solid var(--accent-color);
+  color: var(--text-primary);
+}
+
+.message-text :deep(.name) {
+  padding: 0;
+  border: 0;
+  border-bottom: 1px dotted currentcolor;
+  background: none;
+  color: var(--accent-color);
+  font: inherit;
+  cursor: pointer;
+}
+
+.message-text :deep(.name:hover) {
+  border-bottom-style: solid;
+}
+
+.message-text :deep(.name:focus-visible) {
+  outline: 2px solid var(--accent-color);
+  outline-offset: 2px;
+}
+
+.pictures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 0.375rem;
+}
+
+.pictures img {
+  display: block;
+  max-width: 14rem;
+  max-height: 10rem;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+}
+
+.pictures.added span {
+  position: relative;
+}
+
+.pictures.added img {
+  width: 3.5rem;
+  height: 3.5rem;
+  object-fit: cover;
+}
+
+.pictures.added button {
+  position: absolute;
+  top: -0.375rem;
+  right: -0.375rem;
+  width: 1.25rem;
+  height: 1.25rem;
+  padding: 0;
+  border: 1px solid var(--border-color);
+  border-radius: 50%;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.picture-problem {
+  margin: 0 0 0.375rem;
+  color: #c4522b;
+  font-size: 0.8125rem;
+}
+
+.chat-input.dropping {
+  outline: 2px dashed var(--accent-color);
+  outline-offset: -4px;
 }
 
 .queued-banner {

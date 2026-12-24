@@ -1,0 +1,18 @@
+{
+  "board": {
+    "design_settings": {
+      "drc_exclusions": [],
+      "rule_severities": {
+        "clearance": "error",
+        "track_dangling": "warning"
+      }
+    }
+  },
+  "meta": {
+    "filename": "ready.kicad_pro",
+    "version": 4
+  },
+  "text_variables": {
+    "REV": "A 1"
+  }
+}

@@ -8,25 +8,30 @@ in KiCad, otherwise into its files.  ``undo`` takes it back.
 from __future__ import annotations
 
 import functools
-import itertools
 import logging
 import tempfile
 import threading
+import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Sequence, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
+from . import saved_drafts
 from .board_edits import SYNC, BoardEditor, sync_settings
 from .changeset import (
     ChangeSet, Item, Snapshot, apply_changes, compare, is_schematic, read_items, sheet_key, still_the_same, take_snapshot,
 )
-from .checks import Issue, new_and_fixed, run_checks
+from .checks import Issue, item_names, new_and_fixed, run_checks
+from .circuit import circuit_of_files, reference_key, short_net_name
 from .design import (
     Design, Files, editor_of, find_design, format_version, read_current, read_open, replace_files, write_copy,
 )
+from .geometry import MM, Box, item_box
 from .pictures import Picture, board_picture, sheet_pictures
-from .schematic_edits import EditError, PinNets, SchematicEditor, joined_nets, pin_nets, reference_key
+from .legibility import check_legibility
+from .requirements_check import Requirements, check_requirements
+from .schematic_edits import EditError, PinNets, SchematicEditor, joined_nets, pin_nets
 from .session import KiCadError, connect, libraries_ready, open_document, windowless
 
 logger = logging.getLogger(__name__)
@@ -70,6 +75,14 @@ class Draft:
     #: What was asked for, to work it out again without some of it.
     path: str = ""
     edits: List[Dict[str, Any]] = field(default_factory=list, repr=False)
+    #: What is where on each sheet, by the sheet's name: ``("C5", its area)``.
+    places: Dict[str, List[Tuple[str, Box]]] = field(default_factory=dict, repr=False)
+    #: The nets that may change, as the assistant announced them.
+    only_nets: Optional[List[str]] = None
+    #: What the change makes hard to read in a schematic, such as texts on top of each other.
+    hard_to_read: List[Issue] = field(default_factory=list)
+    #: How the changes came about: values that were assumed or calculated, and from which source.
+    about: List[str] = field(default_factory=list)
     #: Changes of the assistant's draft that the user does not want.
     left_out: List[str] = field(default_factory=list)
     state: str = "draft"  #: then ``"open"`` or ``"files"`` by where it was placed, or ``"undone"``
@@ -112,8 +125,9 @@ class Draft:
             "changes": self.sentences, "nets": _cut(nets), "warnings": self.warnings(), "check": self.check,
             "new_issues": _cut([issue.to_dict() for issue in self.new_issues]),
             "fixed_issues": _cut([str(issue) for issue in self.fixed_issues]),
-            "issue_count": self.issue_count, "left_out": self.left_out,
-            "can_skip": len(self.edits) > 1 and not self.sync,
+            "issue_count": self.issue_count, "left_out": self.left_out, "only_nets": self.only_nets,
+            "about": self.about, "hard_to_read": _cut([str(issue) for issue in self.hard_to_read]),
+            "can_skip": self.state == "draft" and len(self.edits) > 1 and not self.sync,
         }
         if pictures:
             found["pictures"] = [picture.to_dict() for picture in self.pictures]
@@ -141,6 +155,32 @@ def _different(before: PinNets, after: PinNets) -> Dict[Tuple[str, str], Tuple[s
     return found
 
 
+def _not_announced(before: PinNets, after: PinNets, nets: Sequence[str]) -> List[str]:
+    """Return the pins that change their net although it is not one of *nets*.
+
+    A new net that KiCad has to name itself is nobody's surprise.  When a net
+    only gets another name, one of the two is enough.
+    """
+    announced = {short_net_name(str(net)) for net in nets}
+    pins_of: Dict[str, List[Tuple[str, str]]] = {}
+    for pin, net in before.items():
+        pins_of.setdefault(net, []).append(pin)
+
+    def is_fine(old: str, new: str) -> bool:
+        was, now = _shown(old) != "not connected", _shown(new) != "not connected"
+        named_by_kicad = new.startswith("Net-(") and new not in pins_of
+        if was and now and new not in pins_of and all(after.get(pin, new) == new for pin in pins_of[old]):
+            return named_by_kicad or bool({short_net_name(old), short_net_name(new)} & announced)
+        return (not was or short_net_name(old) in announced) and (not now or named_by_kicad or short_net_name(new) in announced)
+
+    found = []
+    for pin in sorted({**before, **after}, key=lambda pin: (*reference_key(pin[0]), reference_key(pin[1]))):
+        old, new = before.get(pin, ""), after.get(pin, "")
+        if not pin[0].startswith("#") and _shown(old) != _shown(new) and not is_fine(old, new):
+            found.append(f"{pin[0]}.{pin[1]} from {_shown(old)} to {_shown(new)}")
+    return found
+
+
 def _pad_nets(snapshot: Snapshot) -> PinNets:
     return {
         (item.wrapper.reference_field.text.value, pad.number): pad.net.name
@@ -152,6 +192,28 @@ def _pad_nets(snapshot: Snapshot) -> PinNets:
 def _references(items: Sequence[Item]) -> List[str]:
     names = {i.wrapper.reference_field.text.value for i in items if i.kind == "FootprintInstance"}
     return sorted(names - {""}, key=reference_key)
+
+
+def _places(document: Any, snapshot: Snapshot) -> Dict[str, List[Tuple[str, Box]]]:
+    """Return where the named items are, to understand comments on a picture."""
+    sheets = {"": ""} if not is_schematic(document) else {
+        sheet_key(sheet): sheet.path.path_human_readable or "/" for sheet in document.iter_sheets()
+    }
+    names = item_names(snapshot)
+    places: Dict[str, List[Tuple[str, Box]]] = {}
+    for item in snapshot.values():
+        if (name := names.get(item.id)) and item.sheet in sheets and (box := item_box(item.wrapper)):
+            places.setdefault(sheets[item.sheet], []).append((name, box))
+    return places
+
+
+def _named_near(places: Sequence[Tuple[str, Box]], x: float, y: float) -> List[str]:
+    """Return up to three things at or close to a point given in millimetres."""
+    def distance(box: Box) -> float:
+        return max(box.left - x * MM, x * MM - box.right, 0) + max(box.top - y * MM, y * MM - box.bottom, 0)
+
+    close = sorted(((distance(box), box.right - box.left + box.bottom - box.top, name) for name, box in places))
+    return list(dict.fromkeys(name for far, _size, name in close if far <= 8 * MM))[:3]
 
 
 def _describe_sync(changes: ChangeSet, nets: Dict[Tuple[str, str], Tuple[str, str]]) -> List[str]:
@@ -205,17 +267,40 @@ def _plain_errors(method: Any) -> Any:
     return wrapped
 
 
+def _broken_requirements(draft: Draft) -> List[str]:
+    """Return what the user asked for and would no longer have."""
+    if draft.design.is_board:
+        return []
+    try:
+        wanted = Requirements(draft.design.folder).load()
+        if not wanted:
+            return []
+        now = check_requirements(circuit_of_files(draft.design, draft.after), wanted)
+        if not now.findings and not now.not_checked:
+            return []
+        was = check_requirements(circuit_of_files(draft.design, draft.before), wanted)
+    except KiCadError as exc:
+        return [f"The requirements were not checked: {exc}"]
+    known = {finding.rule for finding in was.findings}
+    broken = [f"{finding.message} {finding.fix}".strip() for finding in now.findings if finding.rule not in known]
+    return broken + [f"No longer checked: {line}" for line in now.not_checked if line not in was.not_checked]
+
+
 class DraftStore:
-    """The drafts of this session.  Safe to use from several threads."""
+    """The drafts of this session, and placed ones of earlier sessions.
+
+    Safe to use from several threads.
+    """
 
     def __init__(self) -> None:
         self._drafts: "OrderedDict[str, Draft]" = OrderedDict()
-        self._numbers = itertools.count(1)
         self._lock = threading.RLock()
 
     def get(self, draft_id: str) -> Draft:
         with self._lock:
             draft = self._drafts.get(str(draft_id))
+            if draft is None and (draft := saved_drafts.load(str(draft_id))) is not None:
+                self._keep(draft)
         if draft is None:
             raise KiCadError(f"There is no draft {draft_id!r}. Make a new one.")
         return draft
@@ -223,10 +308,19 @@ class DraftStore:
     # ---------------------------------------------------------------- make
 
     @_plain_errors
-    def make(self, path: str, changes: Sequence[Dict[str, Any]]) -> Draft:
-        """Work out *changes* on a copy of the design at *path*."""
+    def make(
+        self, path: str, changes: Sequence[Dict[str, Any]], nets: Optional[Sequence[str]] = None,
+        about: Sequence[str] = (),
+    ) -> Draft:
+        """Work out *changes* on a copy of the design at *path*.
+
+        With *nets* it is an error when a pin joins or leaves any other net.
+        *about* is what the user should know of how the changes came about.
+        """
         if isinstance(changes, (str, dict)) or not changes:
             raise EditError('changes must be a list, for example [{"action": "add_symbol", ...}].')
+        if isinstance(nets, str):
+            nets = [nets]
         design = find_design(path)
         sync = None
         if any(isinstance(change, dict) and change.get("action") == SYNC for change in changes):
@@ -242,18 +336,24 @@ class DraftStore:
             if sync:
                 source = read_current(design.partner())
                 write_copy(design.partner(), source, work)
-            draft = self._work_out(design, root, changes, sync)
+            draft = self._work_out(design, root, changes, sync, nets)
             draft.before, draft.source = before, source
             draft.path, draft.edits = str(path), [dict(change) for change in changes]
             draft.after = {name: (work / name).read_bytes() for name in before}
             draft.pictures = self._draw(draft, root)
+        draft.about = list(about)
         self._note_format(draft)
+        draft.notes += _broken_requirements(draft)
         with self._lock:
-            draft.id = f"d{next(self._numbers)}"
-            self._drafts[draft.id] = draft
-            while len(self._drafts) > _KEPT:
-                self._drafts.popitem(last=False)
+            # Not a number: chats of earlier sessions name their drafts too.
+            draft.id = f"d{uuid.uuid4().hex[:6]}"
+            self._keep(draft)
         return draft
+
+    def _keep(self, draft: Draft) -> None:
+        self._drafts[draft.id] = draft
+        while len(self._drafts) > _KEPT:
+            self._drafts.popitem(last=False)
 
     def without(self, draft_id: str, skip: Sequence[int]) -> Draft:
         """Work a draft out again, without the changes numbered *skip* (from 0)."""
@@ -279,6 +379,20 @@ class DraftStore:
             self._drafts[draft_id] = chosen
             chosen.id = draft_id
 
+    def describe_comments(self, draft_id: str, comments: Sequence[Dict[str, Any]]) -> str:
+        """Return what the user wrote on the pictures of a draft, with what is there.
+
+        Each comment has a ``title``, that of the picture, ``x`` and ``y`` in
+        millimetres, and a ``text``.
+        """
+        draft, said = self.get(draft_id), []
+        for number, comment in enumerate(comments, start=1):
+            title, x, y = str(comment["title"]), float(comment["x"]), float(comment["y"])
+            near = _named_near(draft.places.get("" if draft.design.is_board else title, []), x, y)
+            where = f"{title}, x {x:g} mm, y {y:g} mm" + (f", near {', '.join(near)}" if near else "")
+            said.append(f"{number}. At {where}: {' '.join(str(comment['text']).split())}")
+        return "\n".join(said)
+
     @_plain_errors
     def before_pictures(self, draft_id: str) -> List[Picture]:
         """Draw the design as it was, in the same places as the draft's pictures."""
@@ -287,7 +401,9 @@ class DraftStore:
             root = write_copy(draft.design, draft.before, Path(folder).resolve())
             return self._draw(draft, root)
 
-    def _work_out(self, design: Design, root: Path, changes: Sequence[Dict[str, Any]], sync: Any) -> Draft:
+    def _work_out(
+        self, design: Design, root: Path, changes: Sequence[Dict[str, Any]], sync: Any, only_nets: Optional[Sequence[str]],
+    ) -> Draft:
         from kipy.proto.common.types import DocumentType
 
         first = root.with_suffix(".kicad_sch") if sync else root
@@ -301,6 +417,7 @@ class DraftStore:
             old = take_snapshot(document)
             old_nets = _pad_nets(old) if design.is_board else pin_nets(document)
             old_issues = run_checks(document, old)
+            old_marks = [] if design.is_board else check_legibility(document)
 
             notes: List[str] = []
             if sync:
@@ -316,12 +433,12 @@ class DraftStore:
                     if libraries_ready():
                         raise
                     raise EditError(
-                        f"{exc} KiCad's own libraries are not set up on this computer. The user has to open KiCad once "
-                        "and answer its first questions."
+                        f"{exc} KiCad's own libraries are not installed on this computer, or KiCad's symbol editor was "
+                        "never opened. The user can fix that."
                     ) from None
                 notes += editor.notes
 
-            if has_fills:
+            if has_fills or any(change.get("action") == "add_zone" for change in changes):
                 document.refill_zones(max_poll_seconds=120, poll_interval_seconds=0.05)
             new = take_snapshot(document)
             changed = compare(old, new)
@@ -329,11 +446,19 @@ class DraftStore:
             nets = _different(old_nets, new_nets)
             if not changed:
                 raise EditError("These changes leave the design as it is.")
+            if only_nets is not None and (surprises := _not_announced(old_nets, new_nets, only_nets)):
+                raise EditError(
+                    "This would also change pins on nets that are not in nets: " + "; ".join(_cut(surprises))
+                    + ". Correct the changes, or name those nets as well if that is what you want."
+                )
             if sync:
                 sentences = _describe_sync(changed, nets)
             elif not design.is_board:
                 notes += [f"{' and '.join(joined)} are one net now." for joined in joined_nets(old_nets, new_nets)]
             issues = run_checks(document, new)
+            touched = {item.id for item in (*changed.created, *(after for _, after in changed.updated))}
+            marks = [] if design.is_board else new_and_fixed(old_marks, check_legibility(document, touched))[0]
+            places = _places(document, new)
             added, fixed = new_and_fixed(old_issues, issues)
             document.save()
             sheets = {
@@ -343,7 +468,10 @@ class DraftStore:
                 )
                 for sheet in document.iter_sheets()
             } if not design.is_board else {}
-        return Draft("", design, sentences, notes, changed, nets, added, fixed, len(issues), sync, sheets)
+        return Draft(
+            "", design, sentences, notes, changed, nets, added, fixed, len(issues), sync, sheets,
+            places=places, hard_to_read=marks, only_nets=None if only_nets is None else [str(net) for net in only_nets],
+        )
 
     @staticmethod
     def _draw(draft: Draft, root: Path) -> List[Picture]:
@@ -379,6 +507,7 @@ class DraftStore:
             if editor is None:
                 replace_files(draft.design.folder, _touched_files(draft), draft.before)
                 draft.state = "files"
+                saved_drafts.save(draft)
                 return self._placed(
                     draft, "file", "The design is not open in KiCad, so it is saved to its file. kicad_undo takes it back.",
                 )
@@ -402,6 +531,7 @@ class DraftStore:
                     apply_changes(document, draft.changes, f"KiAssist: {draft.summary}"[:200])
                     draft.placed = read_items(document, draft.changes)
             draft.state = "open"
+            saved_drafts.save(draft)
             result = self._placed(
                 draft, "KiCad",
                 "It is in the open design as one step, not saved yet. Ctrl+Z in KiCad or kicad_undo takes it back.",
@@ -413,11 +543,28 @@ class DraftStore:
 
     @staticmethod
     def _placed(draft: Draft, where: str, note: str) -> Dict[str, Any]:
+        note += f" What you read of {draft.design.root.name} before is outdated now."
         result: Dict[str, Any] = {"placed": True, "changes": draft.sentences, "where": where, "note": note}
         if draft.left_out:
             result["left_out"] = draft.left_out
             result["note"] += " The user did not want the changes in left_out. Do not make them again."
         return result
+
+    def errors_left(self, draft_ids: Sequence[str]) -> List[Issue]:
+        """Return the ERC errors that placed drafts brought and none of them solved."""
+        left: Dict[Tuple[Path, Any], Issue] = {}
+        for draft_id in draft_ids:
+            try:
+                draft = self.get(draft_id)
+            except KiCadError:
+                continue
+            # A board has unrouted connections until it is finished.
+            if draft.state not in ("open", "files") or draft.design.is_board:
+                continue
+            left.update({(draft.design.root, i.key): i for i in draft.new_issues if i.severity == "error"})
+            for issue in draft.fixed_issues:
+                left.pop((draft.design.root, issue.key), None)
+        return list(left.values())
 
     # ---------------------------------------------------------------- undo
 
@@ -446,6 +593,7 @@ class DraftStore:
                         raise KiCadError(f"Some of these items were changed since. {by_hand}")
                     apply_changes(document, changes, f"KiAssist: undo {draft.summary}"[:200])
             draft.state = "undone"
+            saved_drafts.save(draft)
             return {"undone": True, "changes": draft.sentences}
 
 

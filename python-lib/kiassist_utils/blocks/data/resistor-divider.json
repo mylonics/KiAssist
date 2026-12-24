@@ -1,0 +1,158 @@
+{
+  "name": "resistor-divider",
+  "title": "Resistor divider",
+  "description": "Brings a voltage down, for example to measure a battery with an ADC.",
+  "parameters": [
+    {
+      "name": "vin",
+      "description": "Highest voltage at the input",
+      "unit": "V",
+      "default": "12V",
+      "max": "60V"
+    },
+    {
+      "name": "vout",
+      "description": "Voltage at the output for that input",
+      "unit": "V",
+      "default": "3V"
+    },
+    {
+      "name": "current",
+      "description": "Current through the resistors. Less saves power, more is less sensitive to what is connected",
+      "unit": "A",
+      "default": "100uA",
+      "min": "1uA",
+      "max": "5mA"
+    },
+    {
+      "name": "filter",
+      "description": "Capacitor across the lower resistor, against noise. Without a value there is none",
+      "unit": "F",
+      "default": null
+    }
+  ],
+  "ports": [
+    {
+      "name": "IN",
+      "description": "The voltage to bring down",
+      "volts": "vin"
+    },
+    {
+      "name": "OUT",
+      "description": "The lower voltage",
+      "net": "VSENSE"
+    },
+    {
+      "name": "GND",
+      "description": "Ground",
+      "net": "GND"
+    }
+  ],
+  "calculation": [
+    {
+      "stop_if": "vout >= vin",
+      "message": "The output of a divider is lower than its input, so {vout:V} from {vin:V} is not possible."
+    },
+    {
+      "stop_if": "vin * current > 0.1",
+      "message": "The resistors would turn {vin * current:W} into heat. Use less current."
+    },
+    {
+      "name": "r2",
+      "formula": "e24(vout / current)",
+      "unit": "Ω",
+      "description": "lower resistor"
+    },
+    {
+      "name": "r1",
+      "formula": "e96(r2 * (vin - vout) / vout)",
+      "unit": "Ω",
+      "description": "upper resistor"
+    },
+    {
+      "name": "result",
+      "formula": "vin * r2 / (r1 + r2)",
+      "unit": "V",
+      "description": "output voltage"
+    },
+    {
+      "name": "source",
+      "formula": "r1 * r2 / (r1 + r2)",
+      "unit": "Ω",
+      "description": "source resistance"
+    }
+  ],
+  "changes": [
+    {
+      "action": "add_block",
+      "parts": [
+        {
+          "name": "r1",
+          "lib_id": "Device:R",
+          "value": "{r1}",
+          "footprint": "Resistor_SMD:R_0603_1608Metric"
+        },
+        {
+          "name": "r2",
+          "lib_id": "Device:R",
+          "value": "{r2}",
+          "footprint": "Resistor_SMD:R_0603_1608Metric"
+        },
+        {
+          "when": "filter",
+          "items": [
+            {
+              "name": "c",
+              "lib_id": "Device:C",
+              "value": "{filter}",
+              "footprint": "Capacitor_SMD:C_0603_1608Metric"
+            }
+          ]
+        }
+      ],
+      "connections": [
+        {
+          "net": "{IN}",
+          "pins": [
+            "r1.1"
+          ]
+        },
+        {
+          "net": "{OUT}",
+          "pins": [
+            "r1.2",
+            "r2.1",
+            {
+              "when": "filter",
+              "items": [
+                "c.1"
+              ]
+            }
+          ]
+        },
+        {
+          "net": "{GND}",
+          "pins": [
+            "r2.2",
+            {
+              "when": "filter",
+              "items": [
+                "c.2"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": [
+    "What is connected to {OUT} must have a much higher resistance than {source:Ω}. An ADC may need a capacitor there or a longer sampling time.",
+    "The input must not rise above {vin:V}, or the output goes above {vout:V}.",
+    {
+      "when": "filter",
+      "items": [
+        "With the capacitor, changes faster than about {1 / (2 * pi * source * filter):Hz} are smoothed."
+      ]
+    }
+  ]
+}

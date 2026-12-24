@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,7 @@ name = "kiassist-utils"
 version = "0.1.0"
 description = "Utility library for KiAssist - KiCAD AI Assistant"
 readme = "README.md"
+license = "Apache-2.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "pywebview>=5.0",
@@ -31,6 +32,8 @@ dependencies = [
     "cffi>=1.15,<2.0; sys_platform == 'win32'",
     "easyeda2kicad>=0.0.1",
     "cloudscraper>=1.2.0",
+    # Reads datasheets.  It brings PDFium along.
+    "pypdfium2>=5.0,<6",
     # The local server behind every window (kiassist_utils/server.py).
     "starlette>=0.40",
     "uvicorn>=0.30",
@@ -69,3 +72,10 @@ ai = [
 [project.scripts]
 kiassist = "kiassist_utils.main:main"
 kiassist-mcp = "kiassist_utils.mcp_server:main"
+
+# evals/ and tests/ stand next to the package and do not belong to it.
+[tool.setuptools.packages.find]
+include = ["kiassist_utils*"]
+
+[tool.setuptools.package-data]
+"kiassist_utils.blocks" = ["data/*.json"]

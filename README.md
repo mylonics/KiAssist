@@ -4,7 +4,9 @@ AI assistance for KiCad: a desktop app that chats about your project, reads and 
 
 - **Choose your model.** You can use Google Gemini, Anthropic Claude or OpenAI with your own API key. You can use Ollama or LM Studio. Or you can run Gemma models entirely on your computer through the built-in llama.cpp engine.
 - **Project-aware chat.** KiAssist uses the open KiCad project as context. Conversations are saved per project, and the model can call KiCad tools, for example to list symbols, add parts, wire nets or search libraries.
-- **Changes you see first.** Every edit is worked out on a copy and checked with ERC or DRC. You see a picture and the list of changes before it goes into your design, where one Undo takes it back.
+- **Changes you see first.** Every edit is worked out on a copy and checked with ERC or DRC. You see a picture and the list of changes before it goes into your design, where one Undo takes it back. You can comment on the picture, leave parts of a change out, or say what should be different.
+- **Checks with evidence.** Electrical rules, your own requirements and, if you like, a model that compares the design with the datasheets. Each finding says how it is known, and what nobody looked at is listed too.
+- **Up to the order.** Supplies and pinouts at a glance, a parts list with stock and prices, a check before you order, the files for the board maker, and what changed since an earlier version.
 - **Beside your schematic.** The dock sits in KiCad's Schematic Editor and knows what you selected. The same tools also work in Claude Code.
 - **Library tools.** You can import parts (LCSC, ZIP, KiCad libraries), generate symbols with AI, and scan and fix libraries.
 - **Desktop app.** The window is Python + [pywebview](https://pywebview.flowrl.com/) + Vue 3, the dock is React, and it runs on Windows, macOS and Linux.
@@ -81,6 +83,8 @@ cd python-lib
 npm run typecheck                        # frontend (from the repository root)
 ```
 
+How well the assistant works with a model is measured with sixteen small tasks: `python -m evals run` in `python-lib/`. This uses a real model and its tokens; see [evals/README.md](python-lib/evals/README.md).
+
 Tests never touch your real settings: `tests/conftest.py` points `KIASSIST_HOME` at a temporary directory. Tests that run the real KiCad 11 are skipped when it is not installed; `-m "not kicad"` leaves them out.
 
 ### Building installers
@@ -126,7 +130,7 @@ KiAssist runs GGUF models with the official [llama.cpp](https://github.com/ggml-
 | `~/.kiassist/llama.cpp/` | The llama-server engine (override: `KIASSIST_ENGINE_DIR`) |
 | `~/.kiassist/logs/` | `kiassist.log` (rotating) and `llama-server.log` |
 | `~/.kiassist/history.jsonl` | Chats held while no project is selected |
-| `<project>/.kiassist/` | That project's chat history and context cache (git-ignored automatically) |
+| `<project>/.kiassist/` | That project's chat history, datasheets and caches, which git ignores, and your requirements, dismissed findings, blocks and skills, which it keeps |
 | `%APPDATA%\KiAssist` or `~/.config/kiassist` | Recent projects, library index cache |
 
 Set `KIASSIST_HOME` to relocate everything under `~/.kiassist` (useful for portable installs and tests).
@@ -159,9 +163,12 @@ KiAssist/
 │   ├── mcp_server.py          KiCad MCP tools (also runnable as `kiassist-mcp`)
 │   ├── tool_catalog.py        Which tools the model gets, and when
 │   ├── tool_policy.py         What each tool may change
+│   ├── design_api.py, design_review.py  Checks, parts, orders and versions for the windows
+│   ├── datasheets.py          Finds, keeps and searches datasheets
 │   ├── kicad/                 Drafts, checks and pictures through KiCad 11
 │   ├── kicad_parser/          Readers for KiCad files, writers for libraries
 │   └── context/               Conversation history, prompts, project context
+├── python-lib/evals/          Tasks that measure the assistant with a real model
 ├── plugin/, .claude-plugin/   Plugin for Claude Code
 ├── scripts/dev_env.py         Dependency / build freshness checks used by the scripts
 ├── kiassist.spec              PyInstaller spec
@@ -170,4 +177,6 @@ KiAssist/
 
 ## License
 
-TBD
+KiAssist is licensed under the [Apache License 2.0](LICENSE).
+
+The packages it uses keep their own licenses. Two of them have conditions of their own when you pass on a built KiAssist: `easyeda2kicad`, which imports parts from LCSC, is under AGPL-3.0, and `occt-import-js`, which shows 3D models, is under LGPL-2.1.

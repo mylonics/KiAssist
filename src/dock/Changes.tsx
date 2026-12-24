@@ -31,11 +31,23 @@ export function checkResult(draft: DraftSummary): string {
     + (draft.fixed_issues.length ? `, ${draft.fixed_issues.length} fixed` : '');
 }
 
+function DraftLines({ title, lines, open }: { title: string; lines?: string[]; open?: boolean }) {
+  if (!lines?.length) return null;
+  return (
+    <details className="more" open={open}>
+      <summary>{title}</summary>
+      <ul>{lines.map(line => <li key={line}>{line}</li>)}</ul>
+    </details>
+  );
+}
+
 /** What else a draft does: warnings, nets and findings. */
 export function DraftDetails({ draft }: { draft: DraftSummary }) {
   return (
     <>
       {draft.warnings.map(warning => <p key={warning} className="warning">{warning}</p>)}
+      <DraftLines title="How it was worked out" lines={draft.about} open />
+      <DraftLines title="Hard to read" lines={draft.hard_to_read} />
       {draft.new_issues.length > 0 ? (
         <details className="more" open>
           <summary>What {draft.check} finds</summary>
@@ -52,7 +64,7 @@ export function DraftDetails({ draft }: { draft: DraftSummary }) {
       ) : <p className="quiet">{checkResult(draft)}</p>}
       {draft.nets.length > 0 && (
         <details className="more">
-          <summary>Nets that change</summary>
+          <summary>Nets that change{draft.only_nets?.length ? `: only ${draft.only_nets.join(', ')}` : ''}</summary>
           <ul>{draft.nets.map(net => <li key={net}>{net}</li>)}</ul>
         </details>
       )}
@@ -90,16 +102,35 @@ function PlainChange({ change }: { change: ApprovalChange }) {
   );
 }
 
+/** Say no, and what should be different. */
+export function Discard({ onDiscard, onCancel, waiting }: { onDiscard: (reason: string) => void; onCancel: () => void; waiting: boolean }) {
+  const [reason, setReason] = useState('');
+  return (
+    <form
+      className="reason" onSubmit={(event) => { event.preventDefault(); onDiscard(reason); }}
+      onKeyDown={(event) => { if (event.key === 'Escape') onCancel(); }}
+    >
+      <input
+        className="field" type="text" autoFocus value={reason} aria-label="What should be different?"
+        placeholder="What should be different? (optional)" onChange={event => setReason(event.target.value)}
+      />
+      <button type="submit" disabled={waiting}>{reason.trim() ? 'Send' : 'Discard'}</button>
+      <button type="button" disabled={waiting} onClick={onCancel}>Cancel</button>
+    </form>
+  );
+}
+
 /** The question that a run waits for. */
 export function Approval({ run }: { run: RunState }) {
   const dock = useDock();
   const [sent, setSent] = useState('');
+  const [discarding, setDiscarding] = useState(false);
   const approval = run.approval!;
   const drafts = approval.changes.filter(change => change.draft);
   const removes = approval.changes.some(change => change.access === 'delete');
-  const answer = async (decision: 'allow' | 'allow_edits' | 'deny') => {
+  const answer = async (decision: 'allow' | 'allow_edits' | 'deny', reason = '') => {
     setSent(approval.id);
-    if (!await dock.answer(decision)) setSent('');
+    if (!await dock.answer(decision, reason)) setSent('');
   };
   const waiting = sent === approval.id;
   const draftOnly = drafts.length === approval.changes.length;
@@ -110,14 +141,16 @@ export function Approval({ run }: { run: RunState }) {
       {approval.changes.map((change, index) => (change.draft
         ? <DraftBody key={index} draft={change.draft} />
         : <PlainChange key={index} change={change} />))}
-      <div className="actions">
-        <button type="button" className="primary" disabled={waiting} onClick={() => answer('allow')}>
-          {draftOnly ? 'Place in KiCad' : 'Allow'}
-        </button>
-        {drafts.length > 0 && <button type="button" disabled={waiting} onClick={() => dock.review()}>Enlarge</button>}
-        <button type="button" disabled={waiting} onClick={() => answer('deny')}>Discard</button>
-      </div>
-      {approval.can_allow_edits && (
+      {discarding ? <Discard onDiscard={reason => answer('deny', reason)} onCancel={() => setDiscarding(false)} waiting={waiting} /> : (
+        <div className="actions">
+          <button type="button" className="primary" disabled={waiting} onClick={() => answer('allow')}>
+            {draftOnly ? 'Place in KiCad' : 'Allow'}
+          </button>
+          {drafts.length > 0 && <button type="button" disabled={waiting} onClick={() => dock.review()}>Enlarge</button>}
+          <button type="button" disabled={waiting} onClick={() => setDiscarding(true)}>Discard</button>
+        </div>
+      )}
+      {approval.can_allow_edits && !discarding && (
         <button type="button" className="link" disabled={waiting} onClick={() => answer('allow_edits')}>
           Place this, and further edits in this chat without asking
         </button>
@@ -134,7 +167,7 @@ export function Placed({ draftId }: { draftId: string }) {
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     let current = true;
-    // Drafts live as long as the app; an old chat has none.
+    // Only the latest drafts are kept; an old chat may have none.
     const load = () => backend.get_draft(draftId).then(result => { if (current) setDraft(result.draft ?? null); }, () => {});
     void load();
     const stop = onEvent((event) => {

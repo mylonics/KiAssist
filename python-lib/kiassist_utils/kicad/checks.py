@@ -58,7 +58,7 @@ def _run_task(client: Any, start: Any, result_request: Any, result_type: Any) ->
     return client.send(result_request, result_type)
 
 
-def _names(snapshot: Snapshot) -> Dict[str, str]:
+def item_names(snapshot: Snapshot) -> Dict[str, str]:
     """Return a readable name for every item and pin, by id."""
     names: Dict[str, str] = {}
     for item in snapshot.values():
@@ -118,7 +118,7 @@ def run_checks(document: Any, snapshot: Snapshot) -> List[Issue]:
         return item if item in names else place
 
     severities = {RuleSeverity.RS_ERROR: "error", RuleSeverity.RS_WARNING: "warning"}
-    names = _names(snapshot)
+    names = item_names(snapshot)
     issues = []
     for marker in found.violations:
         if marker.excluded or marker.severity not in severities:

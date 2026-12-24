@@ -17,6 +17,9 @@ In-process usage (no network overhead)::
 
 from __future__ import annotations
 
+import base64
+import difflib
+import functools
 import json
 import logging
 import os
@@ -25,19 +28,33 @@ import shutil
 import time
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
 
 logger = logging.getLogger(__name__)
 
+from . import blocks, datasheets
 from .exceptions import PathValidationError
 from .kicad import editor as kicad_editor
-from .kicad.design import current_file
+from .kicad.bom import read_bom
+from .kicad.calculator import calculate as run_calculation
+from .kicad.circuit import read_circuit
+from .kicad.design import current_board, current_file, find_design
 from .kicad.drafts import drafts
+from .kicad.fabrication import PackageOptions, make_package
+from .kicad.findings import Dismissals
 from .kicad.libraries import check_library
+from .kicad.order_check import check_for_order
+from .kicad.pictures import design_picture
+from .kicad.png import data_url
+from .kicad.power_tree import pinout, power_tree
+from .kicad.requirements_check import Requirement, Requirements, check_requirements
+from .kicad.rules import check_circuit
 from .kicad.session import KiCadError, running_editors
+from .kicad.simulation import simulate
+from .kicad.versions import compare
 from .kicad_parser.footprint import NEW_FOOTPRINT_FORMAT, Footprint
 from .kicad_parser.library import LibraryDiscovery
 from .kicad_parser.models import Position
@@ -81,6 +98,8 @@ _KICAD_EXTENSIONS = frozenset({
     ".kicad_sch", ".kicad_sym", ".kicad_mod", ".kicad_pcb",
     ".kicad_pro", ".kicad_dru",
 })
+#: What a tool about a whole design can be given.
+_DESIGN = frozenset({".kicad_pro", ".kicad_sch", ".kicad_pcb"})
 
 
 def _validate_path(path: str, *, allowed_extensions: frozenset[str] | None = None) -> str | None:
@@ -1268,14 +1287,15 @@ def kicad_status() -> Dict[str, Any]:
 
 
 @_tool
-def kicad_draft(path: str, changes: List[Dict[str, Any]]) -> Dict[str, Any]:
+def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[str]] = None) -> Dict[str, Any]:
     """Work out changes to a schematic or board on a copy, and check them.
 
     This is the only way to edit a design.  Nothing in the design changes until
     ``kicad_place`` is called with the ``draft_id`` that is returned.  Put
     everything that belongs together into one draft: it becomes one undo step.
-    The result says which pins changed their net, and which ERC or DRC issues
-    are new.  If something is not as intended, make a corrected draft.
+    The result says which pins changed their net, which ERC or DRC issues are
+    new, and in ``hard_to_read`` which texts and parts lie on top of each other.
+    If something is not as intended, make a corrected draft.
 
     Pins are written ``"U1.5"`` or ``"U1.SDA"``.  Lengths are in millimetres and
     y points down.  Leave out what is optional (in brackets) to get KiCad's
@@ -1286,6 +1306,12 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]]) -> Dict[str, Any]:
     * add_symbol: lib_id, near or x and y, [name, value, footprint, fields, rotation, mirror, unit, reference, dnp, sheet].
       ``near`` is the reference of a part; a free place beside it is used.
       ``name`` is a name of your own for the part in later changes, because its reference is only known afterwards.
+    * add_block: parts, connections, [near or x and y, sheet].  Draws parts that belong together, such as a regulator
+      with its capacitors, and connects them.  Use it instead of add_symbol for more than one part.
+      ``parts``: objects with name, lib_id, [value, footprint, fields, unit, reference, dnp].
+      ``connections``: objects with pins (``"name.PIN"``, or ``"U1.5"`` for a part that is there), [net].  With net
+      they get its power symbol or label; without, the pins are only wired together.
+      Places, rotations and wires are chosen for you.  x and y are the upper left corner.
     * edit_symbol: reference, [value, footprint, fields, dnp, new_reference]
     * move_symbol: reference, [x, y, rotation, mirror, unit].  Wires do not follow.
     * connect: pins, [net].  With net, each pin gets that net's power symbol or label. Without, the pins are wired together.
@@ -1300,7 +1326,11 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]]) -> Dict[str, Any]:
     * move_footprint: reference, [x, y, rotation, side (front, back)].  Tracks do not follow.
     * add_track: points (each [x, y] or a pad), [layer, net, width]
     * add_via: net, x, y, [diameter, drill]
-    * add_footprint: lib_id, x, y, [rotation, side, reference].  For things like mounting holes; parts come from the schematic.
+    * add_footprint: lib_id, x, y, [rotation, side, reference].  For things like test points; parts come from the schematic.
+    * add_outline: width, height, [x, y, corner_radius, replace].  A rectangle.
+    * add_mounting_holes: [screw (M2 to M5), positions, inset].  One in each corner without positions.
+    * add_zone: net, [layers, points, clearance, min_width, solid, priority].  The whole board without points.
+    * repeat_layout: source (a sheet, e.g. ``"/Ch1/"``), [targets, dx, dy].  Other copies of that sheet get its layout.
     * remove: references and/or ids
 
     Example: a bypass capacitor next to U3::
@@ -1310,15 +1340,100 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]]) -> Dict[str, Any]:
          {"action": "connect", "pins": ["cap.1"], "net": "+3V3"},
          {"action": "connect", "pins": ["cap.2"], "net": "GND"}]
 
+    Example: an LED with its resistor on a net LED1::
+
+        [{"action": "add_block",
+          "parts": [{"name": "r", "lib_id": "Device:R", "value": "1k"}, {"name": "d", "lib_id": "Device:LED"}],
+          "connections": [{"net": "LED1", "pins": ["r.1"]}, {"pins": ["r.2", "d.A"]}, {"net": "GND", "pins": ["d.K"]}]}]
+
     Args:
         path:    Absolute path of the project, the schematic or one of its sheets, or the board.
         changes: The changes, made in this order.
+        nets:    The nets whose connections you mean to change, for example ``["+3V3", "GND"]``, or ``[]`` for none.
+                 The draft fails when it would join or leave any other net, so always give it for a schematic.
     """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pro", ".kicad_sch", ".kicad_pcb"})):
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
         return _err(err)
     try:
-        return _ok(drafts.make(path, changes).to_dict())
+        return _ok(drafts.make(path, changes, nets).to_dict())
     except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def block_list(name: str = "", project_path: str = "", whole: bool = False) -> Dict[str, Any]:
+    """List circuits that are ready to be drafted, with their values worked out: regulators, USB-C, crystal and more.
+
+    Look here before you draw a usual circuit part by part.  With a name, it
+    returns the parameters and ports of that block.
+
+    Args:
+        name:         A block from the list.
+        project_path: Absolute path of the project, for blocks of its own.
+        whole:        Return the block as it is written, as an example for ``block_save``.
+    """
+    folder = Path(project_path) if project_path else None
+    if folder and folder.is_file():
+        folder = folder.parent
+    try:
+        if name:
+            return _ok(blocks.written(name, folder) if whole else blocks.get(name, folder).to_dict())
+        return _ok([
+            {"name": block.name, "title": block.title, "description": block.description, "origin": block.origin}
+            for block in blocks.list_blocks(folder)
+        ])
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def block_draft(
+    path: str, name: str, parameters: Optional[Dict[str, Any]] = None, ports: Optional[Dict[str, str]] = None,
+    near: str = "", sheet: str = "",
+) -> Dict[str, Any]:
+    """Draft a ready circuit from ``block_list``.  The answer is that of ``kicad_draft``, and it is placed the same way.
+
+    ``about`` says which values were assumed or calculated.  Tell the user
+    about those that matter, and give parameters for what you know.
+
+    Args:
+        path:       Absolute path of the project, the schematic or one of its sheets.
+        name:       The block.
+        parameters: Values by name, for example ``{"vout": "3.3V", "current": "150mA"}``.
+        ports:      Nets of the design by port, for example ``{"VIN": "+5V"}``.
+        near:       Reference of a part to put it next to.  Without, it goes where there is room.
+        sheet:      The sheet, when the schematic has several.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
+        return _err(err)
+    try:
+        changes, about = blocks.expand(
+            name, parameters, ports, near=near, sheet=sheet or None, project_dir=find_design(path).folder,
+        )
+        return _ok(drafts.make(path, changes, blocks.nets_of(changes), about).to_dict())
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def block_save(block: Dict[str, Any], project_path: str = "", overwrite: bool = False) -> Dict[str, Any]:
+    """Keep a circuit as a block, so that it can be drafted again with other values.
+
+    Read a similar one with ``block_list`` and ``whole`` first and follow its
+    form.  The block is worked out once with its defaults, and refused if that
+    fails.  Give its sources, and draft it once to see that it is right.
+
+    Args:
+        block:        The block: name, title, description, parameters, ports, calculation, changes, notes, sources.
+        project_path: Absolute path of the project, to keep it there.  Without, it is there for all projects.
+        overwrite:    Replace a block of the same name.
+    """
+    folder = Path(project_path) if project_path else None
+    if folder and folder.is_file():
+        folder = folder.parent
+    try:
+        return _ok({"file": str(blocks.save_block(block, folder, overwrite=overwrite))})
+    except (KiCadError, OSError) as exc:
         return _err(str(exc))
 
 
@@ -1353,18 +1468,54 @@ def kicad_undo(draft_id: str) -> Dict[str, Any]:
 
 
 @_tool
-def kicad_show(path: str, references: Optional[List[str]] = None, ids: Optional[List[str]] = None) -> Dict[str, Any]:
-    """Select parts in the open KiCad and move the view to them.
+def kicad_show(
+    path: str, references: Optional[List[str]] = None, ids: Optional[List[str]] = None, nets: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Select parts or nets in the open KiCad and move the view to them.
 
     Args:
         path:       Absolute path of the schematic or board.
         references: Parts to show, for example ``["R5", "U1"]``.
         ids:        Other items to show, for example from an ERC issue.
+        nets:       Nets to show, for example ``["+3V3"]``.
     """
     try:
-        return _ok(kicad_editor.show(path, references or (), ids or ()))
+        return _ok(kicad_editor.show(path, references or (), ids or (), nets or ()))
     except KiCadError as exc:
         return _err(str(exc))
+
+
+@_tool
+def kicad_picture(
+    path: str = "", draft_id: str = "", references: Optional[List[str]] = None, sheet: str = "", side: str = "",
+) -> Dict[str, Any]:
+    """Look at a schematic sheet, a board or a draft as a picture.
+
+    For what a list of parts and nets does not tell: how a sheet is arranged,
+    texts on top of each other, where parts are on the board.  Values and
+    connections are read better with the other tools.
+
+    Args:
+        path:       Absolute path of the project, schematic, sheet or board.
+        draft_id:   A draft instead, with what it adds framed in green, changes in blue and removes in red.
+        references: Only the surroundings of these parts.
+        sheet:      The sheet, for example ``/Power/``. The first one by default.
+        side:       ``front`` or ``back`` of a board.
+    """
+    try:
+        if draft_id:
+            drawn = drafts.get(draft_id).pictures
+            if not drawn:
+                return _err("There is no picture of this draft.")
+            shows, pictures = ", ".join(one.title for one in drawn), [one.for_model() for one in drawn]
+        elif err := _validate_path(path, allowed_extensions=_DESIGN):
+            return _err(err)
+        else:
+            shows, png = design_picture(path, references or (), sheet, side)
+            pictures = [png]
+    except (KiCadError, OSError, ValueError) as exc:
+        return _err(str(exc))
+    return _ok({"shows": shows, "images": [data_url(png) for png in pictures]})
 
 
 @_tool
@@ -1452,18 +1603,19 @@ def schematic_run_erc(path: str) -> Dict[str, Any]:
 
 @_tool
 def pcb_run_drc(path: str) -> Dict[str, Any]:
-    """Run KiCad's DRC via ``kicad-cli pcb drc``.
+    """Run KiCad's DRC on a board and compare it with its schematic.
 
-    Requires KiCad 7+ to be installed and ``kicad-cli`` on PATH.  Returns
-    a structured report with violations grouped by severity.  When the
-    tool is not available the returned report has ``available=False``.
+    Reports rule violations, connections still to be routed, and where the
+    board differs from the schematic next to it: missing or extra parts, wrong
+    footprints, nets that do not agree.  ``available`` is false when KiCad is
+    not installed.
     """
     if err := _validate_path(path, allowed_extensions=frozenset({".kicad_pcb"})):
         return _err(err)
     from .validation import run_pcb_drc
 
     try:
-        return _ok(run_pcb_drc(current_file(path)).to_dict())
+        return _ok(run_pcb_drc(current_board(path)).to_dict())
     except Exception as exc:  # noqa: BLE001
         return _err(f"pcb_run_drc failed: {exc}")
 
@@ -1694,14 +1846,19 @@ def part_lookup(query: str) -> Dict[str, Any]:
     Returns:
         Dict with at least ``found`` (bool) and, when found,
         ``mpn``, ``manufacturer``, ``description``, ``datasheet``,
-        ``digikey_pn``, ``mouser_pn``, ``lcsc_pn``.
+        ``digikey_pn``, ``mouser_pn``, ``lcsc_pn``.  When JLCPCB
+        lists the part: ``stock`` (how many it has now, 0 means none),
+        ``price_breaks`` in US dollars and ``basic`` (no loading fee).
     """
     if not isinstance(query, str) or not query.strip():
         return _err("query must be a non-empty string.")
     try:
-        from .importer.part_lookup import lookup_part, _jlcpcb_search
+        from .importer.part_lookup import _jlcpcb_search, lookup_part, same_part_number
     except ImportError as exc:
         return _err(f"importer module unavailable: {exc}")
+
+    def availability(jlc: Dict[str, Any]) -> Dict[str, Any]:
+        return {key: jlc[key] for key in ("stock", "basic", "price_breaks") if key in jlc}
 
     q = query.strip()
     # If the query looks like an LCSC number (Cnnnn), resolve via JLCPCB
@@ -1715,7 +1872,7 @@ def part_lookup(query: str) -> Dict[str, Any]:
                 octo = lookup_part(jlc["mpn"])
                 if octo.get("found"):
                     octo["lcsc_pn"] = octo.get("lcsc_pn") or q.upper()
-                    return _ok(octo)
+                    return _ok({**octo, **availability(jlc)})
                 # Fall back to JLCPCB-only fields.
                 return _ok({
                     "found": True,
@@ -1727,9 +1884,19 @@ def part_lookup(query: str) -> Dict[str, Any]:
                     "mouser_pn": "",
                     "lcsc_pn": q.upper(),
                     "package": jlc.get("package", ""),
+                    **availability(jlc),
                 })
             return _ok({"found": False})
-        return _ok(lookup_part(q))
+        part = lookup_part(q)
+        jlc = _jlcpcb_search(part.get("mpn") or q)
+        if jlc.get("found") and same_part_number(jlc["mpn"], part.get("mpn") or q):
+            if not part.get("found"):
+                part = {
+                    "found": True, "mpn": jlc["mpn"], "manufacturer": jlc["brand"], "description": jlc["description"],
+                    "datasheet": jlc["datasheet"], "digikey_pn": "", "mouser_pn": "", "package": jlc["package"],
+                }
+            part = {**part, "lcsc_pn": jlc["lcsc_pn"], **availability(jlc)}
+        return _ok(part)
     except Exception as exc:  # noqa: BLE001
         return _err(f"part_lookup failed: {exc}")
 
@@ -1859,73 +2026,76 @@ def part_import(
 
 @_tool
 def library_search(
-    query: str,
+    query: str = "",
     kind: str = "symbol",
+    library: str = "",
     project_path: Optional[str] = None,
     limit: int = 25,
 ) -> Dict[str, Any]:
-    """Search KiCad symbol or footprint libraries by nickname / description.
+    """Find a symbol or footprint in the installed KiCad libraries.
 
-    Use this tool **before** ``kicad_draft`` to discover the
-    correct ``lib_id`` (e.g. ``"Device:R"`` or ``"Connector:USB_C"``).
-    The search is a substring match, case-insensitive, against both the
-    library nickname and its description.
+    Use this **before** ``kicad_draft``: it returns the exact ``lib_id`` to
+    place.  Best matches come first.
 
     Args:
-        query:        Substring to search for (e.g. ``"resistor"``,
-                      ``"USB"``, ``"STM32"``).  Empty string lists every
-                      library, capped at *limit*.
-        kind:         Either ``"symbol"`` (default) or ``"footprint"``.
-        project_path: Optional path to a ``.kicad_pro`` file or project
-                      directory.  When provided, project-local library
-                      tables are searched first (matches KiCad's own
-                      lookup order).
-        limit:        Maximum number of results.  Defaults to 25.
+        query:        Words from the name or the description, such as
+                      ``"LM358"``, ``"usb c receptacle"`` or ``"SOIC-8"``.
+                      Every word has to match.  Empty to list *library*, or
+                      all libraries.
+        kind:         ``"symbol"`` (default) or ``"footprint"``.
+        library:      Search only this library, such as ``"Device"``.
+        project_path: The ``.kicad_pro`` file or project folder, to also search
+                      the project's own libraries.
+        limit:        Most results to return.
 
     Returns:
-        Dict with a ``data`` list of ``{nickname, uri, description, plugin_type}``.
+        ``found`` lists the parts (``lib_id``, and for symbols the description
+        and default footprint).  ``libraries`` lists libraries whose own name
+        or description matches.
     """
-    if not isinstance(query, str):
-        return _err("query must be a string.")
+    if not isinstance(query, str) or not isinstance(library, str):
+        return _err("query and library must be strings.")
     if kind not in ("symbol", "footprint"):
         return _err(f"kind must be 'symbol' or 'footprint', got {kind!r}")
     if not isinstance(limit, int) or limit < 1:
         return _err("limit must be a positive integer.")
 
-    project_dir: Optional[str] = None
+    project_dir: Optional[Path] = None
     if project_path:
-        p = Path(project_path)
-        if p.is_file():
-            project_dir = str(p.parent)
-        elif p.is_dir():
-            project_dir = str(p)
+        path = Path(project_path)
+        project_dir = path.parent if path.is_file() else path if path.is_dir() else None
+
+    from .importer.library_index import current_index
 
     try:
-        disc = LibraryDiscovery(project_dir)
-        if kind == "symbol":
-            entries = disc.list_symbol_libraries()
-        else:
-            entries = disc.list_footprint_libraries()
+        index = current_index(project_dir)
+        discovery = index.get_discovery()
+        entries = discovery.list_symbol_libraries() if kind == "symbol" else discovery.list_footprint_libraries()
     except Exception as exc:  # noqa: BLE001
-        return _err(f"Library discovery failed: {exc}")
+        return _err(f"The libraries could not be read: {exc}")
+    if not entries:
+        return _err("No KiCad libraries were found. Is KiCad installed on this computer?")
+    if library and library not in {entry.nickname for entry in entries}:
+        close = difflib.get_close_matches(library, [entry.nickname for entry in entries], n=5)
+        return _err(f"There is no {kind} library {library!r}." + (f" Close: {', '.join(close)}." if close else ""))
 
     needle = query.strip().lower()
-    matches = []
-    for entry in entries:
-        haystack = (entry.nickname + " " + (entry.description or "")).lower()
-        if not needle or needle in haystack:
-            matches.append(
-                {
-                    "nickname": entry.nickname,
-                    "uri": entry.uri,
-                    "description": entry.description,
-                    "plugin_type": entry.plugin_type,
-                }
-            )
-        if len(matches) >= limit:
-            break
-
-    return _ok(matches)
+    if needle:
+        search = index.search_symbols if kind == "symbol" else index.search_footprints
+        found = search(needle, library_name=library or None, max_results=limit)
+    else:
+        found = index.list_library(library, kind, limit) if library else []
+    parts = []
+    for part in found:
+        row = {"lib_id": f"{part['library']}:{part['name']}"}
+        row.update({key: part[key] for key in ("description", "footprint") if part.get(key)})
+        parts.append(row)
+    libraries = [] if library else [
+        {"library": entry.nickname, "description": entry.description}
+        for entry in entries if needle in f"{entry.nickname} {entry.description or ''}".lower()
+    ]
+    # Next to the parts themselves, a few libraries are enough.
+    return _ok({"found": parts, "libraries": libraries[:5] if parts else libraries})
 
 
 @_tool
@@ -2060,6 +2230,305 @@ def project_write_memory(project_path: str, content: str) -> Dict[str, Any]:
 
 
 # ===========================================================================
+# What a design does: rules, requirements, supplies
+# ===========================================================================
+
+
+@_tool
+def design_check(path: str) -> Dict[str, Any]:
+    """Check a schematic for electrical mistakes and against the requirements the user stated.
+
+    Finds what ERC does not: missing pull-ups, wrong feedback dividers,
+    capacitors with too low a rating, LEDs without a resistor, reversed parts
+    and more.  Changes that are not saved are included.  What is in
+    ``not_checked`` was not approved: tell the user about it as well.
+
+    Args:
+        path: Absolute path of the project, schematic or board.
+    """
+    try:
+        folder, circuit = find_design(path).folder, read_circuit(path)
+        report = check_circuit(circuit)
+        report.add(check_requirements(circuit, Requirements(folder).load()))
+        findings, dismissed = Dismissals(folder).split(report.sorted_findings())
+    except KiCadError as exc:
+        return _err(str(exc))
+    return _ok({**report.to_dict(), "findings": [finding.to_dict() for finding in findings], "dismissed": dismissed})
+
+
+@_tool
+def project_requirement(
+    project_path: str, action: Literal["add", "remove", "list"], text: str = "", kind: str = "", net: str = "",
+    other_net: str = "", part: str = "", pin: str = "", value: str = "", field: str = "",
+    packages: Optional[List[str]] = None, requirement_id: str = "",
+) -> Dict[str, Any]:
+    """Keep a requirement the user stated, so that every draft is checked against it.
+
+    Only add what the user asked for or agreed to.  Kinds, and what they need:
+    min_capacitance, max_capacitance (net, value); min_resistance,
+    max_resistance (net, value, other_net; without other_net the pull-up);
+    part_present, part_absent (part); net_on_pin, net_not_on_pin (net, part,
+    pin); capacitor_rating (net, value in volts); bom_field (field, the part
+    number if left out); package_sizes (packages).
+
+    Args:
+        project_path:   Absolute path of the project.
+        action:         What to do. ``list`` returns all of them with their ids.
+        text:           The user's own sentence.
+        kind:           One of the kinds above.
+        net:            For example ``+5V``.
+        other_net:      The other side of a resistance.
+        part:           A reference, or a value, part number or kind of part.
+        pin:            Number or name.
+        value:          For example ``100uF``, ``4.7k`` or ``16V``.
+        field:          A field of the parts.
+        packages:       Chip sizes in inches, for example ``["0402", "0603"]``.
+        requirement_id: Which one to remove.
+    """
+    try:
+        kept, done = Requirements(find_design(project_path).folder), None
+        if action == "add":
+            done = kept.add(Requirement.from_dict({
+                "text": text, "kind": kind, "net": net, "other_net": other_net, "part": part, "pin": pin,
+                "value": value, "field": field, "packages": packages or (),
+            }))
+        elif action == "remove":
+            done = kept.remove(requirement_id)
+        found = [{"id": one.id, **one.to_dict()} for one in kept.load()]
+    except KiCadError as exc:
+        return _err(str(exc))
+    return _ok({"changed": {"id": done.id, **done.to_dict()} if done else None, "requirements": found})
+
+
+@_tool
+def design_power_tree(path: str) -> Dict[str, Any]:
+    """Show which part makes each supply, from what, and what hangs on it.
+
+    Entries with ``certain: false`` are guesses. Say so, or ask the user.
+
+    Args:
+        path: Absolute path of the project, schematic or board.
+    """
+    try:
+        return _ok(power_tree(read_circuit(path)).to_dict())
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def design_pinout(path: str, reference: str) -> Dict[str, Any]:
+    """List the pins of a part with their nets and what is at the other end.
+
+    For firmware, a connector table or a check against the datasheet.
+
+    Args:
+        path:      Absolute path of the project, schematic or board.
+        reference: The part, for example ``U1``.
+    """
+    try:
+        circuit = read_circuit(path)
+        if reference not in circuit.parts:
+            return _err(f"There is no part {reference}.")
+        return _ok({"reference": reference, "pins": pinout(circuit.parts[reference], circuit)})
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def simulate_circuit(
+    path: str, analysis: str = "op", probes: Optional[List[str]] = None, sources: Optional[Dict[str, Any]] = None,
+    time: str = "", from_hz: float = 1, to_hz: float = 10e6, leave_out: Optional[List[str]] = None,
+    ideal_opamps: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Simulate a small analog circuit of the schematic: a filter, a divider, an amplifier.
+
+    Parts without a model are named in the error; use ideal_opamps or leave_out
+    for them.  Tell the user what is in ``assumed``, ``left_out`` and
+    ``uncertain``: the result holds only with it.
+
+    Args:
+        path:         Absolute path of the project or schematic.
+        analysis:     ``op`` (steady voltages), ``transient`` (needs time) or ``ac`` (needs a source with ``AC 1``).
+        probes:       Nets to look at, or ``I(NET)`` for the current a source gives into a net.  Without, all in ``op``.
+        sources:      What feeds a net, for example ``{"/IN": "SIN(0 1 1k)"}``, ``{"/IN": "AC 1"}`` or
+                      ``{"VBAT": 3.7}``.  Supplies such as +5V are added by name.
+        time:         Length of a transient simulation, for example ``5ms``.
+        from_hz:      First frequency of ``ac``.
+        to_hz:        Last frequency of ``ac``.
+        leave_out:    Parts to simulate without.
+        ideal_opamps: Op-amps to put an ideal one in for.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
+        return _err(err)
+    try:
+        return _ok(simulate(
+            path, analysis, probes or (), sources=sources, time=time, from_hz=from_hz, to_hz=to_hz,
+            leave_out=leave_out or (), ideal_opamps=ideal_opamps or (),
+        ))
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+# ===========================================================================
+# Parts, orders and versions
+# ===========================================================================
+
+
+@_tool
+def design_bom(path: str, boards: int = 1, prices: bool = False) -> Dict[str, Any]:
+    """List the parts to buy for a design, grouped by value, footprint and part number.
+
+    ``missing`` says what is not known, such as parts without a part number.
+    ``suggestions`` are parts that would fit a line without one.  Never enter
+    one into the design on your own: show them and let the user choose.
+
+    Args:
+        path:   Absolute path of the project, schematic or board.
+        boards: How many boards the parts are for.
+        prices: Ask JLCPCB for price and stock.  Only part numbers are sent, or a value and size such as
+                "100nF 0402".  This takes some seconds for each part.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
+        return _err(err)
+    try:
+        return _ok(read_bom(path, boards, prices=prices).to_dict())
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def order_check(path: str, boards: int = 0) -> Dict[str, Any]:
+    """Check whether a board can be ordered: ERC, DRC, open connections, outline, limits of the board maker, parts.
+
+    Each item is a ``blocker``, a ``warning`` or ``ok``, with its evidence.
+    Tell the user what is in ``not_checked``.  Nothing is changed.  Solve
+    blockers in the design where you can.
+
+    Args:
+        path:   Absolute path of the project, schematic or board.
+        boards: How many boards to buy parts for.  With 0, prices and stock are not looked up.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
+        return _err(err)
+    try:
+        bom = read_bom(path, boards, prices=True) if boards else None
+        return _ok(check_for_order(path, bom=bom).to_dict())
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def order_files(path: str, jlcpcb: bool = False, accepted: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """Make the files to order a board: Gerber and drill files with a zip, positions, parts list, drawing, STEP.
+
+    They go into a new folder inside the project.  The checks of
+    ``order_check`` run first, and nothing is made while a blocker is left.
+
+    Args:
+        path:     Absolute path of the project, schematic or board.
+        jlcpcb:   Parts list and positions with the columns that JLCPCB's assembly service reads.
+        accepted: Blockers the user accepts: the reason by the id from ``order_check``.  Only what the user has said
+                  yes to, with their own reason.  Never accept one yourself.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
+        return _err(err)
+    try:
+        return _ok(make_package(path, options=PackageOptions(accepted=accepted or {}, jlcpcb=jlcpcb)).to_dict())
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def design_compare(path: str, against: str = "commit") -> Dict[str, Any]:
+    """Say what changed in a design, schematic and board, since an earlier version of it.
+
+    Parts and nets are compared by what they mean, so moving a symbol is no
+    change.  ``new_issues`` and ``solved_issues`` are findings of ERC and DRC.
+
+    Args:
+        path:    Absolute path of the project, schematic or board.
+        against: ``commit`` for the last git commit, ``saved`` for what is saved when KiCad has changes that are not,
+                 the id, tag or branch of a commit, or the absolute path of another KiCad file.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
+        return _err(err)
+    try:
+        return _ok(compare(path, against, pictures=False).to_dict())
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+# ===========================================================================
+# Datasheets and calculations
+# ===========================================================================
+
+
+@_tool
+def datasheet_read(
+    source: str, project_path: str = "", question: str = "", pages: str = "", picture: bool = False,
+    unknown_site: bool = False,
+) -> Dict[str, Any]:
+    """Read a datasheet. Do this before you state or use a value from one, and name the page.
+
+    Start with a question: it returns the pages that answer it best. Without
+    question and pages it returns the table of contents.
+
+    Args:
+        source:       A part of the project such as ``U1``, a web address, the path of a PDF, or the id of a
+                      datasheet that was read before.
+        project_path: Absolute path of the project. Needed for a part.
+        question:     What to look for, for example ``absolute maximum input voltage``.
+        pages:        Pages to read in full, for example ``12`` or ``12-14``.
+        picture:      Also show the first of these pages as a picture, for a drawing or a graph.
+        unknown_site: Load a web address that is neither the maker's nor a distributor's. Only when these have no
+                      datasheet, or the user gave the address. The user decides: KiAssist's chat asks by itself,
+                      anywhere else ask before you set it.
+    """
+    try:
+        sheet = datasheets.find_datasheet(source, project_path or None, unknown_site)
+        if pages:
+            found = datasheets.read_pages(sheet, pages)
+            if picture:
+                found["images"] = [data_url(datasheets.page_picture(sheet, found["pages"][0]["page"]))]
+        elif question:
+            found = datasheets.search(sheet, question)
+        else:
+            found = datasheets.outline(sheet)
+    except (KiCadError, OSError) as exc:
+        return _err(str(exc))
+    return _ok(found)
+
+
+@_tool
+def calculate(kind: str, inputs: Dict[str, Any]) -> Dict[str, Any]:
+    """Work out values that can be bought, with the error, the worst case and the formula.
+
+    Use this instead of calculating yourself. Inputs in brackets are optional;
+    values are texts such as ``4k7``, ``100nF`` or ``3.3V``, tolerances are in
+    percent, ``series`` is E6 to E192.
+
+    * divider: vin and vout, or vref and vout for a feedback divider; and one of total, current, r_top, r_bottom
+      [ratio, load, tolerance, vref_tolerance, vin_tolerance]
+    * rc_filter: frequency, or r and c [at, c_series, c_tolerance]
+    * lc_filter: frequency with one of l, c, impedance; or l and c [c_series, c_tolerance]
+    * led_resistor: supply, vf, current [leds, vf_min, vf_max]; or resistance instead of current
+    * pull_up: voltage, speed, capacitance (I2C) [rise_time, sink_current, low_voltage, resistance]
+    * crystal_load: load, stray [c]
+    * parallel, series: value [existing], or values
+    * nearest: value [series]
+    * trace_width: current or width [temperature_rise, thickness, layer, length, ambient]
+
+    Args:
+        kind:   One of the kinds above.
+        inputs: The inputs by name, for example ``{"vref": "0.8V", "vout": "3.3V", "total": "100k"}``.
+    """
+    try:
+        return _ok(run_calculation(kind, **{str(name): value for name, value in inputs.items()}))
+    except (KiCadError, TypeError) as exc:
+        return _err(str(exc))
+
+
+# ===========================================================================
 # Web search tool
 # ===========================================================================
 
@@ -2169,17 +2638,30 @@ def _place_as_shown(draft_id: str, changes: List[str]) -> Dict[str, Any]:
     return kicad_place(draft_id)
 
 
+def _with_pictures(function: Any) -> Any:
+    """Return a tool that gives its pictures in the way MCP has for them."""
+    @functools.wraps(function)
+    def call(**arguments: Any) -> List[Any]:
+        answer = function(**arguments)
+        urls = answer.get("data", {}).pop("images", [])
+        pictures = [Image(data=base64.b64decode(url.partition(",")[2]), format="png") for url in urls]
+        return [json.dumps(answer, ensure_ascii=False), *pictures]
+
+    return call
+
+
 def serve_other_agents() -> FastMCP:
     """Return the server as agents outside KiAssist get it.
 
     Their permission prompt shows a call's arguments and nothing else, so
     placing a draft has to name its changes there.  They search the web
-    themselves.
+    themselves, and get pictures as pictures.
     """
-    for name in ("web_search", "kicad_place"):
+    for name in ("web_search", "kicad_place", "kicad_picture", "datasheet_read"):
         mcp.remove_tool(name)
-    hints = ToolAnnotations(**annotations("kicad_place"))
-    mcp.add_tool(_place_as_shown, name="kicad_place", annotations=hints)
+    mcp.add_tool(_place_as_shown, name="kicad_place", annotations=ToolAnnotations(**annotations("kicad_place")))
+    for tool in (kicad_picture, datasheet_read):
+        mcp.add_tool(_with_pictures(tool), annotations=ToolAnnotations(**annotations(tool.__name__)), structured_output=False)
     return mcp
 
 

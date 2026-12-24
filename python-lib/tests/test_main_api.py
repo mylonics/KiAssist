@@ -45,6 +45,9 @@ class _FakeProvider:
     def __init__(self, response_text: str = "Hello from AI"):
         self._response = response_text
 
+    def supports_images(self) -> bool:
+        return False
+
     def chat(self, messages, tools=None, system_prompt=None) -> AIResponse:  # type: ignore[override]
         return AIResponse(content=self._response, tool_calls=[], usage={})
 
@@ -790,11 +793,12 @@ class TestShutdown:
 
 class TestToolList:
     def test_every_mcp_tool_is_there_once(self, api):
+        from kiassist_utils.tool_catalog import CHAT_TOOLS
         from kiassist_utils.tool_policy import RULES
 
         names = [tool["name"] for tool in api._get_tool_list()]
         assert len(names) == len(set(names))
-        assert set(RULES) | {"load_tools", "load_skill", "tool_result_page"} == set(names)
+        assert set(RULES) | set(CHAT_TOOLS) == set(names)
 
     def test_it_is_read_once(self, api):
         assert api._get_tool_list() is api._get_tool_list()
@@ -1031,3 +1035,138 @@ def test_project_libraries_are_found_by_folder_and_by_file(api, tmp_path, monkey
     api.importer_add_variant("Device", "R", "R_new", {}, "")
     assert seen["project_dir"] == str(project)
     assert api._library_index._project_dir == str(project)
+
+
+class TestReviewAndShow:
+    @pytest.fixture
+    def opened(self, api, tmp_path, monkeypatch):
+        """The API with a project whose circuit has two parts."""
+        from kiassist_utils.kicad.circuit import Circuit, Part, Pin
+
+        for name in ("board.kicad_pro", "board.kicad_sch", "board.kicad_pcb"):
+            (tmp_path / name).write_text("")
+        circuit = Circuit([
+            Part("R1", pins=[Pin("R1", "1", net="/SDA"), Pin("R1", "2", net="+3V3")]),
+            Part("U1", pins=[Pin("U1", "4", net="/SDA"), Pin("U1", "5", net="Net-(U1-FB)"), Pin("U1", "6")]),
+        ])
+        monkeypatch.setattr("kiassist_utils.design_api.read_circuit", lambda path: circuit)
+        assert api.set_project_path(str(tmp_path))["success"]
+        return api
+
+    def test_names_to_click_on(self, api, opened):
+        names = opened.get_design_names()
+        assert names["references"] == ["R1", "U1"] and sorted(names["nets"]) == ["+3V3", "/SDA"]
+
+    def test_no_project_is_open(self, api):
+        assert not api.start_review()["success"] and not api.show_in_kicad(["R1"])["success"]
+        assert api.get_design_names()["references"] == [] and api.get_review()["review"]["path"] == ""
+
+    def test_show_looks_in_the_schematic_first(self, opened, tmp_path, monkeypatch):
+        from kiassist_utils.kicad.session import KiCadError
+
+        asked = []
+
+        def show(path, references, ids, nets):
+            asked.append(Path(path).suffix)
+            if path.endswith(".kicad_sch"):
+                raise KiCadError("The schematic is not open.")
+            return {"shown": 1}
+
+        monkeypatch.setattr("kiassist_utils.design_api.kicad_editor.show", show)
+        assert opened.show_in_kicad(["R1"]) == {"success": True, "shown": 1}
+        assert opened.show_in_kicad(["R1"], board=False) == {"success": False, "error": "The schematic is not open."}
+        assert asked == [".kicad_sch", ".kicad_pcb", ".kicad_sch"]
+
+    def test_parts_list(self, opened, tmp_path, monkeypatch):
+        from kiassist_utils.kicad.bom import bill_of_materials
+        from kiassist_utils.kicad.circuit import Circuit, Part
+
+        parts = [Part("R1", value="10k", lib_id="Device:R", fields={"LCSC": "C1"})]
+
+        def read(path, boards, prices=False, cancel=None, progress=None):
+            bom = bill_of_materials(Circuit(parts), boards)
+            bom.has_offers = prices
+            return bom
+
+        written = []
+        monkeypatch.setattr("kiassist_utils.design_api.read_bom", read)
+        monkeypatch.setattr("kiassist_utils.design_api.to_csv", lambda bom, style: written.append(bom.has_offers) or "10k\r\n")
+        assert opened.get_bom(5, True)["bom"]["lines"][0]["needed"] == 5
+        assert opened.save_bom(5) == {"success": True, "path": str(tmp_path / "board-parts.csv")}
+        assert (tmp_path / "board-parts.csv").read_bytes().endswith(b"10k\r\n")
+        parts.append(Part("R2", value="1k", lib_id="Device:R"))
+        assert opened.save_bom(5, "jlcpcb")["path"].endswith("board-parts-jlcpcb.csv")
+        assert written == [True, False]  # prices of an older design are not used
+
+    def test_order(self, opened, tmp_path, monkeypatch):
+        from kiassist_utils.kicad.fabrication import NotReady
+        from kiassist_utils.kicad.order_check import STANDARD_LIMITS, Gate, GateItem
+
+        gate = Gate("board", "", [GateItem("x", "blocker", "Not routed.")], [], STANDARD_LIMITS[2], "11.0.0", "")
+
+        def make(path, options):
+            raise NotReady(gate, gate.blockers)
+
+        monkeypatch.setattr("kiassist_utils.design_api.check_for_order", lambda path, bom: gate)
+        monkeypatch.setattr("kiassist_utils.design_api.make_package", make)
+        assert opened.check_order()["check"]["items"][0]["message"] == "Not routed."
+        refused = opened.make_order_files()
+        assert not refused["success"] and refused["check"]["items"][0]["id"] == "x"
+
+    def test_only_folders_of_the_project_are_opened(self, opened, tmp_path, monkeypatch):
+        started = []
+        monkeypatch.setattr("kiassist_utils.design_api.subprocess.Popen", started.append)
+        (tmp_path / "fabrication").mkdir()
+        assert opened.open_order_folder(str(tmp_path / "fabrication"))["success"]
+        assert not opened.open_order_folder(str(tmp_path.parent))["success"]
+        assert not opened.open_order_folder(str(tmp_path / "board.kicad_pcb"))["success"]
+        assert len(started) == 1 and started[0][-1] == str((tmp_path / "fabrication").resolve())
+
+    def test_one_job_at_a_time_and_it_can_be_stopped(self, opened, monkeypatch):
+        import threading
+
+        from kiassist_utils.cancellation import Cancelled, is_cancelled
+
+        started = threading.Event()
+
+        def slow(path):
+            started.set()
+            while not is_cancelled():
+                time.sleep(0.01)
+            raise Cancelled("Stopped by the user.")
+
+        monkeypatch.setattr("kiassist_utils.design_api.list_versions", slow)
+        answers = []
+        thread = threading.Thread(target=lambda: answers.append(opened.list_design_versions()))
+        thread.start()
+        assert started.wait(5)
+        assert "still working" in opened.check_order()["error"]
+        opened.cancel_design_job()
+        thread.join(5)
+        assert not answers[0]["success"] and answers[0]["cancelled"]
+
+    def test_supplies_pins_and_requirements(self, opened):
+        from kiassist_utils.kicad.requirements_check import Requirements
+
+        tree = opened.get_power_tree()
+        assert [rail["net"] for rail in tree["tree"]["rails"]] == ["+3V3"]
+        assert [part["reference"] for part in tree["parts"]] == ["U1"]
+        assert opened.get_pinout("U1")["pins"][0]["net"] == "/SDA"
+        assert not opened.get_pinout("U9")["success"]
+        requirements = Requirements(opened._current_project_path)
+        assert opened.get_requirements()["requirements"] == []
+        assert not opened.remove_requirement("nope")["success"]
+        assert requirements.load() == []
+
+    def test_the_reviewer_stays_in_the_project(self, opened, tmp_path):
+        schematic = str(tmp_path / "board.kicad_sch")
+        sheet = str(tmp_path / "power.kicad_sch")
+        assert opened._in_project({"path": sheet, "query": "U1"}) == {"path": sheet, "query": "U1"}
+        for outside in ("/etc/passwd", str(tmp_path) + "2/a.kicad_sch", str(tmp_path / ".." / "a.kicad_sch")):
+            assert opened._in_project({"path": outside}) == {"path": schematic}
+
+    def test_review_needs_a_model_with_tools(self, opened, monkeypatch):
+        provider = _FakeProvider()
+        provider.supports_tool_calling = lambda: False
+        monkeypatch.setattr(opened, "_get_or_create_provider", lambda model: provider)
+        assert "can use tools" in opened.start_review(True)["error"]

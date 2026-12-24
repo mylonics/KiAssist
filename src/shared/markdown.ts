@@ -4,6 +4,7 @@ import hljs from 'highlight.js';
 import katex from 'katex';
 import 'katex/dist/katex.min.css';
 import DOMPurify from 'dompurify';
+import { linkNames, NO_NAMES, type KnownNames } from './names';
 
 // Configure marked with code highlighting
 marked.use({
@@ -19,6 +20,8 @@ marked.use({
   breaks: true,
 });
 
+const escapeHtml = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
 /**
  * Render LaTeX math expressions using KaTeX.
  * Protects math blocks from the markdown parser by replacing them with
@@ -26,13 +29,13 @@ marked.use({
  */
 function renderMath(html: string): { text: string; placeholders: string[] } {
   const placeholders: string[] = [];
-  const ph = (i: number) => `\x00MATH${i}\x00`;
+  const ph = (i: number) => `\uE000${i}\uE001`; // private characters, which HTML keeps
 
   html = html.replace(/\$\$([\s\S]+?)\$\$/g, (_match, tex: string) => {
     try {
       placeholders.push(katex.renderToString(tex.trim(), { displayMode: true, throwOnError: false }));
     } catch {
-      placeholders.push(`<span class="katex-error">${tex}</span>`);
+      placeholders.push(`<span class="katex-error">${escapeHtml(tex)}</span>`);
     }
     return ph(placeholders.length - 1);
   });
@@ -41,7 +44,7 @@ function renderMath(html: string): { text: string; placeholders: string[] } {
     try {
       placeholders.push(katex.renderToString(tex.trim(), { displayMode: false, throwOnError: false }));
     } catch {
-      placeholders.push(`<span class="katex-error">${tex}</span>`);
+      placeholders.push(`<span class="katex-error">${escapeHtml(tex)}</span>`);
     }
     return ph(placeholders.length - 1);
   });
@@ -50,21 +53,15 @@ function renderMath(html: string): { text: string; placeholders: string[] } {
 }
 
 function restoreMath(html: string, placeholders: string[]): string {
-  return html.replace(/\x00MATH(\d+)\x00/g, (_m, idx) => placeholders[Number(idx)] ?? '');
+  return html.replace(/\uE000(\d+)\uE001/g, (_m, idx) => placeholders[Number(idx)] ?? '');
 }
 
-/** Render the model's Markdown, or a user's text as it is, to safe HTML. */
-export function renderMarkdown(text: string, isUser: boolean = false): string {
+/** Render the model's Markdown, or a user's text as it is, to safe HTML.  Known parts and nets become buttons. */
+export function renderMarkdown(text: string, isUser: boolean = false, names: KnownNames = NO_NAMES): string {
   if (!text) return '';
-  if (isUser) {
-    return text
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/\n/g, '<br>');
-  }
+  if (isUser) return escapeHtml(text).replace(/\n/g, '<br>');
   const { text: protectedText, placeholders } = renderMath(text);
-  const rawHtml = marked.parse(protectedText) as string;
+  const rawHtml = linkNames(marked.parse(protectedText) as string, names);
   const html = DOMPurify.sanitize(rawHtml, { ADD_TAGS: ['span'], ADD_ATTR: ['class', 'style', 'aria-hidden'] });
   return restoreMath(html, placeholders);
 }

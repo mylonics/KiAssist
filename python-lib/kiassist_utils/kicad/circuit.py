@@ -1,0 +1,236 @@
+"""The parts of a schematic, their pins, and the nets that join them.
+
+KiCad 11 works out the nets, so hierarchical sheets, labels and power symbols
+are all taken care of.  Checks, requirements, the bill of materials and the
+power tree read a design from here.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from .changeset import sheet_key
+from .cli import MIN_API_VERSION, find_kicad_cli
+from .design import Design, Files, find_design, read_current, read_saved, write_copy
+from .session import KiCadError, windowless
+from .values import is_ground, rail_voltage
+
+#: What KiCad calls the kinds of pins, by their number in its API.
+_PIN_KINDS = {
+    1: "input", 2: "output", 3: "bidirectional", 4: "tri_state", 5: "passive", 6: "free", 7: "unspecified",
+    8: "power_in", 9: "power_out", 10: "open_collector", 11: "open_emitter", 12: "no_connect",
+}
+
+
+def reference_key(reference: str) -> Tuple[str, int]:
+    """Sort ``R2`` before ``R10``."""
+    match = re.fullmatch(r"(.*?)(\d*)", reference)
+    return match[1], int(match[2] or 0)
+
+
+def short_net_name(net: str) -> str:
+    """Return the name of a net without its sheet, for comparing: ``SDA`` for ``/Sensors/sda``."""
+    net = net.strip()
+    return (net.rsplit("/", 1)[-1] if net.startswith("/") else net).upper()
+
+
+@dataclass(frozen=True)
+class Pin:
+    """One pin of a part, and the net it is on."""
+
+    part: str  #: reference of the part
+    number: str
+    name: str = ""
+    kind: str = "passive"  #: one of the values of ``_PIN_KINDS``
+    net: str = ""  #: empty when nothing is connected
+
+    @property
+    def id(self) -> str:
+        """``U1.7``, as people write it."""
+        return f"{self.part}.{self.number}"
+
+
+@dataclass
+class Part:
+    """One part with all its units."""
+
+    reference: str
+    value: str = ""
+    lib_id: str = ""
+    footprint: str = ""
+    datasheet: str = ""
+    description: str = ""
+    keywords: str = ""
+    #: Other fields, by name: MPN, Tolerance, LCSC ...
+    fields: Dict[str, str] = field(default_factory=dict)
+    pins: List[Pin] = field(default_factory=list)
+    sheet: str = "/"
+    #: KiCad's id of each unit, to select it.
+    ids: Tuple[str, ...] = ()
+    in_bom: bool = True
+    on_board: bool = True
+    dnp: bool = False
+
+    @property
+    def prefix(self) -> str:
+        """``R`` for ``R12``."""
+        return reference_key(self.reference)[0]
+
+    def field_named(self, *names: str) -> str:
+        """Return the first field with one of *names*, however it is written."""
+        wanted = [_plain(name) for name in names]
+        fields = {_plain(name): text for name, text in self.fields.items()}
+        return next((fields[name] for name in wanted if fields.get(name)), "")
+
+    def pin(self, name_or_number: str) -> Optional[Pin]:
+        """Return the pin with this number, or else with this name."""
+        for attribute in ("number", "name"):
+            for pin in self.pins:
+                if getattr(pin, attribute).upper() == name_or_number.upper():
+                    return pin
+        return None
+
+    def nets(self) -> List[str]:
+        """Return the nets this part is on, each once."""
+        return list(dict.fromkeys(pin.net for pin in self.pins if pin.net))
+
+    def other_net(self, net: str) -> str:
+        """Return the net on the other side of a part with two nets, or ``""``."""
+        nets = self.nets()
+        return next(other for other in nets if other != net) if len(nets) == 2 and net in nets else ""
+
+
+def _plain(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+class Circuit:
+    """All parts of a schematic and the nets between them."""
+
+    def __init__(self, parts: Iterable[Part], supplies: Iterable[str] = ()) -> None:
+        self.parts: Dict[str, Part] = {
+            part.reference: part for part in sorted(parts, key=lambda part: reference_key(part.reference))
+        }
+        self.nets: Dict[str, List[Pin]] = {}
+        for part in self.parts.values():
+            for pin in part.pins:
+                if pin.net:
+                    self.nets.setdefault(pin.net, []).append(pin)
+        self._supplies = set(supplies)
+
+    def part_of(self, pin: Pin) -> Part:
+        return self.parts[pin.part]
+
+    def parts_on(self, net: str, prefix: str = "") -> List[Part]:
+        """Return the parts on *net*, each once, that count for a check.
+
+        Parts that are not placed ("do not populate") are left out.
+        """
+        found = dict.fromkeys(pin.part for pin in self.nets.get(net, []))
+        parts = (self.parts[reference] for reference in found)
+        return [part for part in parts if not part.dnp and (not prefix or part.prefix == prefix)]
+
+    def is_supply(self, net: str) -> bool:
+        """Say if *net* is a supply or a ground."""
+        return bool(net) and (net in self._supplies or is_ground(net) or rail_voltage(net) is not None)
+
+    def is_ground(self, net: str) -> bool:
+        return bool(net) and is_ground(net)
+
+    def supplies(self) -> List[str]:
+        """Return the supply nets that are not a ground."""
+        return [net for net in sorted(self.nets) if self.is_supply(net) and not is_ground(net)]
+
+    def between(self, net: str, prefix: str) -> List[Tuple[Part, str]]:
+        """Return the two-sided parts on *net* and the net on their other side.
+
+        ``between("/SDA", "R")`` finds the pull-up and any series resistor.
+        """
+        return [(part, other) for part in self.parts_on(net, prefix) if (other := part.other_net(net))]
+
+
+# --------------------------------------------------------------- reading
+
+
+def circuit_of(schematic: Any) -> Circuit:
+    """Read the circuit from a schematic that is open in KiCad."""
+    from kipy.proto.schematic import schematic_types_pb2 as types
+
+    power_types = {number for name, number in types.SchematicSymbolType.items() if "POWER" in name}
+    names: Dict[Tuple[str, str], str] = {}
+    for net in schematic.get_netlist():
+        name = "" if net.name.startswith("unconnected-(") else net.name
+        for on_sheet in net.sheets:
+            key = sheet_key(on_sheet.path)
+            for item in on_sheet.items:
+                names[key, item.value] = name
+
+    parts: Dict[str, Part] = {}
+    supplies = set()
+    for symbol in schematic.get_symbols():
+        key, definition, reference = sheet_key(symbol.path), symbol.definition, symbol.reference
+        placed = [(pin, names[key, pin.id.value]) for pin in definition.pins if (key, pin.id.value) in names]
+        if definition.type in power_types or reference.startswith("#"):
+            supplies.update(net for _, net in placed if net)
+            continue
+        part = parts.get(reference)
+        if part is None:
+            attributes = symbol.attributes
+            part = parts[reference] = Part(
+                reference=reference, value=symbol.value, lib_id=str(definition.id),
+                footprint=symbol.footprint_field.text.value, datasheet=symbol.datasheet_field.text.value.strip("~"),
+                description=symbol.description_field.text.value, keywords=definition.keywords,
+                fields={f.name: f.text.value for f in symbol.user_fields}, sheet=symbol.path.path_human_readable or "/",
+                in_bom=not attributes.exclude_from_bill_of_materials, on_board=not attributes.exclude_from_board,
+                dnp=attributes.do_not_populate,
+            )
+        part.ids += (symbol.id.value,)
+        known = {pin.number for pin in part.pins}
+        part.pins += [
+            Pin(reference, pin.number, pin.name.strip("~"), _PIN_KINDS.get(pin.electrical_type, "unspecified"), net)
+            for pin, net in placed if pin.number not in known
+        ]
+    for part in parts.values():
+        part.pins.sort(key=lambda pin: reference_key(pin.number))
+    return Circuit(parts.values(), supplies)
+
+
+#: The design last asked for, since questions about one design come in a row.
+_last: Optional[Tuple[Path, Files, Circuit]] = None
+
+
+def read_circuit(path: str | os.PathLike) -> Circuit:
+    """Return the circuit of the project, schematic or sheet at *path*.
+
+    Changes that are not saved in an open KiCad are included.
+
+    Raises:
+        KiCadError: KiCad 11 is not installed, or cannot read the design.
+    """
+    design = find_design(path)
+    if design.is_board:
+        design = design.partner()
+    try:
+        files = read_current(design)
+    except KiCadError:  # open in a KiCad that does not answer
+        files = read_saved(design)
+    return circuit_of_files(design, files)
+
+
+def circuit_of_files(design: Design, files: Files) -> Circuit:
+    """Return the circuit in *files*, a version of the schematic *design*."""
+    global _last
+    if _last and _last[:2] == (design.root, files):
+        return _last[2]
+    if find_kicad_cli(MIN_API_VERSION) is None:
+        raise KiCadError("KiAssist needs KiCad 11 or newer to read the nets of a design, and it was not found.")
+    with tempfile.TemporaryDirectory(prefix="kiassist-nets-", ignore_cleanup_errors=True) as folder:
+        with windowless(write_copy(design, files, Path(folder).resolve())) as kicad:
+            circuit = circuit_of(kicad.get_schematic())
+    _last = (design.root, files, circuit)
+    return circuit

@@ -16,6 +16,8 @@ Schema of each line::
         "tool_calls": [...],   // serialised AIToolCall dicts, may be []
         "tool_results": [...], // serialised AIToolResult dicts, may be []
         "token_count": 42,     // provider-reported tokens for this turn, or 0
+        "images":     [...],   // optional; pictures of a user message, as files
+                               // in the folder "images" next to this one
         "meta":       {...},   // optional display data (thinking, tools used,
                                // provider/model, usage, error) for the UI
         "ui_only":    true     // optional; shown in the UI, never sent to
@@ -36,6 +38,7 @@ Example usage::
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -45,7 +48,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Any
 
-from ..ai.base import AIMessage, AIToolCall, AIToolResult
+from ..ai.base import AIImage, AIMessage, AIToolCall, AIToolResult
+from ..config_store import keep_private
 
 
 # ---------------------------------------------------------------------------
@@ -201,6 +205,8 @@ class ConversationStore:
         """
         self._ensure_store_dir()
         entry = _message_to_entry(session_id, message, token_count, meta, ui_only)
+        if message.images:
+            entry["images"] = [self._save_image(image) for image in message.images]
         line = json.dumps(entry, ensure_ascii=False) + "\n"
         with _lock_for(self._history_path):
             with open(self._history_path, "a", encoding="utf-8") as fh:
@@ -230,8 +236,38 @@ class ConversationStore:
         messages: List[AIMessage] = []
         for entry in self._iter_entries():
             if entry.get("session_id") == session_id:
-                messages.append(_entry_to_message(entry))
+                messages.append(self.message_of(entry))
         return messages
+
+    def message_of(self, entry: Dict[str, Any]) -> AIMessage:
+        """Return an entry as the model gets it, with its pictures."""
+        message = _entry_to_message(entry)
+        for saved in entry.get("images") or []:
+            try:
+                message.images.append(AIImage((self._image_dir / saved["file"]).read_bytes(), saved["media_type"]))
+            except (OSError, KeyError):
+                message.content += "\n\n[A picture was here, but its file is gone.]"
+        return message
+
+    @property
+    def _image_dir(self) -> Path:
+        return self._store_dir / "images"
+
+    def _save_image(self, image: AIImage) -> Dict[str, str]:
+        name = f"{hashlib.sha256(image.data).hexdigest()[:24]}.{image.media_type.rsplit('/', 1)[-1]}"
+        file = self._image_dir / name
+        if not file.exists():
+            self._image_dir.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(image.data)
+        return {"file": name, "media_type": image.media_type}
+
+    def image_url(self, name: str) -> str:
+        """Return a saved picture for a window to show, or ``""`` when it is gone."""
+        file = self._image_dir / Path(name).name
+        try:
+            return AIImage(file.read_bytes(), f"image/{file.suffix[1:]}").data_url
+        except OSError:
+            return ""
 
     def load_session_entries(self, session_id: str) -> List[Dict[str, Any]]:
         """Return the raw entries of *session_id* (each with an ``id``).
@@ -272,6 +308,26 @@ class ConversationStore:
             if removed:
                 self._rewrite(kept)
             return removed
+
+    def add_to_message(self, session_id: str, entry_id: str, note: str) -> None:
+        """Add *note* to a user message for the model.  Windows go on showing the message as it was."""
+        with _lock_for(self._history_path):
+            entries = list(self._iter_entries())
+            for entry in entries:
+                if entry.get("id") == entry_id and entry.get("session_id") == session_id:
+                    text = entry.get("content", "")
+                    entry["meta"] = {"display_text": text, **(entry.get("meta") or {})}
+                    entry["content"] = f"{text}\n\n{note}"
+                    self._rewrite(entries)
+                    return
+
+    def last_plan(self, session_id: str) -> Optional[Dict[str, Any]]:
+        """Return the plan of a session as its last reply left it."""
+        plan = None
+        for entry in self._iter_entries():
+            if entry.get("session_id") == session_id:
+                plan = (entry.get("meta") or {}).get("plan") or plan
+        return plan
 
     def list_sessions(self) -> List[Dict[str, Any]]:
         """Return metadata for every session in the history file.
@@ -355,17 +411,9 @@ class ConversationStore:
     # ------------------------------------------------------------------
 
     def _ensure_store_dir(self) -> None:
-        if self._store_dir.is_dir():
-            return
         self._store_dir.mkdir(parents=True, exist_ok=True)
-        # Keep KiAssist's private data out of the user's project VCS.
         if self._store_dir.name == ".kiassist" and self._store_dir != _global_home():
-            try:
-                (self._store_dir / ".gitignore").write_text(
-                    "# KiAssist chat history and caches\n*\n", encoding="utf-8",
-                )
-            except OSError:
-                pass
+            keep_private(self._store_dir)
 
     def _iter_entries(self):
         """Yield parsed JSON dicts from the history file, skipping bad lines."""
@@ -403,8 +451,17 @@ class ConversationStore:
                 for entry in entries:
                     fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
             os.replace(tmp_path, self._history_path)
+            self._remove_unused_images(entries)
         except (OSError, IOError, ValueError):
             if tmp_fd is not None:
                 os.close(tmp_fd)
             tmp_path.unlink(missing_ok=True)
             raise
+
+    def _remove_unused_images(self, entries: List[Dict[str, Any]]) -> None:
+        if not self._image_dir.is_dir():
+            return
+        used = {image.get("file") for entry in entries for image in entry.get("images") or []}
+        for file in self._image_dir.iterdir():
+            if file.name not in used:
+                file.unlink(missing_ok=True)

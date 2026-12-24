@@ -15,9 +15,11 @@ Whether a group is loaded is read from the conversation itself (see
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Sequence, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .ai.base import AIMessage, ToolSchema
+from .chat_tools import SCHEMAS as TALKING_TOOLS
 from .context.skills import list_skills, read_skill
 from .context.tool_results import PAGE_TOOL_NAME, PAGE_TOOL_SCHEMA
 
@@ -25,7 +27,7 @@ LOAD_TOOLS_NAME = "load_tools"
 LOAD_SKILL_NAME = "load_skill"
 
 #: Tools answered by the chat.  They change nothing.
-CHAT_TOOLS = frozenset({PAGE_TOOL_NAME, LOAD_TOOLS_NAME, LOAD_SKILL_NAME})
+CHAT_TOOLS = frozenset({PAGE_TOOL_NAME, LOAD_TOOLS_NAME, LOAD_SKILL_NAME, *(schema["name"] for schema in TALKING_TOOLS)})
 
 #: Sent with every message.
 CORE_TOOLS: Tuple[str, ...] = (
@@ -38,11 +40,15 @@ CORE_TOOLS: Tuple[str, ...] = (
     "pcb_get_footprint",
     "pcb_run_drc",
     "library_search",
+    "design_check",
+    "datasheet_read",
+    "calculate",
     "kicad_status",
     "kicad_draft",
     "kicad_place",
     "kicad_undo",
     "kicad_show",
+    "kicad_picture",
 )
 
 
@@ -55,15 +61,29 @@ class ToolGroup:
 
 
 GROUPS: Dict[str, ToolGroup] = {
+    "blocks": ToolGroup(
+        "ready circuits with their values worked out, such as regulators, USB-C, crystal, pull-ups, protection, "
+        "filters: list, draft, and keep circuits of the user for the next time",
+        ("block_list", "block_draft", "block_save"),
+    ),
     "schematic_details": ToolGroup(
-        "list all symbols of a sheet, find pins by name, supply pins, quick checks without KiCad",
-        ("schematic_list_symbols", "schematic_find_pins", "schematic_get_power_pins",
-         "schematic_query", "schematic_lint"),
+        "which part makes each supply and what hangs on it, the pinout of a part, list all symbols of a sheet, "
+        "find pins by name, supply pins, quick checks without KiCad",
+        ("design_power_tree", "design_pinout", "schematic_list_symbols", "schematic_find_pins",
+         "schematic_get_power_pins", "schematic_query", "schematic_lint"),
     ),
     "board_details": ToolGroup(
         "layers, nets, all parts, tracks and vias of a board",
         ("pcb_get_layer_stackup", "pcb_list_nets", "pcb_list_footprints", "pcb_list_tracks",
          "pcb_list_vias"),
+    ),
+    "order": ToolGroup(
+        "the parts to buy with price and stock, check a board before it is ordered, make the files for the "
+        "order, what changed since an earlier version",
+        ("design_bom", "order_check", "order_files", "design_compare"),
+    ),
+    "simulation": ToolGroup(
+        "simulate a small analog circuit of the schematic with SPICE", ("simulate_circuit",),
     ),
     "symbol_library": ToolGroup(
         "read, create and change symbols in .kicad_sym libraries",
@@ -82,8 +102,9 @@ GROUPS: Dict[str, ToolGroup] = {
         ("part_lookup", "part_import"),
     ),
     "project": ToolGroup(
-        "bill of materials and design rules, the project notes (KIASSIST.md), new projects",
-        ("project_get_context", "project_read_memory", "project_write_memory",
+        "requirements of the user that every draft is checked against, bill of materials and design rules, "
+        "the project notes (KIASSIST.md), new projects",
+        ("project_requirement", "project_get_context", "project_read_memory", "project_write_memory",
          "project_create", "kicad_get_project_info"),
     ),
     "web": ToolGroup("search the web", ("web_search",)),
@@ -112,8 +133,8 @@ def _load_tools_schema() -> ToolSchema:
     }
 
 
-def _load_skill_schema() -> List[ToolSchema]:
-    skills = list_skills()
+def _load_skill_schema(project_dir: Optional[Path]) -> List[ToolSchema]:
+    skills = list_skills(project_dir)
     if not skills:
         return []
     lines = "\n".join(f"* {skill.name}: {skill.description}" for skill in skills)
@@ -131,7 +152,7 @@ def _load_skill_schema() -> List[ToolSchema]:
     }]
 
 
-def build_tool_list(schemas: Sequence[ToolSchema]) -> List[ToolSchema]:
+def build_tool_list(schemas: Sequence[ToolSchema], project_dir: Optional[Path] = None) -> List[ToolSchema]:
     """Return every tool for a request, those to be loaded later marked ``deferred``.
 
     The order never changes, because a different tool list makes the provider
@@ -144,7 +165,8 @@ def build_tool_list(schemas: Sequence[ToolSchema]) -> List[ToolSchema]:
     others = [name for name in by_name if name not in CORE_TOOLS and name not in grouped]
     return [
         *(by_name[name] for name in (*CORE_TOOLS, *others) if name in by_name),
-        *_load_skill_schema(),
+        *TALKING_TOOLS,
+        *_load_skill_schema(project_dir),
         _load_tools_schema(),
         PAGE_TOOL_SCHEMA,
         *({**by_name[name], "deferred": True} for name in grouped if name in by_name),
@@ -168,12 +190,14 @@ def visible_tools(
     return visible
 
 
-def answer_chat_tool(name: str, arguments: Mapping[str, Any]) -> Tuple[str, bool, List[str]]:
+def answer_chat_tool(
+    name: str, arguments: Mapping[str, Any], project_dir: Optional[Path] = None
+) -> Tuple[str, bool, List[str]]:
     """Answer ``load_tools`` or ``load_skill``: ``(text, is_error, tools to load)``."""
     if name == LOAD_SKILL_NAME:
-        text = read_skill(str(arguments.get("name", "")))
+        text = read_skill(str(arguments.get("name", "")), project_dir)
         if text is None:
-            known = ", ".join(skill.name for skill in list_skills())
+            known = ", ".join(skill.name for skill in list_skills(project_dir))
             return f"There is no such skill. Skills: {known}.", True, []
         return text, False, []
 

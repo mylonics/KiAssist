@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from . import session
-from .changeset import is_schematic
+from .changeset import is_schematic, sheet_key
+from .circuit import read_circuit, short_net_name
 from .cli import MIN_API_VERSION, find_kicad_cli
-from .design import Files, editor_of, find_design, read_current, read_saved, write_copy
-from .schematic_edits import pin_nets, reference_key
+from .design import editor_of, find_design
+from .pictures import reference_of
 from .session import ENABLE_API_HINT, KiCadError, open_document, windowless
 
 
@@ -35,83 +35,91 @@ def status() -> Dict[str, Any]:
     return found
 
 
-#: The design last asked for, since questions about one design come in a row.
-_last_nets: Optional[Tuple[Path, Files, Dict[str, List[str]]]] = None
-
-
 def read_nets(path: str) -> Optional[Dict[str, List[str]]]:
     """Return every net of a schematic with its pins, or ``None`` without KiCad 11."""
     if find_kicad_cli(MIN_API_VERSION) is None:
         return None
-    design = find_design(path)
-    try:
-        files = read_current(design)
-    except KiCadError:  # open in a KiCad that does not answer
-        files = read_saved(design)
-    global _last_nets
-    if _last_nets and _last_nets[:2] == (design.root, files):
-        return _last_nets[2]
-    with tempfile.TemporaryDirectory(prefix="kiassist-nets-", ignore_cleanup_errors=True) as folder:
-        with windowless(write_copy(design, files, Path(folder).resolve())) as kicad:
-            pins = pin_nets(kicad.get_schematic())
-    nets: Dict[str, List[str]] = {}
-    for (reference, pin), net in sorted(pins.items(), key=lambda entry: (*reference_key(entry[0][0]), reference_key(entry[0][1]))):
-        if not reference.startswith("#") and not net.startswith("unconnected-("):
-            nets.setdefault(net, []).append(f"{reference}:{pin}")
-    _last_nets = (design.root, files, dict(sorted(nets.items())))
-    return _last_nets[2]
+    circuit = read_circuit(path)
+    return {net: [f"{pin.part}:{pin.number}" for pin in circuit.nets[net]] for net in sorted(circuit.nets)}
 
 
-def show(path: str, references: Sequence[str] = (), ids: Sequence[str] = ()) -> Dict[str, Any]:
+def show(path: str, references: Sequence[str] = (), ids: Sequence[str] = (), nets: Sequence[str] = ()) -> Dict[str, Any]:
     """Select items in the open KiCad and bring them into view."""
     from kipy.errors import KiCadError as KipyError
 
-    if isinstance(references, str) or isinstance(ids, str) or not (references or ids):
-        raise KiCadError("Give a list of references, or of ids.")
+    if any(isinstance(names, str) for names in (references, ids, nets)) or not (references or ids or nets):
+        raise KiCadError("Give a list of references, of nets, or of ids.")
     design = find_design(path)
     editor = editor_of(design)
     if editor is None:
         raise KiCadError(f"{design.root.name} is not open in KiCad.")
-    wanted = set(ids)
+    asked = [*references, *nets, *ids]
     try:
         with open_document(editor.socket, design.root) as document:
-            if not is_schematic(document):
-                items = [
-                    item for item in document.get_items() if item.id.value in wanted or _reference(item) in references
-                ]
-                view, where = document, ""
-            else:
-                view, items, where = None, [], ""
-                for sheet in document.iter_sheets():
-                    candidate = document.for_sheet(sheet)
-                    items = [
-                        item for item in candidate.get_items()
-                        if item.id.value in wanted or _reference(item) in references
-                    ]
-                    if items:  # an editor shows one sheet at a time
-                        view, where = candidate, sheet.path.path_human_readable or "/"
-                        break
+            view, where, items, seen = find_items(document, set(references), set(ids), nets)
             if not items:
-                raise KiCadError(f"{design.root.name} has none of these: {', '.join([*references, *ids])}.")
+                raise KiCadError(f"{design.root.name} has none of these: {', '.join(asked)}.")
             view.focus_on_items(items)  # first: changing the sheet drops the selection
             view.clear_selection()
             view.add_to_selection(items)
     except KipyError as exc:
         raise KiCadError(f"KiCad could not show this: {getattr(exc, 'raw_message', '') or exc}") from exc
-    seen = {item.id.value for item in items} | {_reference(item) for item in items}
-    result: Dict[str, Any] = {"shown": [name for name in (*references, *ids) if name in seen]}
+    result: Dict[str, Any] = {"shown": [name for name in asked if name in seen]}
     if where:
         result["sheet"] = where
-    if missing := [name for name in (*references, *ids) if name not in seen]:
+    if missing := [name for name in asked if name not in seen]:
         result["not_shown"] = missing
         result["note"] = "KiCad shows one sheet at a time." if where else "These are not on the board."
     return result
 
 
-def _reference(item: Any) -> str:
-    if type(item).__name__ == "FootprintInstance":
-        return item.reference_field.text.value
-    return getattr(item, "reference", "")
+def find_items(document: Any, references: Set[str], ids: Set[str], nets: Sequence[str]) -> Tuple[Any, str, List[Any], Set[str]]:
+    """Find items of an open design.
+
+    Returns the document or sheet they are on, the name of the sheet, the
+    items, and what was found of all that was asked for.  An editor shows one
+    sheet at a time, so only items of the first sheet with any are returned.
+    """
+    wanted = {short_net_name(net): net for net in nets}
+
+    def matching(items: Iterable[Any], nets_of: Callable[[Any], Iterable[str]]) -> Tuple[List[Any], Set[str]]:
+        found, seen = [], set()
+        for item in items:
+            names = {item.id.value, reference_of(item)} & (ids | references)
+            names |= {wanted[name] for net in nets_of(item) if (name := short_net_name(net)) in wanted}
+            if names:
+                found.append(item)
+                seen |= names
+        return found, seen
+
+    if not is_schematic(document):
+        def nets_on_board(item: Any) -> List[str]:
+            if type(item).__name__ == "FootprintInstance":
+                return []  # its pads and the tracks say where a net is
+            return [item.net.name] if getattr(item, "net", None) else []
+
+        return (document, "", *matching(document.get_items(), nets_on_board))
+
+    on_sheets: Dict[str, Dict[str, str]] = {}
+    for net in document.get_netlist() if wanted else ():
+        if short_net_name(net.name) in wanted:
+            for part in net.sheets:
+                on_sheets.setdefault(sheet_key(part.path), {}).update({item.value: net.name for item in part.items})
+    for sheet in document.iter_sheets():
+        view, on_sheet = document.for_sheet(sheet), on_sheets.get(sheet_key(sheet), {})
+        items = view.get_items()
+        found, seen = matching(items, lambda item: [on_sheet[item.id.value]] if item.id.value in on_sheet else [])
+        # Pins can touch without a wire.  Then the parts say where the net is.
+        if left := {pin: net for pin, net in on_sheet.items() if wanted[short_net_name(net)] not in seen}:
+            touching, more = matching(items, lambda item: [
+                left[pin.id.value] for pin in getattr(getattr(item, "definition", None), "pins", ()) if pin.id.value in left
+            ])
+            known = {item.id.value for item in found}
+            found += [item for item in touching if item.id.value not in known]
+            seen |= more
+        if found:
+            return view, sheet.path.path_human_readable or "/", found, seen
+    return document, "/", [], set()
 
 
 def create_project(folder: Path, name: str) -> List[Path]:

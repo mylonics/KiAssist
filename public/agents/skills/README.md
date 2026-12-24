@@ -8,3 +8,15 @@ Each skill is a folder with a `SKILL.md`: a header with `name` and
 `description`, then the instructions. The description says what the skill does
 and when to use it. Keep a skill under a page, name the tools it needs, and
 leave out what any engineer knows.
+
+## Your own skills
+
+KiAssist also reads skills from two other places:
+
+- `~/.kiassist/skills/<name>/SKILL.md` for all your projects.
+- `.kiassist/skills/<name>/SKILL.md` in the folder of one project. Commit them
+  to share them with everyone who works on it.
+
+A skill with the name of one of KiAssist's takes its place, and one of the
+project takes the place of yours. That is the way to write down how you do
+things: which parts you prefer, how you name nets, what a review has to look at.

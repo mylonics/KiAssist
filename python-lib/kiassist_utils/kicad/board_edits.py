@@ -10,8 +10,11 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..cancellation import Cancelled, is_cancelled
+from .board_making import add_mounting_holes, add_outline, add_zone
+from .circuit import reference_key
 from .geometry import MM, mm
-from .schematic_edits import EditError, check_edit, reference_key
+from .repeat_layout import repeat_layout
+from .schematic_edits import EditError, check_edit
 
 #: ``action: (required, optional)`` keys.
 EDITS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
@@ -19,6 +22,10 @@ EDITS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
     "add_footprint": (("lib_id", "x", "y"), ("rotation", "side", "reference")),
     "add_track": (("points",), ("layer", "net", "width")),
     "add_via": (("net", "x", "y"), ("diameter", "drill")),
+    "add_outline": (("width", "height"), ("x", "y", "corner_radius", "replace")),
+    "add_mounting_holes": ((), ("screw", "positions", "inset")),
+    "add_zone": (("net",), ("layers", "points", "clearance", "min_width", "solid", "priority")),
+    "repeat_layout": (("source",), ("targets", "dx", "dy")),
     "remove": ((), ("references", "ids")),
 }
 
@@ -245,6 +252,20 @@ class BoardEditor:
             raise EditError("The drill must be smaller than the via.")
         self._board.create_items(via)
         return f"Add a via for {on.name} at {x:g}, {y:g}"
+
+    def _add_outline(self, **more: Any) -> str:
+        return add_outline(self._board, notes=self.notes, **more)
+
+    def _add_mounting_holes(self, **more: Any) -> str:
+        return add_mounting_holes(self._board, **more)
+
+    def _add_zone(self, net: str, layers: Sequence[str] = ("F.Cu",), **more: Any) -> str:
+        if isinstance(layers, str):
+            layers = [layers]
+        return add_zone(self._board, self._net(net), [self._layer(name) for name in layers], **more)
+
+    def _repeat_layout(self, **more: Any) -> str:
+        return repeat_layout(self._board, notes=self.notes, **more)
 
     def _remove(self, references: Sequence[str] = (), ids: Sequence[str] = ()) -> str:
         if isinstance(references, str) or isinstance(ids, str):
