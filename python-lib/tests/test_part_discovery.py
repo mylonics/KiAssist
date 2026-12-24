@@ -7,13 +7,15 @@ must run hermetically with no network access.
 from __future__ import annotations
 
 import asyncio
+import io
+import json
 from pathlib import Path
 from typing import Any, Dict
 from unittest import mock
 
 import pytest
 
-from kiassist_utils.importer import models as importer_models
+from kiassist_utils.importer import models as importer_models, part_lookup
 from kiassist_utils.importer.models import (
     FieldSet,
     ImportedComponent,
@@ -30,6 +32,22 @@ def _call(tool: str, **kwargs: Any) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # part_lookup
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("answer", [
+    {"data": {"search": {"results": None}}}, {"data": {"search": None}}, {"data": None}, {"errors": []},
+])
+def test_octopart_has_nothing(monkeypatch, answer):
+    monkeypatch.setattr(part_lookup, "_rate_limit", lambda service: None)
+    monkeypatch.setattr(part_lookup.urllib.request, "urlopen", lambda *_, **__: io.BytesIO(json.dumps(answer).encode()))
+    assert part_lookup.lookup_part("ZV52Q8-33") == {"found": False}
+
+
+def test_octopart_leaves_out_what_it_does_not_know(monkeypatch):
+    part = {"mpn": "LM75B", "sellers": [{"company": None, "offers": None}, {"company": {"name": "LCSC"}, "offers": None}]}
+    monkeypatch.setattr(part_lookup, "_octopart_search", lambda query: [part])
+    found = part_lookup.lookup_part("LM75B")
+    assert found["mpn"] == "LM75B" and found["sellers"] == {}
 
 
 class TestPartLookup:
