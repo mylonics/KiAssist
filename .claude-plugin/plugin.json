@@ -8,6 +8,7 @@
   },
   "homepage": "https://github.com/mylonics/KiAssist",
   "repository": "https://github.com/mylonics/KiAssist",
+  "license": "Apache-2.0",
   "keywords": [
     "kicad",
     "pcb",

@@ -33,6 +33,7 @@ for entry in ui_dist.iterdir():
     datas.append((str(entry), f"dist/{entry.name}" if entry.is_dir() else "dist"))
 
 datas.append((str(python_lib_dir / "kiassist_utils" / "blocks" / "data"), "kiassist_utils/blocks/data"))
+datas.append((str(repo_root / "LICENSE"), "."))
 
 # ------------------------------------------------------------- imports
 binaries = []

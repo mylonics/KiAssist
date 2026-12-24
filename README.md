@@ -177,4 +177,6 @@ KiAssist/
 
 ## License
 
-TBD
+KiAssist is licensed under the [Apache License 2.0](LICENSE).
+
+The packages it uses keep their own licenses. Two of them have conditions of their own when you pass on a built KiAssist: `easyeda2kicad`, which imports parts from LCSC, is under AGPL-3.0, and `occt-import-js`, which shows 3D models, is under LGPL-2.1.
