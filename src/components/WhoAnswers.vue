@@ -1,11 +1,11 @@
 <script setup lang="ts">
 /** The ways to have an assistant, the ones that need nothing else first. */
 import { computed } from 'vue';
+import { useAround } from '../composables/useAround';
 import { useProviders } from '../composables/useProviders';
-import { useWindow } from '../composables/useWindow';
 
 const { readyAgents, setProvider } = useProviders();
-const { openSettings } = useWindow();
+const { openSettings } = useAround();
 
 const others = computed(() => [
   { id: 'gemini', name: 'An API key', about: 'For Claude, GPT or Gemini. Nothing has to be installed, and you pay for what you use', quickest: !readyAgents.value.length },
@@ -23,7 +23,7 @@ const others = computed(() => [
     </li>
     <li v-for="way in others" :key="way.id">
       <span class="what"><b>{{ way.name }}</b> <span v-if="'quickest' in way && way.quickest" class="best">Quickest</span><br><span class="quiet">{{ way.about }}</span></span>
-      <button type="button" :class="{ primary: 'quickest' in way && way.quickest }" @click="openSettings('assistant', way.id)">Set up</button>
+      <button type="button" :class="{ primary: 'quickest' in way && way.quickest }" @click="openSettings(way.id)">Set up</button>
     </li>
   </ul>
 </template>

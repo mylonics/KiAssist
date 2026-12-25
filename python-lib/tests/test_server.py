@@ -300,6 +300,14 @@ class TestDock:
         assert len(windows) == 2 and windows[1].shown == 1
         assert events == [{"type": "dock_view", "view": "board"}]
 
+    def test_the_dock_opens_the_settings_in_the_main_window(self, app, windows):
+        events: List[Any] = []
+        app.events.subscribe(events.append, dict)
+        assert app.open_main_window()["success"] and not events
+        assert app.open_main_window("gemini")["success"] and app.open_main_window("")["success"]
+        assert events == [{"type": "settings", "provider": "gemini"}, {"type": "settings", "provider": ""}]
+        assert windows[0].shown == 3
+
     def test_unknown_page(self, app, windows):
         assert not app.open_dock("x&key=1")["success"] and len(windows) == 1
 

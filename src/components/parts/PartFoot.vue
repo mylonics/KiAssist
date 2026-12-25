@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** What happens with the part: where it goes, placing it, and what is left to do then. */
 import { computed, nextTick, ref } from 'vue';
-import { useBoard } from '../../composables/useBoard';
+import { useAround } from '../../composables/useAround';
 import { useDesign } from '../../composables/useDesign';
 import { useKiCad } from '../../composables/useKiCad';
 import { useObserved } from '../../composables/useObserved';
@@ -20,18 +20,12 @@ const { project } = useProject();
 const { currentProviderInfo } = useProviders();
 const { ask, page: shownPage } = useWindow();
 const { tab } = useDesign();
+const { draftBoard } = useAround();
 
 const part = computed(() => page.value.part);
 const outcome = computed(() => page.value.outcome);
 const near = computed(() => references.value[0] ?? '');
 const canAsk = computed(() => Boolean(currentProviderInfo.value?.ready));
-
-/** Show how the board gets the part, on the page about it. */
-function draftBoard() {
-  tab.value = 'board';
-  shownPage.value = 'design';
-  void useBoard().draftUpdate();
-}
 
 // ------------------------------------------------------------ where it goes
 const target = computed(() => page.value.target || page.value.targets?.usual || 'project');

@@ -27,13 +27,6 @@ button {
   padding: 5px 11px;
 }
 
-select {
-  padding: 5px 8px;
-  border: 1px solid var(--edge);
-  border-radius: 6px;
-  background: var(--bg);
-}
-
 a {
   text-underline-offset: 2px;
 }
@@ -62,27 +55,6 @@ th.number {
   white-space: nowrap;
 }
 
-/* How bad a finding is, in a word. */
-.severity {
-  flex: none;
-  width: 56px;
-  font-weight: 600;
-}
-
-.severity.error {
-  color: var(--bad);
-}
-
-.severity.warning {
-  padding: 0;
-  border: 0;
-  color: var(--warn);
-}
-
-.severity.note {
-  color: var(--muted);
-}
-
 /* Tables scroll on their own when the window is narrow. */
 .scroll {
   overflow-x: auto;
@@ -92,62 +64,8 @@ th.number {
   width: 100%;
 }
 
-.lines li {
-  padding: 2px 0;
-  overflow-wrap: anywhere;
-}
-
-summary {
-  cursor: pointer;
-}
-
-details > summary + * {
-  margin-top: 6px;
-}
-
-.good {
-  color: var(--good);
-}
-
-.bad {
-  color: var(--bad);
-}
-
-.warn {
-  color: var(--warn);
-}
-
 .row {
   gap: 8px;
-}
-
-/* The text beside a button wraps, not the button. */
-.row > button:not(.link) {
-  flex: none;
-}
-
-.push {
-  margin-inline-start: auto;
-}
-
-.mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12px;
-}
-
-.field.short {
-  flex: none;
-  width: 80px;
-}
-
-.dot.err {
-  background: var(--bad);
-}
-
-.dot.warning {
-  padding: 0;
-  border: 0;
-  background: var(--warn);
 }
 
 /* ------------------------------------------------------------- the frame */
@@ -191,12 +109,6 @@ details > summary + * {
 
 .page > * {
   max-width: 1040px;
-}
-
-.stack {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 12px;
 }
 
 /* A list on the left, and what is chosen there on the right. */
@@ -250,39 +162,6 @@ details > summary + * {
   .two {
     grid-template-columns: 210px minmax(0, 1fr);
   }
-}
-
-/* Lines with a button at the end. */
-.list {
-  border: 1px solid var(--line);
-  border-radius: 8px;
-}
-
-.list > li {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-  padding: 9px 12px;
-}
-
-.list > li + li {
-  border-top: 1px solid var(--line);
-}
-
-.list > li > button {
-  flex: none;
-}
-
-.list .what {
-  flex: 1;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.list .state {
-  flex: none;
-  width: 108px;
-  font-weight: 600;
 }
 
 /* A switch. */
@@ -340,17 +219,6 @@ dialog > .inner {
   grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   padding: 14px 16px;
-}
-
-/* What is being done, with a way to stop it. */
-.working {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  justify-content: space-between;
-  padding: 7px 10px;
-  border-radius: 8px;
-  background: var(--raised);
 }
 
 /* A part, or one that is being fetched. */

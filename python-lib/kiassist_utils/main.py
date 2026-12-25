@@ -436,8 +436,8 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
         self.secondary_provider_name: str = "gemma4"
         self.secondary_model: str = "gemma4-e2b-q4_k_m"
         self.recent_projects_store = RecentProjectsStore()
-        self._engine = EngineManager()
-        self._local_model_manager = LocalModelManager(engine=self._engine)
+        self._engine = EngineManager(changed=self._providers_changed)
+        self._local_model_manager = LocalModelManager(engine=self._engine, changed=self._providers_changed)
         self._local_model_manager.set_preferred_backend(
             self._get_config().get(self._CFG_LLAMA_BACKEND, "auto")
         )
@@ -450,7 +450,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
         self._fetched_models: Dict[str, List[Dict[str, str]]] = {}
         # Providers that answered that they do not accept the saved key.
         self._rejected_keys: Set[str] = set()
-        self._agents = AgentStatuses(changed=lambda: self.events.publish("providers"))
+        self._agents = AgentStatuses(changed=self._providers_changed)
         self._shutdown_done = False
         self.current_session_id: Optional[str] = None
         self._current_project_path: Optional[str] = None
@@ -618,6 +618,10 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
             self.secondary_provider_name, self.secondary_model,
         )
 
+    def _providers_changed(self) -> None:
+        """Tell every window, as each of them shows who answers and lets the user choose."""
+        self.events.publish("providers")
+
     def _persist_model_selections(self) -> None:
         """Save current provider/model selections to config file."""
         try:
@@ -629,6 +633,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
             })
         except OSError:
             logger.warning("Failed to persist model selections", exc_info=True)
+        self._providers_changed()
 
     # ------------------------------------------------------------------
     # Local model settings
@@ -690,7 +695,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
         before = provider_id in self._rejected_keys
         (self._rejected_keys.discard if error is None else self._rejected_keys.add)(provider_id)
         if before != (error is not None):
-            self.events.publish("providers")
+            self._providers_changed()
 
     def _validate_model_for_provider(
         self, provider_id: str, model: Optional[str]
@@ -1221,6 +1226,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
             self.current_provider = None
         if self.secondary_provider_name == provider:
             self.secondary_provider = None
+        self._providers_changed()
         return {"success": True, "effort": effort or ""}
 
     def get_step_limit(self) -> Dict[str, Any]:
@@ -1695,6 +1701,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
                 self.current_provider = None
             if self.secondary_provider_name == "local":
                 self.secondary_provider = None
+            self._providers_changed()
             result: Dict[str, Any] = {"success": success}
             if warning:
                 result["warning"] = warning
@@ -2091,6 +2098,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
             if target == self.secondary_provider_name:
                 self.secondary_provider = None
 
+            self._providers_changed()
             result: Dict[str, Any] = {"success": success}
             if warning:
                 result["warning"] = warning
@@ -4810,12 +4818,18 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
         webview.create_window(title, page, **options)
         return False
 
-    def open_main_window(self) -> Dict[str, Any]:
-        """Bring the main window to the front."""
+    def open_main_window(self, settings: Optional[str] = None) -> Dict[str, Any]:
+        """Bring the main window to the front.
+
+        Args:
+            settings: Show the settings of the assistant there, and those of this provider unless it is empty.
+        """
         if not webview.windows:
             return {"success": False, "error": "KiAssist's window is not open."}
         webview.windows[0].restore()
         webview.windows[0].show()
+        if settings is not None:
+            self.events.publish("settings", provider=str(settings))
         return {"success": True}
 
     def shutdown(self) -> None:
