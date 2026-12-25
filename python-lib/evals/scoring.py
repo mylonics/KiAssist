@@ -168,8 +168,26 @@ def says(outcome: Outcome, facts: Dict[str, str]) -> List[str]:
     ]
 
 
+def names_amount(outcome: Outcome, what: str, low: float, high: float, unit: str) -> List[str]:
+    """Check that the reply has a number from *low* to *high* before *unit*, a pattern."""
+    found = [float(number.replace(",", ".")) for number in re.findall(rf"(\d+(?:[.,]\d+)?)\s*(?:{unit})", outcome.reply)]
+    if any(low <= number <= high for number in found):
+        return []
+    return [f"The answer does not say {what}, {low:g} to {high:g}. Its numbers are {found or 'none'}."]
+
+
+def _last(outcome: Outcome) -> str:
+    return next((line for line in reversed(outcome.reply.splitlines()) if line.strip()), "")
+
+
+def last_parts(outcome: Outcome, *wanted: str) -> List[str]:
+    """Check the references in the line at the end that the user asked for."""
+    found = set(re.findall(r"\b[A-Z]+\d+\b", _last(outcome)))
+    wrong = [f"{name} is missing in the last line." for name in sorted(set(wanted) - found)]
+    return wrong + [f"{name} does not belong in the last line." for name in sorted(found - set(wanted))]
+
+
 def last_line(outcome: Outcome, wanted: str) -> List[str]:
     """Check the line at the end that the user asked for."""
-    lines = [line for line in outcome.reply.splitlines() if line.strip()]
-    last = re.sub(r"[^\w ]", "", lines[-1]).strip() if lines else ""
+    last = re.sub(r"[^\w ]", "", _last(outcome)).strip()
     return [] if last.upper() == wanted else [f"The last line is {last[:60]!r} and should be {wanted!r}."]

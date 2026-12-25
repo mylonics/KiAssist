@@ -114,6 +114,15 @@ RULES: Dict[str, ToolRule] = {
 _UNKNOWN = ToolRule(Access.DELETE, "Run {_tool}", ("path", "file_path", "project_path", "directory"))
 
 
+#: Reads that make a draft or change what the user sees.  Their order counts.
+_ONE_BY_ONE = frozenset({"kicad_draft", "block_draft", "kicad_show"})
+
+
+def side_by_side(name: str) -> bool:
+    """Say if calls of the tool can run at the same time as other such calls."""
+    return name in RULES and RULES[name].access is Access.READ and name not in _ONE_BY_ONE
+
+
 class _Blank(dict):
     def __missing__(self, key: str) -> str:
         return ""

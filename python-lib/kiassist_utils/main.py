@@ -50,6 +50,7 @@ from .requirements_wizard import (
 from .context.history import ConversationStore
 from .context.prompts import SystemPromptBuilder
 from .context.requirements import RequirementsManager, ContextState
+from .context.sent import SentChats, last_note
 from .context.skills import list_skills
 from .context.project_files import project_dir as project_folder, project_signature
 from .context.tokens import ContextWindowManager, usage_to_tokens
@@ -71,7 +72,7 @@ from .tool_catalog import (
     visible_tools,
 )
 from .tool_policy import Access, CallReview, outside_read, path_problem, review
-from .tool_runner import ToolRunner
+from .tool_runner import ToolRunner, run_round
 
 if TYPE_CHECKING:
     from .importer.models import ImportedComponent, ImportResult
@@ -464,6 +465,7 @@ class KiAssistAPI(PartCalls):
         self._reads_allowed: set[str] = set()
         # The designs as the model of each chat last saw them, by path.
         self._seen_designs: Dict[str, Dict[str, str]] = {}
+        self._sent_chats = SentChats()
         # Part import progress (polled by frontend)
         self._import_progress = ""
         # Persistent event loop for async streaming (avoids closing the loop
@@ -1373,7 +1375,9 @@ class KiAssistAPI(PartCalls):
         return []
 
     def _build_system_prompt(self) -> Optional[str]:
-        """Build a system prompt including project/PCB context.
+        """Build a system prompt including project/PCB context, as a new chat gets it.
+
+        A chat goes on with the one it began with, see :mod:`.context.sent`.
 
         Returns:
             System prompt string, or ``None`` when no project context
@@ -2377,8 +2381,6 @@ class KiAssistAPI(PartCalls):
                     if run.sees or schema["name"] != "kicad_picture"
                 ] or None
                 use_tools = tool_schemas is not None
-                if use_tools and provider.fixed_tools:
-                    system_prompt = f"{system_prompt or ''}\n\n{_TOOLS_ARE_LOADED}".strip()
 
                 # Budget check: the system prompt + tool schemas must leave
                 # room for the conversation.  Tools are dropped (with a
@@ -2407,11 +2409,18 @@ class KiAssistAPI(PartCalls):
                         run.finish_tool(step, reason, reason, is_error=True)
 
                 self._note_changed_design(run, store)
-                ctx_mgr_for_history = self._get_context_window_manager(provider)
-                msgs = self._build_conversation_messages(
-                    store, run.session_id, ctx_mgr=ctx_mgr_for_history,
-                    reserve_tokens=overhead_sys + overhead_tools,
+                history = functools.partial(
+                    self._build_conversation_messages, store, run.session_id,
+                    ctx_mgr=self._get_context_window_manager(provider), reserve_tokens=overhead_sys + overhead_tools,
                 )
+                msgs = history()
+                lasting_prompt, note = self._sent_chats.system_prompt(run.session_id, system_prompt or "", msgs)
+                if note:
+                    store.add_to_message(run.session_id, run.user_entry_id or "", note)
+                    msgs = history()
+                msgs = self._sent_chats.as_sent(run.session_id, (run.provider, run.model), msgs, run.context_window)
+                about_tools = f"\n\n{_TOOLS_ARE_LOADED}" if use_tools and provider.fixed_tools else ""
+                system_prompt = f"{lasting_prompt}{about_tools}".strip() or None
 
             log_id = llm_logger.start(
                 provider=run.provider,
@@ -2435,6 +2444,10 @@ class KiAssistAPI(PartCalls):
                 self._async_loop,
             )
             final_round_text, last_usage = future.result()
+            if not raw_mode:
+                self._sent_chats.keep(
+                    run.session_id, (run.provider, run.model), lasting_prompt, run.sent, usage_to_tokens(last_usage),
+                )
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             logger.warning("Stream failed: %s", exc, exc_info=True)
             run.error = str(exc)
@@ -2565,15 +2578,24 @@ class KiAssistAPI(PartCalls):
                 if ctx_mgr.is_near_limit():
                     try:
                         run.set_activity("Summarising earlier messages")
+                        note = last_note(msgs)
                         # Waits for the model, so it must not hold up the loop.
                         msgs = _sanitize_tool_pairs(
                             await asyncio.to_thread(ctx_mgr.maybe_summarize, msgs, provider)
                         )
+                        if note and last_note(msgs) != note:
+                            msgs.append(AIMessage(role="user", content=note))
                     except Exception as sum_exc:
                         logger.warning("Auto-summarise failed: %s", sum_exc)
                     finally:
                         run.set_activity(None)
 
+        run.sent = msgs
+        if text_this_round.strip():
+            whole = not accumulated_tool_calls and stop_reason not in ("max_tokens", "model_context_window_exceeded")
+            run.sent = [*msgs, AIMessage(
+                role="assistant", content=text_this_round, provider_content=provider_content if whole else None,
+            )]
         return text_this_round, last_usage
 
     def _step_limit(self) -> int:
@@ -2650,7 +2672,7 @@ class KiAssistAPI(PartCalls):
         ctx_mgr: Optional["ContextWindowManager"],
         guard: CallGuard,
     ) -> List[AIToolResult]:
-        """Check, approve and run one round of tool calls.
+        """Check, approve and run one round of tool calls, see :func:`run_round`.
 
         Every call gets exactly one result, whatever happens, so that the
         history stays well-formed.  *guard* knows what was called before in
@@ -2658,8 +2680,9 @@ class KiAssistAPI(PartCalls):
         """
         repeated = {tc.id: text for tc in calls if (text := guard.refusal(tc.name, tc.arguments))}
         refused = {**await self._check_tool_calls(run, [tc for tc in calls if tc.id not in repeated]), **repeated}
-        results: List[AIToolResult] = []
-        for tc in calls:
+        going: List[str] = []  # what the calls that run now are doing
+
+        async def run_one(tc: AIToolCall) -> AIToolResult:
             label = tool_texts.running(tc.name)
             step = run.start_tool(tc.name, label, tc.arguments)
             started = time.monotonic()
@@ -2670,7 +2693,8 @@ class KiAssistAPI(PartCalls):
             elif run.cancel.is_set():
                 content, is_error = "Cancelled by the user.", True
             else:
-                run.set_activity(label)
+                going.append(label)
+                run.set_activity(going[0])
                 logger.info("Dispatching tool: %s", tc.name)
                 if tc.name in (LOAD_TOOLS_NAME, LOAD_SKILL_NAME):
                     content, is_error, loaded = answer_chat_tool(tc.name, tc.arguments, self._project_folder())
@@ -2679,19 +2703,19 @@ class KiAssistAPI(PartCalls):
                     guard.clear()  # the user may have done what was missing
                 else:
                     content, is_error, images = await self._run_tool(tc, run, ctx_mgr)
+                going.remove(label)
+                run.set_activity(going[0] if going else None)
                 if not run.cancel.is_set():
                     guard.record(tc.name, tc.arguments, content, is_error)
             if not is_error and tc.name == "kicad_place":
                 run.placed.append(str(tc.arguments.get("draft_id", "")))
-            results.append(AIToolResult(
-                tool_call_id=tc.id, content=content, is_error=is_error, tool_names=loaded, images=images,
-            ))
             run.finish_tool(
                 step, content, tool_texts.outcome(tc.name, content, is_error), is_error,
                 int((time.monotonic() - started) * 1000),
             )
-        run.set_activity(None)
-        return results
+            return AIToolResult(tool_call_id=tc.id, content=content, is_error=is_error, tool_names=loaded, images=images)
+
+        return await run_round(calls, lambda tc: tc.name, run_one)
 
     async def _wait_for_user(self, run: Run, ask: Any, prompt: Dict[str, Any]) -> Dict[str, Any]:
         """Show *prompt* and return the user's answer, ``{}`` when they stop the reply."""
@@ -3205,6 +3229,8 @@ class KiAssistAPI(PartCalls):
                 history = self._build_conversation_messages(
                     store, self.current_session_id, ctx_mgr=ctx_mgr,
                 )
+                system_prompt, note = self._sent_chats.system_prompt(self.current_session_id, system_prompt, history)
+                message = f"{message}\n\n{note}" if note else message
                 for m in history:
                     msgs.append({
                         "role": getattr(m, "role", ""),

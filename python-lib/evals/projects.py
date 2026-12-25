@@ -112,6 +112,18 @@ def pcb(*changes: Change) -> Step:
     return Step(".kicad_pcb", changes)
 
 
+@dataclass(frozen=True)
+class Paper:
+    """A PDF in the folder of the project.  Each page is its lines, and ``|`` starts the next column."""
+
+    name: str
+    pages: Tuple[Tuple[str, ...], ...]
+
+
+#: What makes a project: drafts, and files beside them.
+Making = Union[Step, Paper]
+
+
 def remove_loose_power(project: Path) -> List[Change]:
     """Return the change that removes power symbols with nothing on them."""
     with windowless(project.with_suffix(".kicad_sch")) as kicad:
@@ -124,9 +136,39 @@ def remove_loose_power(project: Path) -> List[Change]:
     return [{"action": "remove", "references": names}]
 
 
-def carry_out(project: Path, steps: Sequence[Step]) -> None:
-    """Make and place the drafts in *steps*."""
+def _write_paper(file: Path, pages: Sequence[Sequence[str]]) -> None:
+    objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Count {len(pages)} /Kids [{' '.join(f'{4 + 2 * n} 0 R' for n in range(len(pages)))}] >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+    ]
+    for number, lines in enumerate(pages):
+        text = "".join(
+            f"BT /F1 {10 if row else 18} Tf {60 + 130 * column} {780 - 18 * row} Td "
+            f"({cell.strip().translate({40: r'\(', 41: r'\)'})}) Tj ET\n"
+            for row, line in enumerate(lines) for column, cell in enumerate(line.split("|"))
+        )
+        objects += [
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> "
+            f"/Contents {5 + 2 * number} 0 R >>",
+            f"<< /Length {len(text)} >>\nstream\n{text}endstream",
+        ]
+    out, places = "%PDF-1.4\n", []
+    for number, content in enumerate(objects, 1):
+        places.append(len(out))
+        out += f"{number} 0 obj\n{content}\nendobj\n"
+    table = "".join(f"{place:010} 00000 n \n" for place in places)
+    out += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n{table}"
+    out += f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{out.index('xref')}\n%%EOF\n"
+    file.write_bytes(out.encode("cp1252"))
+
+
+def carry_out(project: Path, steps: Sequence[Making]) -> None:
+    """Make and place the drafts in *steps*, and write the files."""
     for step in steps:
+        if isinstance(step, Paper):
+            _write_paper(project.parent / step.name, step.pages)
+            continue
         changes = [change for entry in step.changes for change in (entry(project) if callable(entry) else [entry])]
         drafts.place(drafts.make(str(project.with_suffix(step.suffix)), changes).id)
 
@@ -135,7 +177,7 @@ def carry_out(project: Path, steps: Sequence[Step]) -> None:
 _NAME = "design"
 
 
-def make_project(folder: Path, steps: Sequence[Step]) -> Path:
+def make_project(folder: Path, steps: Sequence[Making]) -> Path:
     """Create a project in *folder* from *steps* and return its project file."""
     project, _schematic, _board = create_project(folder, _NAME)
     settings = json.loads(project.read_text(encoding="utf-8"))
@@ -150,6 +192,14 @@ def copy_project(project: Path, folder: Path) -> Path:
     """Return the project file of a copy of *project* in *folder*, without KiAssist's data."""
     shutil.copytree(project.parent, folder, ignore=shutil.ignore_patterns(".kiassist", "*.kicad_prl", "~*"))
     return folder / project.name
+
+
+def edit_meanwhile(project: Path, steps: Sequence[Making], folder: Path) -> None:
+    """Carry out *steps* as if the user had done it: in a copy in *folder*, so that no draft of KiAssist's is left."""
+    copy = copy_project(project, folder)
+    carry_out(copy, steps)
+    for file in copy.parent.glob("*.kicad_*"):
+        shutil.copyfile(file, project.parent / file.name)
 
 
 # --------------------------------------------------------------- reading
@@ -220,7 +270,7 @@ class Starts:
         self._states: Dict[Path, State] = {}
         self._count = 0
 
-    def project(self, steps: Sequence[Step]) -> Path:
+    def project(self, steps: Sequence[Making]) -> Path:
         """Return the project that *steps* make.  Work on a copy of it."""
         key = tuple(map(id, steps))
         if key not in self._made:
@@ -231,7 +281,7 @@ class Starts:
                 carry_out(self._made[key], steps[-1:])
         return self._made[key]
 
-    def state(self, steps: Sequence[Step]) -> State:
+    def state(self, steps: Sequence[Making]) -> State:
         project = self.project(steps)
         if project not in self._states:
             self._states[project] = read_state(project)

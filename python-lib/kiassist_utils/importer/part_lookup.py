@@ -196,8 +196,8 @@ def _extract_seller_data(part: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
     ``"mouser"``) mapping to the best offer for that seller.
     """
     result: Dict[str, Dict[str, str]] = {}
-    for seller in part.get("sellers", []):
-        company_name = (seller.get("company", {}).get("name", "")).lower()
+    for seller in part.get("sellers") or []:
+        company_name = ((seller.get("company") or {}).get("name") or "").lower()
         # Match against known seller keys
         seller_key: Optional[str] = None
         for pattern, key in _SELLER_MAP.items():
@@ -205,7 +205,7 @@ def _extract_seller_data(part: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
                 seller_key = key
                 break
         if seller_key and seller_key not in result:
-            best = _pick_best_offer(seller.get("offers", []))
+            best = _pick_best_offer(seller.get("offers") or [])
             if best.get("sku"):
                 # Filter out fake DigiKey SKUs (MPN echoed back for OOS parts)
                 if seller_key == "digikey" and not _is_real_dkpn(best["sku"]):

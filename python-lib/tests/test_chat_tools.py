@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List
@@ -11,6 +12,7 @@ import pytest
 
 from kiassist_utils import tool_texts
 from kiassist_utils.ai.base import AIChunk, AIMessage, AIToolCall, WebAnswer
+from kiassist_utils.tool_policy import RULES, side_by_side
 from tests.test_chat_streaming import _Provider, _store, _use, _wait_done, api  # noqa: F401
 
 
@@ -224,6 +226,51 @@ class TestToolLoop:
         _wait_done(api, api.start_stream_message("go")["stream_id"])
         assert ran == []
         assert model.results()[0].is_error and "not valid JSON" in model.results()[0].content
+
+    def test_reads_run_at_the_same_time(self, api, monkeypatch):  # noqa: F811
+        both = threading.Barrier(2, timeout=5)
+
+        async def execute(name, arguments):
+            both.wait()  # fails unless the other one runs too
+            if name == "schematic_open":
+                time.sleep(0.1)  # done last, but asked for first
+            return json.dumps({"status": "ok", "data": name}), False
+
+        monkeypatch.setattr(api, "_execute_mcp_tool", execute)
+        model = _Scripted([_call("schematic_open", "c1"), _call("pcb_open", "c2")])
+        _use(api, monkeypatch, model)
+        run = _wait_done(api, api.start_stream_message("go")["stream_id"])
+        assert run["error"] is None and run["activity"] is None
+        assert [(r.tool_call_id, json.loads(r.content)["data"]) for r in model.results()] == [
+            ("c1", "schematic_open"), ("c2", "pcb_open"),
+        ]
+        assert [step["name"] for step in run["tool_history"]] == ["schematic_open", "pcb_open"]
+        assert not any(step["running"] or step["is_error"] for step in run["tool_history"])
+
+    def test_a_change_waits_for_the_reads_before_it(self, api, monkeypatch):  # noqa: F811
+        log: List[str] = []
+
+        async def execute(name, arguments):
+            log.append(f"{name} starts")
+            time.sleep(0.05)
+            log.append(f"{name} ends")
+            return "{}", False
+
+        monkeypatch.setattr(api, "_execute_mcp_tool", execute)
+        api.current_session_id = _store(api).new_session()
+        api.set_edits_allowed(True)
+        _use(api, monkeypatch, _Scripted([_call("schematic_open", "c1"), _add(api, "c2"), _call("pcb_open", "c3")]))
+        _wait_done(api, api.start_stream_message("go")["stream_id"])
+        assert log == [
+            f"{name} {what}" for name in ("schematic_open", "symbol_lib_create_symbol", "pcb_open")
+            for what in ("starts", "ends")
+        ]
+
+    def test_only_reads_run_side_by_side(self):
+        together = {name for name in RULES if side_by_side(name)}
+        assert {"schematic_run_erc", "pcb_run_drc", "schematic_get_symbol", "datasheet_read"} <= together
+        assert not together & {"kicad_draft", "block_draft", "kicad_show", "kicad_place", "kicad_undo", "part_import"}
+        assert not side_by_side("something_new")
 
     def test_stop_works_while_a_tool_is_blocking(self, api, monkeypatch):  # noqa: F811
         async def stuck(name, arguments):

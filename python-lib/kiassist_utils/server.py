@@ -149,6 +149,12 @@ class KiCadWatch:
                 self._changed.wait_for(lambda: self._closed, timeout=_LOOK_INTERVAL)
 
 
+async def _read_away(receive: Any) -> None:
+    """Read the rest of a request that is refused.  Windows drops the answer when something is left."""
+    while (await receive()).get("more_body"):
+        pass
+
+
 class _OnlyFromHere:
     """Refuses requests for another host name or from another web page."""
 
@@ -167,6 +173,7 @@ class _OnlyFromHere:
                     await receive()
                     await send({"type": "websocket.close", "code": 1008})
                 else:
+                    await _read_away(receive)
                     await PlainTextResponse("Not allowed", status_code=403)(scope, receive, send)
                 return
         await self._app(scope, receive, send)
@@ -280,10 +287,12 @@ class LocalServer:
 
     async def _call(self, request: Request) -> Response:
         if not self._knows_key(request.headers.get("authorization", "").removeprefix("Bearer ")):
+            await _read_away(request.receive)
             return JSONResponse({"error": "The key is missing or wrong."}, status_code=401)
         name = request.path_params["method"]
         method = getattr(type(self._api), name, None)
         if name.startswith("_") or name in _NOT_FOR_WINDOWS or not callable(method):
+            await _read_away(request.receive)
             return JSONResponse({"error": f"There is no method {name}."}, status_code=404)
         try:
             arguments = json.loads(await request.body() or b"[]")

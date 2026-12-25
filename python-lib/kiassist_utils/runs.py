@@ -65,6 +65,8 @@ class Run:
         self.images: List[str] = []
         #: The model can look at pictures.
         self.sees = False
+        #: The chat as the model has it, once it is done with the reply.
+        self.sent: List[Any] = []
         #: The search that the model's provider has for the web.
         self.search_web: Optional[Callable[[str], Any]] = None
         #: Drafts that were placed, by their ids.

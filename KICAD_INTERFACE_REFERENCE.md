@@ -146,6 +146,21 @@ Codex, local models and other MCP clients have no search of their own here; for 
 DuckDuckGo, which often answers programs with a puzzle. Then the tool says that it did not
 work, instead of finding nothing.
 
+### What runs at the same time
+
+When the model asks for several tools at once, those that only read run side by side, four at
+a time (`tool_runner.py`). Everything else runs alone and in its turn, so a check after a
+change sees the change. A tool that reads, but whose calls must not overlap, belongs in
+`_ONE_BY_ONE` in `tool_policy.py`.
+
+### What the model has read before
+
+A provider keeps what it has read, up to the first thing that is different. So a chat keeps
+the system prompt that it began with (`context/sent.py`). When the design changes, the next
+message says in a few lines what is different from the summary in that prompt. When there is
+much to say, the chat gets a new prompt. The chat window leaves these lines out; the dry run
+shows them.
+
 ### Adding a tool
 
 1. Write the function in `mcp_server.py` with `@_tool`. Check paths with `_validate_path`,

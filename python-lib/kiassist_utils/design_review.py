@@ -30,6 +30,7 @@ from .kicad.findings import SEVERITIES, Dismissals, Finding, Report
 from .kicad.requirements_check import Requirements, check_requirements
 from .kicad.rules import check_circuit
 from .kicad.session import KiCadError
+from .tool_runner import run_round
 from .validation import Violation, full_report
 
 logger = logging.getLogger(__name__)
@@ -314,17 +315,13 @@ class ModelReview:
                 ]
                 continue
             messages.append(AIMessage(role="assistant", content=text, tool_calls=calls, provider_content=content))
-            results, done = [], False
-            for call in calls:
-                if call.name == REPORT_NAME and not call.parse_error:
+            if reports := [call for call in calls if call.name == REPORT_NAME and not call.parse_error]:
+                for call in reports:
                     self._take(call.arguments, topic)
-                    answer, done = "Thank you.", True
-                    results.append(AIToolResult(call.id, answer))
-                    continue
-                results.append(await self._use(call))
-            if done:
                 return
-            messages.append(AIMessage(role="tool", tool_results=results))
+            messages.append(AIMessage(
+                role="tool", tool_results=await run_round(calls, lambda call: call.name, self._use),
+            ))
             if step == _MAX_STEPS - 2:
                 messages.append(AIMessage(role="user", content=f"Time is up. Hand in what you have with {REPORT_NAME}."))
         self.report.not_checked.append(f"{topic.title}: the model gave no result")

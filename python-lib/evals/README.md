@@ -1,6 +1,6 @@
 # Tasks for the assistant
 
-Sixteen small tasks that show how well the assistant works with a model. Each has a prompt as a user would write it, a
+24 small tasks that show how well the assistant works with a model. Each has a prompt as a user would write it, a
 small project, and a scorer in code: right nets, right values, no new errors in ERC or DRC, and nothing else changed.
 For questions it looks for the facts in the answer. In some tasks the right thing is to ask, to refuse, or to change
 nothing.
@@ -9,7 +9,7 @@ Run everything from `python-lib/`, with KiCad 11 installed:
 
 ```
 python -m evals list                                    # the tasks
-python -m evals check                                   # test the scorers, without a model, 3 minutes
+python -m evals check                                   # test the scorers, without a model, 6 minutes
 python -m evals run --model claude/sonnet               # all tasks, costs what the model costs
 python -m evals run --model claude-code/sonnet          # with your subscription; also codex/default
 python -m evals run --task fan_switch --repeat 5
@@ -37,9 +37,11 @@ Add it to `tasks.py` with
 
 - `prompt`, without a hint that it is a test,
 - `start`: the steps that make the project, written as changes for `kicad_draft`; new libraries go into `projects.py`,
+  and a `Paper` is a PDF beside the project,
 - `score`: returns sentences that say what is wrong, `[]` when all is well; the checks most tasks need are in
   `scoring.py`,
-- one `good` and at least one `bad` solution, the bad one as a model could really get it wrong.
+- one `good` and at least one `bad` solution, the bad one as a model could really get it wrong,
+- `earlier` and `meanwhile`, if needed: a message before the prompt, and what the user changes in KiCad between the two.
 
 Accept every right solution, not only the stored one: look at nets and values, not at references or positions.
 `check` runs all solutions, and `tests/test_evals.py` does the same.

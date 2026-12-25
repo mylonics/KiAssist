@@ -6,6 +6,7 @@ import json
 import socket
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, List
 
@@ -87,6 +88,18 @@ class TestAccess:
     @pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer wrong"}, {"Authorization": f"Basic {KEY}"}])
     def test_call_needs_the_key(self, server, headers):
         assert _request(server, "/api/add", [1], **headers)[0] == 401
+
+    def test_a_refused_call_is_read_to_its_end(self, server):
+        """An answer before that gets lost on Windows."""
+        address = urllib.parse.urlsplit(server.address)
+        with socket.create_connection((address.hostname, address.port), timeout=5) as connection:
+            connection.sendall(b"POST /api/add HTTP/1.1\r\nHost: %s\r\nContent-Length: 4\r\n\r\n[1" % address.netloc.encode())
+            connection.settimeout(0.3)
+            with pytest.raises(TimeoutError):
+                connection.recv(100)
+            connection.settimeout(5)
+            connection.sendall(b",2")
+            assert b" 401 " in connection.recv(100)
 
     @pytest.mark.parametrize("name", ["_private", "__init__", "shutdown", "get_api_key", "secret", "events", "nothing"])
     def test_only_public_methods(self, server, name):
