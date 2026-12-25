@@ -19,7 +19,7 @@ import tempfile
 from bisect import bisect_left
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .circuit import Circuit, Part, circuit_of_files
 from .cli import MIN_API_VERSION, KiCadCli, find_kicad_cli, run_kicad_cli
@@ -33,6 +33,8 @@ _TIMEOUT_S = 30.0
 _MAX_POINTS = 300_000
 _MAX_PROBES = 20
 _SHOWN_POINTS = 40
+#: Pieces of a curve that is drawn.  More would not be seen.
+_DRAWN_PIECES = 400
 _MAX_MODEL_BYTES = 20_000_000
 
 #: Parts that do nothing to a circuit: connectors, test points, holes, marks.
@@ -513,7 +515,23 @@ def _over_time(times: List[float], values: List[float]) -> Dict[str, Any]:
     }
 
 
-def _over_frequency(hertz: List[float], values: List[List[float]]) -> Dict[str, Any]:
+def _curve(times: List[float], values: List[float]) -> List[List[float]]:
+    """Return a curve to draw: the lowest and the highest point of each short piece, so that no peak is lost."""
+    if len(times) <= 2 * _DRAWN_PIECES:
+        chosen: Iterable[int] = range(len(times))
+    else:
+        found, at = {0, len(times) - 1}, 0
+        for piece in range(1, _DRAWN_PIECES + 1):
+            end = bisect_left(times, times[-1] * piece / _DRAWN_PIECES, at)
+            if end > at:
+                found |= {min(range(at, end), key=values.__getitem__), max(range(at, end), key=values.__getitem__)}
+            at = end
+        chosen = sorted(found)
+    return [[_short(times[i]), _short(values[i])] for i in chosen]
+
+
+def _over_frequency(hertz: List[float], values: List[List[float]]) -> Tuple[Dict[str, Any], List[List[float]]]:
+    """Return what to say about a curve, and the curve."""
     levels = [20 * math.log10(max(math.hypot(*value), 1e-20)) for value in values]
     phases: List[float] = []
     for value in values:
@@ -535,13 +553,12 @@ def _over_frequency(hertz: List[float], values: List[List[float]]) -> Dict[str, 
         return None
 
     every = max(len(hertz) // _SHOWN_POINTS, 1)
+    curve = [[_short(hz), round(level, 2), round(phase, 1)] for hz, level, phase in zip(hertz, levels, phases)]
     return {
         "max_db": _short(levels[top]), "max_at_hz": _short(hertz[top]),
         "low_cutoff_hz": crossing(range(top - 1, -1, -1)), "high_cutoff_hz": crossing(range(top + 1, len(levels))),
-        "points_hz_db_deg": [
-            [_short(hertz[i]), round(levels[i], 2), round(phases[i], 1)] for i in range(0, len(hertz), every)
-        ],
-    }
+        "points_hz_db_deg": curve[::every],
+    }, curve
 
 
 def _summary(analysis: str, probe: str, found: Any) -> str:
@@ -575,6 +592,10 @@ def simulate(
         time:         Length of a transient simulation, for example ``"5ms"``.
         leave_out:    References of parts to simulate without.
         ideal_opamps: References of op-amps to put a simple model in for.
+
+    Returns:
+        ``curves`` has the points to draw for each probe, over time or as frequency, dB and degrees, and nothing for
+        ``"op"``.  ``results`` has fewer of them.
 
     Raises:
         KiCadError: Something is missing for a simulation, or it failed.
@@ -634,6 +655,7 @@ def simulate(
         netlist.lines, command, [*vectors.values(), *([axis] if axis else [])], timeout=timeout,
     )
     results: Dict[str, Any] = {}
+    curves: Dict[str, List[List[float]]] = {}
     for probe, vector in vectors.items():
         if (values := found.get(vector.lower())) is None:
             continue
@@ -643,14 +665,14 @@ def simulate(
         if analysis == "op":
             results[probe] = _short(values[-1])
         elif analysis == "transient":
-            results[probe] = _over_time(found[axis], values)
+            results[probe], curves[probe] = _over_time(found[axis], values), _curve(found[axis], values)
         else:
-            results[probe] = _over_frequency([value[0] for value in found[axis]], values)
+            results[probe], curves[probe] = _over_frequency([value[0] for value in found[axis]], values)
     loose = sorted({m[1] for text in messages if (m := re.search(r"singular matrix:\s+check node (\S+)", text))})
     return {
         "analysis": analysis,
         "summary": [_summary(analysis, probe, value) for probe, value in list(results.items())[:_MAX_PROBES]],
-        "results": results, "assumed": netlist.assumed, "left_out": netlist.left_out,
+        "results": results, "curves": curves, "assumed": netlist.assumed, "left_out": netlist.left_out,
         "uncertain": [
             f"{netlist.names.get(node, node)} has no path for direct current, so its voltage is a guess."
             for node in loose

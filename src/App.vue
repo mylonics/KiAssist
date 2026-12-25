@@ -13,6 +13,7 @@ import SwitchProject from './components/SwitchProject.vue';
 import { moveOldSettings } from './composables/oldSettings';
 import { waitForApi } from './composables/useApi';
 import { provideAround } from './composables/useAround';
+import { useBeside } from './composables/useBeside';
 import { useBoard } from './composables/useBoard';
 import { useChat } from './composables/useChat';
 import { useDesign } from './composables/useDesign';
@@ -25,6 +26,7 @@ import { onEvent } from './shared/backend';
 
 const { page, forDevelopers, logEntry, ask, openSettings } = useWindow();
 const { tab } = useDesign();
+const { openChange } = useBeside();
 provideAround({
   chatShown: computed(() => page.value === 'chat'), forDevelopers, ask,
   openSettings: provider => openSettings('assistant', provider),
@@ -37,6 +39,7 @@ provideAround({
     page.value = 'design';
     void useBoard().draftUpdate();
   },
+  review: () => openChange(),
   showLog: (id) => { logEntry.value = { id }; },
 });
 /** The dock asked for the settings. */

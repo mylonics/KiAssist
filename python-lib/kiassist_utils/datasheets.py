@@ -18,6 +18,7 @@ import functools
 import hashlib
 import http.client
 import ipaddress
+import itertools
 import json
 import logging
 import os
@@ -43,6 +44,7 @@ from .config_store import kiassist_home, project_store
 from .datasheet_sites import address_of, is_known, site_of
 from .kicad.circuit import Part, read_circuit
 from .kicad.design import find_design
+from .kicad.pictures import Picture
 from .kicad.session import KiCadError
 from .kicad.values import parse_value
 from .proc_utils import child_popen_kwargs
@@ -742,13 +744,44 @@ def _without_text(pages: Sequence[Dict[str, Any]]) -> List[str]:
 
 def page_picture(datasheet: Datasheet, page: int, dpi: int = 150) -> bytes:
     """Draw a page as a PNG, for drawings and graphs."""
-    [number] = _numbers(page, datasheet.pages)
+    return _drawn(datasheet.file, datasheet.file.stat().st_mtime_ns, _numbers(page, datasheet.pages)[0], dpi)[0]
+
+
+@functools.lru_cache(maxsize=8)
+def _drawn(path: Path, _changed: int, number: int, dpi: int) -> Tuple[bytes, Dict[str, Any]]:
+    """Return the picture of a page, and where its lines are."""
     with tempfile.TemporaryDirectory(prefix="kiassist-pdf-", ignore_cleanup_errors=True) as folder:
-        target = Path(folder) / "page.png"
-        code = _run_reader("picture", datasheet.file, target, str(number), str(max(50, min(dpi, 300))))
+        target, places = Path(folder) / "page.png", Path(folder) / "places.json"
+        code = _run_reader("picture", path, target, str(number), str(max(50, min(dpi, 300))), str(places))
         if code != 0:
-            raise KiCadError(f"Page {number} of {datasheet.file.name} could not be drawn.")
-        return target.read_bytes()
+            raise KiCadError(f"Page {number} of {path.name} could not be drawn.")
+        return target.read_bytes(), json.loads(places.read_text(encoding="utf-8"))
+
+
+def kept(id: str, project: str | os.PathLike | None = None) -> Datasheet:
+    """Return a datasheet that was read before, for the project or for none."""
+    for folder in dict.fromkeys((_project_folder(project), None)):
+        if found := _Library(folder).with_id(id):
+            return found
+    raise KiCadError("This datasheet is not on this computer any more. Ask the assistant to read it again.")
+
+
+def page_view(datasheet: Datasheet, page: int, question: str = "") -> Picture:
+    """Draw a page for the user, with what *question* found on it marked."""
+    [number] = _numbers(page, datasheet.pages)
+    png, places = _drawn(datasheet.file, datasheet.file.stat().st_mtime_ns, number, 200)
+    marks: List[Tuple[str, float, float, float, float]] = []
+    for at, first, last, _ in _sections(datasheet, question) if question else ():
+        if at != number:
+            continue
+        # One mark for each block of lines.
+        for there, lines in itertools.groupby(places["lines"][first:last], key=bool):
+            if there:
+                left, top, width, height = zip(*lines)
+                right, bottom = max(map(sum, zip(left, width))), max(map(sum, zip(top, height)))
+                marks.append(("read", min(left), min(top), right - min(left), bottom - min(top)))
+    size = places["width"], places["height"]
+    return Picture(f"Page {number}", png, *size, (0, 0, *size), tuple(marks))
 
 
 # ------------------------------------------------------------- searching
@@ -970,31 +1003,37 @@ def _section(passage: _Passage, wanted: Sequence[_Wanted], length: int) -> Tuple
     return passage.first, passage.last, title
 
 
-def search(datasheet: Datasheet, query: str, limit: int = 5) -> Dict[str, Any]:
-    """Return the passages that fit *query* best, with their pages.
-
-    A passage from a table comes with the heading of the table, since a number
-    means nothing without its column.
-    """
+def _sections(datasheet: Datasheet, query: str, limit: int = 5) -> List[Tuple[int, int, int, str]]:
+    """Return the passages that fit *query* best: the page, the first line, the one after the last, and the title."""
     wanted = _parse_query(query)
     if not wanted:
         raise KiCadError("Say what to look for, for example \"absolute maximum supply voltage\".")
     pages, passages = _content(datasheet)["pages"], _passages(datasheet)
     rare = {one: 1.0 + 3.0 / (1.0 + sum(one.in_words(passage.text) for passage in passages) / 5) for one in wanted}
     ranked = sorted(((_score(passage, wanted, rare), -n) for n, passage in enumerate(passages)), reverse=True)
-    found: List[Dict[str, Any]] = []
-    taken: List[Tuple[int, int, int]] = []
+    found: List[Tuple[int, int, int, str]] = []
     for score, position in ranked:
         passage = passages[-position]
         if len(found) == max(1, min(limit, 10)) or score < 0.35 * ranked[0][0] or score <= 0:
             break
-        if any(page == passage.page and first < passage.last and passage.first < last for page, first, last in taken):
+        if any(page == passage.page and first < passage.last and passage.first < last for page, first, last, _ in found):
             continue
-        lines = pages[passage.page - 1]["text"].split("\n")
-        first, last, title = _section(passage, wanted, len(lines))
-        taken.append((passage.page, first, last))
-        section = {"section": title} if title else {}
-        found.append({"page": passage.page, **section, "text": _shown(lines, first, last)})
+        length = pages[passage.page - 1]["text"].count("\n") + 1
+        found.append((passage.page, *_section(passage, wanted, length)))
+    return found
+
+
+def search(datasheet: Datasheet, query: str, limit: int = 5) -> Dict[str, Any]:
+    """Return the passages that fit *query* best, with their pages.
+
+    A passage from a table comes with the heading of the table, since a number
+    means nothing without its column.
+    """
+    pages = _content(datasheet)["pages"]
+    found = [
+        {"page": page, **({"section": title} if title else {}), "text": _shown(pages[page - 1]["text"].split("\n"), first, last)}
+        for page, first, last, title in _sections(datasheet, query, limit)
+    ]
     answer = _answer(datasheet, query=query, found=found)
     if not found:
         answer["note"] = "None of these words are in the text. Try others, or read the pages that the contents suggest."
