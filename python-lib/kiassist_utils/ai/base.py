@@ -200,6 +200,9 @@ EFFORT_LEVELS: Tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
 class AIProviderError(Exception):
     """A provider request failed; the message is written for the user."""
 
+    #: When the limit that was reached is over, in seconds since 1970.
+    resets_at: Optional[float] = None
+
 
 def key_was_rejected(error: Optional[BaseException]) -> bool:
     """Say if a request failed because the provider does not accept the API key."""

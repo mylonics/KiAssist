@@ -92,7 +92,7 @@ function connect() {
   const address = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/events`;
   const opened = new WebSocket(address);
   socket = opened;
-  opened.onopen = () => opened.send(JSON.stringify({ key, kicad: wantsKiCad }));
+  opened.onopen = () => opened.send(JSON.stringify({ key, kicad: wantsKiCad, looking: document.hasFocus() }));
   opened.onmessage = (message) => {
     retryDelay = 500;
     for (const event of JSON.parse(message.data) as BackendEvent[]) emit(event);
@@ -110,6 +110,14 @@ document.addEventListener('visibilitychange', () => {
   clearTimeout(retryTimer);
   connect();
 });
+
+/** Tell if the user looks at this page.  If they look at none, the system calls them when they are needed. */
+function tellLooking() {
+  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ looking: document.hasFocus() && !document.hidden }));
+}
+window.addEventListener('focus', tellLooking);
+window.addEventListener('blur', tellLooking);
+document.addEventListener('visibilitychange', tellLooking);
 
 function emit(event: BackendEvent) {
   for (const listener of [...listeners]) listener(event);

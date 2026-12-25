@@ -6,14 +6,19 @@ import { useChat } from '../../composables/useChat';
 import { useProviders } from '../../composables/useProviders';
 import { useWindow } from '../../composables/useWindow';
 import type { KnownNames } from '../../shared/names';
-import { savedPieces } from '../../shared/runs';
+import { savedPieces, workOf } from '../../shared/runs';
 import ChatFailure from './ChatFailure.vue';
 import ChatQuestion from './ChatQuestion.vue';
 import ChatReply from './ChatReply.vue';
-import MessageText from './MessageText.vue';
 import PlanProgress from './PlanProgress.vue';
 
-const props = defineProps<{ message: SessionMessage; names: KnownNames; busy: boolean; /** A later message shows the plan. */ planGoesOn: boolean }>();
+const props = defineProps<{
+  message: SessionMessage; names: KnownNames; busy: boolean;
+  /** A later message shows the plan. */
+  planGoesOn: boolean;
+  /** The button to go on after a limit, if there is something to go on with. */
+  goOn?: string;
+}>();
 const emit = defineEmits<{ sent: [text: string] }>();
 
 const chat = useChat();
@@ -21,6 +26,8 @@ const { modelName } = useProviders();
 const { forDevelopers, logEntry } = useWindow();
 
 const meta = computed(() => props.message.meta ?? {});
+const pieces = computed(() => savedPieces(props.message));
+const work = computed(() => workOf(pieces.value, meta.value.worked_ms));
 const error = computed(() => meta.value.error ?? meta.value.error_card?.body);
 const about = computed(() => {
   const { provider, model } = meta.value;
@@ -45,11 +52,11 @@ async function copy() {
     </span>
   </ChatQuestion>
   <div v-else class="reply entry">
-    <details v-if="meta.thinking?.trim()" class="more thoughts"><summary>Thoughts</summary><MessageText :text="meta.thinking" /></details>
-    <ChatReply :pieces="savedPieces(message)" :names="names" />
+    <ChatReply :pieces="pieces" :names="names" :thoughts="meta.thinking" :work="work" :unfolded="chat.unfolded === message.id" />
     <PlanProgress v-if="meta.plan && !planGoesOn" :plan="meta.plan" />
-    <ChatFailure v-if="error" :error="error" :provider="meta.provider">
-      <button type="button" class="primary" :disabled="busy" @click="chat.again(message)">Try again</button>
+    <ChatFailure v-if="error" :error="error" :provider="meta.provider" :resets-at="meta.resets_at">
+      <button v-if="goOn" type="button" class="primary" :disabled="busy" @click="chat.goOn(message)">{{ goOn }}</button>
+      <button type="button" :class="{ primary: !meta.resets_at }" :disabled="busy" @click="chat.again(message)">Try again</button>
     </ChatFailure>
     <p v-if="meta.cancelled" class="quiet">You stopped this reply.</p>
     <p v-if="!message.ui_only" class="quiet tools">

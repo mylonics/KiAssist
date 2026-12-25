@@ -9,6 +9,7 @@ import LibrariesPage from './components/LibrariesPage.vue';
 import PartsPage from './components/parts/PartsPage.vue';
 import SettingsPage from './components/settings/SettingsPage.vue';
 import StartPage from './components/StartPage.vue';
+import SwitchProject from './components/SwitchProject.vue';
 import { moveOldSettings } from './composables/oldSettings';
 import { waitForApi } from './composables/useApi';
 import { useChat } from './composables/useChat';
@@ -23,7 +24,7 @@ const providers = useProviders();
 
 /** Something was asked from another page while a reply runs, so it waits. */
 const chat = useObserved(useChat());
-const waiting = computed(() => chat.value.queue.filter(draft => draft.apart).length);
+const waiting = computed(() => chat.value.asked);
 const said = ref(false);
 let timer: ReturnType<typeof setTimeout> | undefined;
 watch(waiting, (now, before) => {
@@ -58,6 +59,7 @@ watch(page, (_now, before) => { if (before === 'start') localStorage.setItem(STA
       <StartPage v-else-if="page === 'start'" />
     </main>
     <DeveloperLog v-if="forDevelopers" />
+    <SwitchProject />
     <p v-if="said && page !== 'chat'" class="said" role="status">
       The assistant does this after the running reply.
       <button type="button" class="link" @click="page = 'chat'">Go to the chat</button>

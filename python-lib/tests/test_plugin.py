@@ -87,6 +87,9 @@ def test_other_agents_have_to_name_the_changes(ask):
     place = tools["kicad_place"]
     assert set(place.inputSchema["required"]) == {"draft_id", "changes"}
     assert place.annotations.readOnlyHint is False
+    # Claude Code asks before these in every mode, also when it otherwise does not.
+    always = {name for name, tool in tools.items() if (tool.meta or {}).get("anthropic/requiresUserInteraction") is True}
+    assert always == {"kicad_place", "symbol_lib_delete_symbol", "footprint_remove_pad", "project_create", "router_install"}
     assert answer["status"] == "error" and "no draft" in answer["message"]
 
 

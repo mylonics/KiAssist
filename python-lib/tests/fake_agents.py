@@ -120,6 +120,9 @@ class Claude:
         asked = text.splitlines()[-1]
         if asked == "limit" or STATE == "signed out":
             why = "Not logged in · Please run /login" if STATE else "You've hit your limit · resets 3pm"
+            if not STATE:
+                send({"type": "rate_limit_event", "rate_limit_info": {
+                    "status": "rejected", "resetsAt": 2_000_000_000, "rateLimitType": "five_hour"}})
             send({"type": "result", "subtype": "success", "is_error": True, "result": why})
             return
         self.begin()
@@ -208,6 +211,9 @@ class Codex:
     def reply(self, text):
         asked = text.splitlines()[-1]
         if asked == "limit":
+            self.tell("account/rateLimits/updated", rateLimits={
+                "primary": {"usedPercent": 100, "resetsAt": 2_000_000_000, "windowDurationMins": 300},
+                "secondary": {"usedPercent": 40, "resetsAt": 2_000_500_000, "windowDurationMins": 10080}})
             error = {"message": "Resets at 3pm.", "codexErrorInfo": "usageLimitExceeded"}
             self.tell("error", error=error, willRetry=False)
             self.tell("turn/completed", turn={"status": "failed", "error": error})

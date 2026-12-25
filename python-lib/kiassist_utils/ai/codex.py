@@ -194,6 +194,7 @@ class CodexSession(AgentSession):
         speaking = ""
         thought = False
         error: Dict[str, Any] = {}
+        limits: Dict[str, Any] = {}
         while True:
             try:
                 message = self._read(_QUIET_SECONDS if calls else None)
@@ -230,12 +231,16 @@ class CodexSession(AgentSession):
                 tokens = params.get("tokenUsage") or {}
                 self.context_window = tokens.get("modelContextWindow") or self.context_window
                 usage = _usage(tokens.get("last") or {})
+            elif method == "account/rateLimits/updated":
+                limits.update({name: value for name, value in (params.get("rateLimits") or {}).items() if value})
             elif method == "error":
                 error = params.get("error") or {}
             elif method == "turn/completed":
                 turn = params.get("turn") or {}
                 if turn.get("status") != "completed":
-                    raise self._failure(turn.get("error") or error)
+                    problem = self._failure(turn.get("error") or error)
+                    problem.resets_at = _resets_at(limits)
+                    raise problem
                 yield AIChunk(is_final=True, usage=usage, stop_reason="end_turn")
                 return
 
@@ -253,6 +258,15 @@ class CodexSession(AgentSession):
 
     def _explain_end(self, errors: str) -> AIProviderError:
         return AIProviderError(f"Codex stopped unexpectedly. {errors}".strip())
+
+
+def _resets_at(limits: Dict[str, Any]) -> Optional[float]:
+    """Return when all the limits that are used up are over."""
+    windows = [limits.get(name) for name in ("primary", "secondary")]
+    return max((
+        window["resetsAt"] for window in windows
+        if isinstance(window, dict) and (window.get("usedPercent") or 0) >= 100 and window.get("resetsAt")
+    ), default=None)
 
 
 def _tool_call(params: Dict[str, Any]) -> AIToolCall:

@@ -23,6 +23,9 @@ class ConfigKeys:
     # Steps a reply may take before it asks whether to go on
     STEP_LIMIT = "chat_step_limit"
 
+    # Whether the system tells the user when the assistant needs them; unset = yes
+    CALL_BACK = "call_back"
+
     # New parts: into the "project" or the "library" of the user, which is
     # given by its names in KiCad or its paths
     NEW_PARTS_GO = "new_parts_go"

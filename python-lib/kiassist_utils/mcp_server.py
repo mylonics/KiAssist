@@ -77,7 +77,7 @@ from .kicad_parser.pcb import PCBBoard, PCBFootprint
 from .kicad_parser.symbol_lib import NEW_LIBRARY_FORMAT, Pin, SymbolDef, SymbolLibrary
 from .context.design_text import board_nets, board_parts
 from .context.memory import ProjectMemory
-from .tool_policy import annotations
+from .tool_policy import annotations, metadata
 from .web_search import WebSearchError
 from .web_search import web_search as _duckduckgo
 
@@ -103,7 +103,7 @@ def _tool(function: Any) -> Any:
     Fails at import when the tool has no rule in :mod:`.tool_policy`.
     """
     hints = ToolAnnotations(**annotations(function.__name__))
-    return mcp.tool(annotations=hints)(function)
+    return mcp.tool(annotations=hints, meta=metadata(function.__name__))(function)
 
 
 # ---------------------------------------------------------------------------
@@ -2914,7 +2914,9 @@ def serve_other_agents() -> FastMCP:
     """
     for name in ("web_search", "web_read", "kicad_place", "kicad_picture", "datasheet_read"):
         mcp.remove_tool(name)
-    mcp.add_tool(_place_as_shown, name="kicad_place", annotations=ToolAnnotations(**annotations("kicad_place")))
+    mcp.add_tool(
+        _place_as_shown, name="kicad_place", annotations=ToolAnnotations(**annotations("kicad_place")), meta=metadata("kicad_place"),
+    )
     for tool in (kicad_picture, datasheet_read):
         mcp.add_tool(_with_pictures(tool), annotations=ToolAnnotations(**annotations(tool.__name__)), structured_output=False)
     return mcp

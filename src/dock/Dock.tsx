@@ -11,36 +11,36 @@ import { Approval } from './Changes';
 import { Chats } from './Chats';
 import { Check } from './Check';
 import { Composer, Waiting } from './Composer';
-import { Entry, Question, Reply, Thoughts, Working } from './Message';
+import { Entry, Question, Reply, Working } from './Message';
 import { PartActions, Parts } from './Parts';
-import { nameOf, useDock } from './store';
+import { dock, nameOf, useDock } from './store';
 
 /** Follow the end of the chat, unless the user scrolled up.  Other views start at the top. */
 function useFollow(change: unknown, isChat: boolean) {
   const area = useRef<HTMLDivElement>(null);
-  const follow = useRef(true);
+  const follow = useRef(isChat);
   const before = useRef(0);
+  const toEnd = () => { if (follow.current && !dock.reading) area.current?.scrollTo({ top: area.current.scrollHeight }); };
   const onScroll = () => {
     const { scrollTop, scrollHeight, clientHeight } = area.current!;
     const atEnd = scrollHeight - scrollTop - clientHeight < 60;
     // Further from the end without moving up: the chat got longer, the user did not scroll.
-    if (isChat && (atEnd || scrollTop < before.current)) follow.current = atEnd;
+    if (isChat && (atEnd || scrollTop < before.current)) dock.reading = !atEnd;
     before.current = scrollTop;
   };
   useLayoutEffect(() => {
     follow.current = isChat;
+    dock.reading = false;
     area.current?.scrollTo({ top: isChat ? area.current.scrollHeight : 0 });
   }, [isChat]);
-  useLayoutEffect(() => {
-    if (follow.current) area.current?.scrollTo({ top: area.current.scrollHeight });
-  }, [change]);
+  useLayoutEffect(toEnd, [change]);
   useEffect(() => {
     // Pictures arrive later and make the chat longer, and what is above the input takes room from it.
-    const sizes = new ResizeObserver(() => { if (follow.current) area.current?.scrollTo({ top: area.current.scrollHeight }); });
+    const sizes = new ResizeObserver(toEnd);
     if (area.current?.firstElementChild) [area.current, area.current.firstElementChild].forEach(element => sizes.observe(element));
     return () => sizes.disconnect();
   }, []);
-  return { area, onScroll, jump: () => { follow.current = true; } };
+  return { area, onScroll, jump: () => { dock.reading = false; } };
 }
 
 const VIEWS = [['chat', 'Chat'], ['parts', 'Parts'], ['board', 'Board'], ['check', 'Check']] as const;
@@ -106,7 +106,7 @@ function Notice() {
       </p>
     );
   }
-  const waiting = dock.queue.filter(draft => draft.apart).length;
+  const waiting = dock.asked;
   if (waiting > 0 && dock.view !== 'chat') {
     return (
       <p className="notice" role="status">
@@ -146,11 +146,12 @@ function Chat() {
   // A plan that goes on is shown once, where it is now.
   const plans = [...history.map(message => message.meta?.plan?.title), run?.plan?.title];
   return (
-    <div className="chat" onClick={dock.followName}>
+    <div className="chat" onClickCapture={dock.clicked}>
       {!history.length && !run && dock.connected && <Empty />}
       {history.map((message, index) => (
         <Entry
           key={message.id ?? index} message={message} onEdit={dock.busy ? undefined : edit}
+          unfolded={dock.unfolded === message.id} goOn={index === history.length - 1 && !run ? dock.goOnLabel(message) : ''}
           planGoesOn={plans.lastIndexOf(message.meta?.plan?.title) > index}
         />
       ))}
@@ -158,8 +159,7 @@ function Chat() {
         <>
           <Question text={run.user_text} selection={run.selection} images={run.images} />
           <div className="reply">
-            <Thoughts text={run.thinking} />
-            <Reply pieces={piecesOf(run.parts, run.tool_history)} since={dock.activitySince} />
+            <Reply pieces={piecesOf(run.parts, run.tool_history)} thoughts={run.thinking} since={dock.activitySince} />
             {dock.thinking && <p className="quiet"><Working label={run.activity ?? (run.parts.length ? 'Working' : 'Thinking')} since={dock.activitySince || Date.now()} /></p>}
             {run.approval && <Approval run={run} />}
             {run.question && <Asking key={run.question.id} question={run.question} />}

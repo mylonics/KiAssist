@@ -109,7 +109,8 @@ class TestCorrections:
         stream = api.start_stream_message("explain")["stream_id"]
         api.correct_stream("in short")
         api.cancel_stream(stream)
-        assert _wait_done(api, stream)["corrections"][0]["text"] == "in short"
+        _wait_done(api, stream)
+        assert [entry["text"] for entry in api.window_state()["waiting"]] == ["in short"]
 
     def test_too_late_for_a_finished_reply(self, api, monkeypatch, ran):  # noqa: F811
         assert api.correct_stream("hello")["code"] == "finished"

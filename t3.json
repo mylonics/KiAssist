@@ -1,0 +1,28 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "iconPath": "public/kiassist.svg",
+  "scripts": [
+    {
+      "name": "Set up",
+      "command": "bash setup_env.sh",
+      "icon": "configure",
+      "runOnWorktreeCreate": true
+    },
+    {
+      "name": "Start KiAssist",
+      "command": "./start.sh",
+      "icon": "play",
+      "stopOnSettle": true
+    },
+    {
+      "name": "Tests",
+      "command": "cd python-lib && ../venv/bin/python -m pytest -q",
+      "icon": "test"
+    },
+    {
+      "name": "Check types",
+      "command": "npm run typecheck",
+      "icon": "lint"
+    }
+  ]
+}

@@ -45,8 +45,16 @@ async function saveSteps(event: Event) {
   if (result.success) await loadSteps();
 }
 
+/** If the system tells the user when the assistant needs them. */
+const callsBack = ref(false);
+async function saveCallBack(event: Event) {
+  callsBack.value = (event.target as HTMLInputElement).checked;
+  await backend.set_call_back(callsBack.value).catch(() => null);
+}
+
 onMounted(() => {
   void loadSteps();
+  void backend.get_call_back().then(result => { callsBack.value = result.on; }).catch(() => null);
   if (!providersLoaded.value) void loadProviders();
 });
 </script>
@@ -89,6 +97,13 @@ onMounted(() => {
       <p v-if="stepsProblem" class="problem" role="alert">{{ stepsProblem }}</p>
       <p class="quiet">After so many steps in one reply the assistant asks if it should go on. Each step uses tokens.</p>
     </dd>
+    <dt>Calls you</dt>
+    <dd>
+      <label class="option">
+        <input type="checkbox" :checked="callsBack" @change="saveCallBack">
+        When it needs an answer or has finished something long, and you look at something else
+      </label>
+    </dd>
   </dl>
 
   <h3>Ways to have an assistant</h3>
@@ -117,6 +132,9 @@ dt {
 }
 dd p {
   margin-top: 4px;
+}
+dd > .option {
+  padding-top: 5px;
 }
 dd .row {
   flex-wrap: wrap;

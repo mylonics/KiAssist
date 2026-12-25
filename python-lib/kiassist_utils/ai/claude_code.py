@@ -224,15 +224,20 @@ class ClaudeCodeSession(AgentSession):
         names: Dict[str, str] = {}
         inputs: Dict[str, str] = {}
         current = ""
+        resets_at: Optional[float] = None
         while True:
             message = self._read()
             kind = message.get("type")
+            # The event comes once.  After that, each reply that is refused says it again.
+            if limit := message.get("rate_limit_info") or (message.get("api_error_params") or {}).get("rate_limit_info"):
+                resets_at = limit.get("resetsAt") if limit.get("status") == "rejected" else None
             if kind == "control_request":
                 self._serve(message)
             elif kind == "result":
                 self._learn_limits(message, model)
                 text = str(message.get("result") or "")
                 if problem := _failure(message):
+                    problem.resets_at = resets_at
                     raise problem
                 if text and not said_something:
                     yield AIChunk(text=text)
