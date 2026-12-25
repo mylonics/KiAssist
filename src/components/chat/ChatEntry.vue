@@ -2,11 +2,12 @@
 /** A message of the saved chat. */
 import { computed, ref } from 'vue';
 import type { SessionMessage } from '../../types/backend';
+import { useAround } from '../../composables/useAround';
 import { useChat } from '../../composables/useChat';
 import { useProviders } from '../../composables/useProviders';
-import { useWindow } from '../../composables/useWindow';
 import type { KnownNames } from '../../shared/names';
 import { savedPieces, workOf } from '../../shared/runs';
+import type { Reading } from '../../shared/sheets';
 import ChatFailure from './ChatFailure.vue';
 import ChatQuestion from './ChatQuestion.vue';
 import ChatReply from './ChatReply.vue';
@@ -14,6 +15,8 @@ import PlanProgress from './PlanProgress.vue';
 
 const props = defineProps<{
   message: SessionMessage; names: KnownNames; busy: boolean;
+  /** The datasheets that were read in the chat. */
+  readings: Reading[];
   /** A later message shows the plan. */
   planGoesOn: boolean;
   /** The button to go on after a limit, if there is something to go on with. */
@@ -23,7 +26,7 @@ const emit = defineEmits<{ sent: [text: string] }>();
 
 const chat = useChat();
 const { modelName } = useProviders();
-const { forDevelopers, logEntry } = useWindow();
+const { forDevelopers, showLog } = useAround();
 
 const meta = computed(() => props.message.meta ?? {});
 const pieces = computed(() => savedPieces(props.message));
@@ -52,7 +55,7 @@ async function copy() {
     </span>
   </ChatQuestion>
   <div v-else class="reply entry">
-    <ChatReply :pieces="pieces" :names="names" :thoughts="meta.thinking" :work="work" :unfolded="chat.unfolded === message.id" />
+    <ChatReply :pieces="pieces" :names="names" :readings="readings" :thoughts="meta.thinking" :work="work" :unfolded="chat.unfolded === message.id" />
     <PlanProgress v-if="meta.plan && !planGoesOn" :plan="meta.plan" />
     <ChatFailure v-if="error" :error="error" :provider="meta.provider" :resets-at="meta.resets_at">
       <button v-if="goOn" type="button" class="primary" :disabled="busy" @click="chat.goOn(message)">{{ goOn }}</button>
@@ -62,7 +65,7 @@ async function copy() {
     <p v-if="!message.ui_only" class="quiet tools">
       <button v-if="message.content" type="button" class="link" @click="copy">{{ copied ? 'Copied' : 'Copy' }}</button>
       <button v-if="!error" type="button" class="link" :disabled="busy" @click="chat.again(message)">Ask again</button>
-      <button v-if="forDevelopers && meta.log_id" type="button" class="link" @click="logEntry = { id: meta.log_id }">Log</button>
+      <button v-if="showLog && forDevelopers && meta.log_id" type="button" class="link" @click="showLog(meta.log_id)">Log</button>
       <span>{{ about }}</span>
     </p>
   </div>

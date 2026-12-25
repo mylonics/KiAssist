@@ -3,7 +3,7 @@
 import { computed, ref, watch } from 'vue';
 import type { DraftPicture, DraftSummary } from '../../types/backend';
 import { backend } from '../../shared/backend';
-import { checkResult, isIssue } from '../../shared/drafts';
+import DraftDetails from './DraftDetails.vue';
 import MarkedPicture from './MarkedPicture.vue';
 
 const props = defineProps<{ draft: DraftSummary }>();
@@ -38,29 +38,7 @@ const picture = computed<DraftPicture | undefined>(() => pictures.value?.[curren
 
   <ul class="changes"><li v-for="(change, index) in draft.changes" :key="index">{{ change }}</li></ul>
   <p v-if="draft.left_out.length" class="quiet">Left out: {{ draft.left_out.join('; ') }}</p>
-  <p v-for="warning in draft.warnings" :key="warning" class="warning">{{ warning }}</p>
-  <details v-if="draft.about?.length" class="more" open>
-    <summary>Good to know</summary>
-    <ul><li v-for="line in draft.about" :key="line">{{ line }}</li></ul>
-  </details>
-  <details v-if="draft.hard_to_read?.length" class="more">
-    <summary>Hard to read</summary>
-    <ul><li v-for="line in draft.hard_to_read" :key="line">{{ line }}</li></ul>
-  </details>
-  <details v-if="draft.new_issues.length" class="more" open>
-    <summary>What {{ draft.check }} finds</summary>
-    <ul>
-      <li v-for="(issue, index) in draft.new_issues" :key="index">
-        <template v-if="isIssue(issue)"><b>{{ issue.severity }}</b> {{ issue.message }}{{ issue.items.length ? `: ${issue.items.join(', ')}` : '' }}</template>
-        <template v-else>{{ issue }}</template>
-      </li>
-    </ul>
-  </details>
-  <p v-else class="quiet">{{ checkResult(draft) }}</p>
-  <details v-if="draft.nets.length" class="more">
-    <summary>Nets that change{{ draft.only_nets?.length ? `: only ${draft.only_nets.join(', ')}` : '' }}</summary>
-    <ul><li v-for="net in draft.nets" :key="net">{{ net }}</li></ul>
-  </details>
+  <DraftDetails :draft="draft" />
 </template>
 
 <style scoped>

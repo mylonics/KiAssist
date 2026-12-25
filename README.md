@@ -7,6 +7,7 @@ AI assistance for KiCad: a desktop app that chats about your project, reads and 
 - **Changes you see first.** Every edit is worked out on a copy and checked with ERC or DRC. You see a picture and the list of changes before it goes into your design, where one Undo takes it back. You can comment on the picture, leave parts of a change out, or say what should be different.
 - **What is drawn already stays.** The assistant can swap two lines, put a resistor into one, exchange a regulator for another type, rename a net, or move a circuit to its own sheet. Everything else keeps its place, its reference and its connections, on the board too.
 - **Checks with evidence.** Electrical rules, your own requirements and, if you like, a model that compares the design with the datasheets. Each finding says how it is known, and what nobody looked at is listed too.
+- **What it talks about stands beside the chat.** A change with its picture, the page of a datasheet that an answer names, with what was read there marked, and the curves of a simulation.
 - **From the schematic to a routed board.** Hierarchical sheets, an outline that fits your enclosure, net classes and design rules, capacitors placed next to the pin they serve, track widths and impedances worked out from your stackup, a score for the placement, and automatic routing with [KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools), which KiAssist downloads when you first need it and agree.
 - **Compared with the real thing.** A symbol and its footprint with the pin table of the datasheet, the schematic with the pins your firmware uses, and the board with your enclosure on a print in real size.
 - **Up to the first test.** Supplies and pinouts at a glance, a parts list with stock and prices, a check before you order, the files for the board maker with part rotations as JLCPCB counts them, a plan for the first measurements, and what changed since an earlier version.
@@ -14,7 +15,7 @@ AI assistance for KiCad: a desktop app that chats about your project, reads and 
 - **Symbols from a datasheet.** When nobody has a symbol of a part, the assistant draws it from the pin table of its datasheet. You look at it on the same page before it is saved.
 - **Beside your schematic and board.** The dock sits in KiCad's Schematic Editor, and a button in the PCB Editor opens it there. It knows what you selected, puts parts on your cursor, says where the board differs from the schematic, and tries another footprint for the selected parts. The same tools also work in Claude Code.
 - **Libraries that work.** KiAssist says what KiCad cannot use in a library, and why. It shows each repair before it makes it, and can take it back.
-- **Desktop app.** The window is Python + [pywebview](https://pywebview.flowrl.com/) + Vue 3, the dock is React, and it runs on Windows, macOS and Linux.
+- **Desktop app.** The window is Python + [pywebview](https://pywebview.flowrl.com/) + Vue 3, and it runs on Windows, macOS and Linux.
 
 ## Install (users)
 
@@ -161,6 +162,7 @@ KiAssist runs GGUF models with the official [llama.cpp](https://github.com/ggml-
 | `~/.kiassist/router/` | KiCadRoutingTools with its own Python, once you installed it |
 | `~/.kiassist/logs/` | `kiassist.log` (rotating) and `llama-server.log` |
 | `~/.kiassist/history.jsonl` | Chats held while no project is selected |
+| `~/.kiassist/simulations/` | The curves of the last 100 simulations |
 | `<project>/.kiassist/` | That project's chat history, datasheets and caches, which git ignores, and your requirements, dismissed findings, parts compared with their datasheet, blocks and skills, which it keeps |
 | `%APPDATA%\KiAssist` or `~/.config/kiassist` | Recent projects, library index cache |
 
@@ -181,9 +183,9 @@ Set `KIASSIST_HOME` to relocate everything under `~/.kiassist` (useful for porta
 ```
 KiAssist/
 ├── src/                       TypeScript frontend
-│   ├── components/            Main window (Vue 3): pages for chat, parts, design, libraries and settings
+│   ├── components/            The chat, the check and the pages of the main window (Vue 3)
 │   ├── composables/           What the pages share: useProviders, useDesign, usePartsPage, …
-│   ├── dock/                  Dock and review window (React)
+│   ├── dock/                  Dock and review window, with the same chat and check
 │   └── shared/                Calls, events, colors, and the work on parts, chat and board for both
 ├── public/agents/             System prompt + skills (copied into dist/)
 ├── python-lib/kiassist_utils/ Python backend
@@ -200,6 +202,7 @@ KiAssist/
 │   ├── loading_api.py, part_api.py  Finding a part, looking at it, saving and placing it
 │   ├── board_api.py, library_api.py  The board beside its schematic; what is wrong in a library
 │   ├── datasheets.py          Finds, keeps and searches datasheets
+│   ├── beside_api.py          What stands beside the chat: pages of datasheets and curves
 │   ├── kicad/                 Drafts, checks and pictures through KiCad 11
 │   ├── importer/              Parts from JLCPCB, EasyEDA, files and datasheets, and the libraries they go into
 │   ├── kicad_parser/          Readers for KiCad files, writers for libraries

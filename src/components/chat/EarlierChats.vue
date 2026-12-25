@@ -3,7 +3,7 @@
 import { onMounted, ref } from 'vue';
 import { useChat } from '../../composables/useChat';
 import { useObserved } from '../../composables/useObserved';
-import { backend } from '../../shared/backend';
+import { backend, place } from '../../shared/backend';
 import { count } from '../../shared/partWork';
 
 const emit = defineEmits<{ open: [] }>();
@@ -32,7 +32,8 @@ async function save(id: string) {
           <span>{{ session.title || 'Chat without a question' }}</span>
           <span class="quiet">{{ day.format(new Date(session.last_at || session.started_at)) }}, {{ count(session.question_count, 'question') }}</span>
         </button>
-        <button type="button" class="link" title="Saves the chat as a text file" @click="save(session.session_id)">Save as text</button>
+        <!-- The dialog for the file belongs to KiAssist's own window. -->
+        <button v-if="!place" type="button" class="link" title="Saves the chat as a text file" @click="save(session.session_id)">Save as text</button>
       </li>
     </ul>
   </div>
@@ -44,11 +45,18 @@ async function save(id: string) {
   gap: 10px;
   max-width: 720px;
   margin-inline: auto;
-  padding: 16px 20px;
+  padding: 12px 10px;
+}
+@container pane (min-width: 560px) {
+  .earlier {
+    padding: 16px 20px;
+  }
+}
+.list {
+  overflow: hidden;
 }
 .list > li {
-  padding: 0 12px 0 0;
-  overflow: hidden;
+  padding: 0;
 }
 .list > li > .chat-of {
   flex: 1;
@@ -56,8 +64,12 @@ async function save(id: string) {
 }
 .list > li > .link {
   width: auto;
+  margin-inline-end: 12px;
   padding: 0;
   border: 0;
+}
+.chat-of:focus-visible {
+  outline-offset: -2px;
 }
 .chat-of[aria-current='true'] {
   font-weight: 600;

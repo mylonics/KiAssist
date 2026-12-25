@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /** The main window: its pages, and the log for developers beside them. */
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import AppRail from './components/AppRail.vue';
 import ChatPage from './components/chat/ChatPage.vue';
 import DesignView from './components/DesignView.vue';
@@ -12,13 +12,38 @@ import StartPage from './components/StartPage.vue';
 import SwitchProject from './components/SwitchProject.vue';
 import { moveOldSettings } from './composables/oldSettings';
 import { waitForApi } from './composables/useApi';
+import { provideAround } from './composables/useAround';
+import { useBeside } from './composables/useBeside';
+import { useBoard } from './composables/useBoard';
 import { useChat } from './composables/useChat';
+import { useDesign } from './composables/useDesign';
 import { useKiCadSetup } from './composables/useKiCadSetup';
 import { useObserved } from './composables/useObserved';
+import { partsPage } from './composables/usePartsPage';
 import { useProviders } from './composables/useProviders';
 import { useWindow } from './composables/useWindow';
+import { onEvent } from './shared/backend';
 
-const { page, forDevelopers } = useWindow();
+const { page, forDevelopers, logEntry, ask, openSettings } = useWindow();
+const { tab } = useDesign();
+const { openChange } = useBeside();
+provideAround({
+  chatShown: computed(() => page.value === 'chat'), forDevelopers, ask,
+  openSettings: provider => openSettings('assistant', provider),
+  showDrawn(name) {
+    page.value = 'parts';
+    void partsPage.openDrawn(name);
+  },
+  draftBoard() {
+    tab.value = 'board';
+    page.value = 'design';
+    void useBoard().draftUpdate();
+  },
+  review: () => openChange(),
+  showLog: (id) => { logEntry.value = { id }; },
+});
+/** The dock asked for the settings. */
+onBeforeUnmount(onEvent((event) => { if (event.type === 'settings') openSettings('assistant', event.provider); }));
 const setup = useKiCadSetup();
 const providers = useProviders();
 

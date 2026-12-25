@@ -2,6 +2,7 @@
 /** A change that was put into the design, with a way to take it back. */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import type { DraftSummary } from '../../types/backend';
+import { useBeside } from '../../composables/useBeside';
 import { useChat } from '../../composables/useChat';
 import { backend, onEvent } from '../../shared/backend';
 import { headline } from '../../shared/drafts';
@@ -10,6 +11,7 @@ import DraftPreview from './DraftPreview.vue';
 const props = defineProps<{ draftId: string }>();
 
 const chat = useChat();
+const { possible, openChange } = useBeside();
 const draft = ref<DraftSummary | null>(null);
 const open = ref(false);
 const busy = ref(false);
@@ -37,6 +39,7 @@ async function undo() {
     <div class="row">
       <i :class="['dot', { off: undone }]" aria-hidden="true" />
       <button type="button" class="title" :aria-expanded="open" @click="open = !open">{{ headline(draft) }}</button>
+      <button v-if="open && possible" type="button" @click="openChange(draftId)">Enlarge</button>
       <button v-if="!undone" type="button" :disabled="busy" @click="undo">Undo</button>
     </div>
     <DraftPreview v-if="open" :draft="draft" />

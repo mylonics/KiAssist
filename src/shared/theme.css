@@ -225,3 +225,136 @@ legend {
 .copper {
   background: #001023;
 }
+
+/* What pages are built from. */
+select {
+  padding: 5px 8px;
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+/* How bad a finding is, in a word. */
+.severity {
+  flex: none;
+  width: 56px;
+  font-weight: 600;
+}
+
+.severity.error {
+  color: var(--bad);
+}
+
+.severity.warning {
+  padding: 0;
+  border: 0;
+  color: var(--warn);
+}
+
+.severity.note {
+  color: var(--muted);
+}
+
+.lines li {
+  padding: 2px 0;
+  overflow-wrap: anywhere;
+}
+
+summary {
+  cursor: pointer;
+}
+
+details > summary + * {
+  margin-top: 6px;
+}
+
+.good {
+  color: var(--good);
+}
+
+.bad {
+  color: var(--bad);
+}
+
+.warn {
+  color: var(--warn);
+}
+
+/* The text beside a button wraps, not the button. */
+.row > button:not(.link) {
+  flex: none;
+}
+
+.push {
+  margin-inline-start: auto;
+}
+
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+
+.field.short {
+  flex: none;
+  width: 80px;
+}
+
+.dot.err {
+  background: var(--bad);
+}
+
+.dot.warning {
+  padding: 0;
+  border: 0;
+  background: var(--warn);
+}
+
+.stack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+/* Lines with a button at the end. */
+.list {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.list > li {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 9px 12px;
+}
+
+.list > li + li {
+  border-top: 1px solid var(--line);
+}
+
+.list > li > button {
+  flex: none;
+}
+
+.list .what {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.list .state {
+  flex: none;
+  width: 108px;
+  font-weight: 600;
+}
+
+/* What is being done, with a way to stop it. */
+.working {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--raised);
+}

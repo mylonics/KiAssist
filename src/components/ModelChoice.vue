@@ -1,11 +1,11 @@
 <script setup lang="ts">
 /** Who answers: every model that can be used right now. */
 import { computed } from 'vue';
+import { useAround } from '../composables/useAround';
 import { useProviders } from '../composables/useProviders';
-import { useWindow } from '../composables/useWindow';
 
 const { providers, selectedProvider, selectedModel, setProvider } = useProviders();
-const { openSettings } = useWindow();
+const { openSettings } = useAround();
 
 const MORE = '…';
 const chosen = computed(() => JSON.stringify([selectedProvider.value, selectedModel.value]));
@@ -18,7 +18,7 @@ function choose(event: Event) {
   const select = event.target as HTMLSelectElement;
   if (select.value === MORE) {
     select.value = chosen.value;
-    openSettings('assistant');
+    openSettings();
   } else void setProvider(...JSON.parse(select.value) as [string, string]);
 }
 </script>

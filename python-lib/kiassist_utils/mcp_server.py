@@ -18,6 +18,7 @@ In-process usage (no network overhead)::
 from __future__ import annotations
 
 import base64
+import contextlib
 import difflib
 import functools
 import json
@@ -37,7 +38,7 @@ from mcp.types import ToolAnnotations
 
 logger = logging.getLogger(__name__)
 
-from . import blocks, datasheets, web_page
+from . import blocks, datasheets, simulations, web_page
 from .exceptions import PathValidationError
 from .kicad import editor as kicad_editor
 from .kicad.bench import plan_of
@@ -2436,12 +2437,19 @@ def simulate_circuit(
     if err := _validate_path(path, allowed_extensions=_DESIGN):
         return _err(err)
     try:
-        return _ok(simulate(
+        found = simulate(
             path, analysis, probes or (), sources=sources, time=time, from_hz=from_hz, to_hz=to_hz,
             leave_out=leave_out or (), ideal_opamps=ideal_opamps or (),
-        ))
+        )
     except KiCadError as exc:
         return _err(str(exc))
+    curves = found.pop("curves")
+    if curves:
+        with contextlib.suppress(OSError):  # the numbers are what was asked for
+            found["simulation"] = simulations.keep({
+                **{name: found[name] for name in ("analysis", "summary", "assumed", "left_out", "uncertain")}, "curves": curves,
+            })
+    return _ok(found)
 
 
 @_tool

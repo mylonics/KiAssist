@@ -1,13 +1,13 @@
 <script setup lang="ts">
 /** A reply that failed: why, and what can be done. */
 import { computed } from 'vue';
-import { useWindow } from '../../composables/useWindow';
+import { useAround } from '../../composables/useAround';
 import { clock } from '../../shared/times';
 import { failureOf } from './failure';
 
 const props = defineProps<{ error: string; provider?: string; /** When the limit that caused it is over. */ resetsAt?: number | null }>();
 
-const { openSettings } = useWindow();
+const { openSettings } = useAround();
 const failure = computed(() => failureOf(props.error, props.provider, Boolean(props.resetsAt)));
 </script>
 
@@ -18,7 +18,7 @@ const failure = computed(() => failureOf(props.error, props.provider, Boolean(pr
     <p v-if="resetsAt">{{ resetsAt * 1000 > Date.now() ? 'It is over at' : 'It was over at' }} {{ clock(resetsAt) }}.</p>
     <div class="row">
       <slot />
-      <button v-if="failure.settings" type="button" @click="openSettings('assistant', failure.settings)">Open the settings</button>
+      <button v-if="failure.settings" type="button" @click="openSettings(failure.settings)">Open the settings</button>
     </div>
   </div>
 </template>

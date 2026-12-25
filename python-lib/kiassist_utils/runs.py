@@ -211,9 +211,15 @@ class Run:
             self._publish("tool", index=index, step=dict(step))
             return index
 
-    def finish_tool(self, index: int, content: str, result: str, is_error: bool, duration_ms: int = 0) -> None:
+    def finish_tool(
+        self, index: int, content: str, result: str, is_error: bool, duration_ms: int = 0,
+        shows: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """End a tool call.  *shows* names what the user can open, see :func:`.tool_texts.shows`."""
         with self._events.lock:
             step = self.tool_history[index]
+            if shows:
+                step["shows"] = shows
             step.update(
                 running=False, duration_ms=duration_ms, is_error=is_error, result=result,
                 content_summary=content if len(content) <= SUMMARY_CHARS else content[:SUMMARY_CHARS] + "\u2026",

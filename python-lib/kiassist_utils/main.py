@@ -25,6 +25,7 @@ from .ai.agents import AGENTS, AgentStatuses, describe_agent
 from .ai.base import (
     EFFORT_LEVELS, AIImage, AIMessage, AIProvider, AIToolCall, AIToolResult, WebAnswer, key_was_rejected,
 )
+from .beside_api import BesideCalls
 from .board_api import BoardCalls
 from .call_guard import CallGuard
 from .cancellation import Cancelled
@@ -401,7 +402,7 @@ async def _iterate_with_cancel(agen: Any, cancel: threading.Event, poll: float =
             await it.aclose()
 
 
-class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
+class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls):
     """The backend.  Windows call its public methods through :mod:`.server`."""
 
     #: Set by :func:`main`.  Without it there is no dock.
@@ -436,8 +437,8 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
         self.secondary_provider_name: str = "gemma4"
         self.secondary_model: str = "gemma4-e2b-q4_k_m"
         self.recent_projects_store = RecentProjectsStore()
-        self._engine = EngineManager()
-        self._local_model_manager = LocalModelManager(engine=self._engine)
+        self._engine = EngineManager(changed=self._providers_changed)
+        self._local_model_manager = LocalModelManager(engine=self._engine, changed=self._providers_changed)
         self._local_model_manager.set_preferred_backend(
             self._get_config().get(self._CFG_LLAMA_BACKEND, "auto")
         )
@@ -450,7 +451,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
         self._fetched_models: Dict[str, List[Dict[str, str]]] = {}
         # Providers that answered that they do not accept the saved key.
         self._rejected_keys: Set[str] = set()
-        self._agents = AgentStatuses(changed=lambda: self.events.publish("providers"))
+        self._agents = AgentStatuses(changed=self._providers_changed)
         self._shutdown_done = False
         self.current_session_id: Optional[str] = None
         self._current_project_path: Optional[str] = None
@@ -618,6 +619,10 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
             self.secondary_provider_name, self.secondary_model,
         )
 
+    def _providers_changed(self) -> None:
+        """Tell every window, as each of them shows who answers and lets the user choose."""
+        self.events.publish("providers")
+
     def _persist_model_selections(self) -> None:
         """Save current provider/model selections to config file."""
         try:
@@ -629,6 +634,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
             })
         except OSError:
             logger.warning("Failed to persist model selections", exc_info=True)
+        self._providers_changed()
 
     # ------------------------------------------------------------------
     # Local model settings
@@ -690,7 +696,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
         before = provider_id in self._rejected_keys
         (self._rejected_keys.discard if error is None else self._rejected_keys.add)(provider_id)
         if before != (error is not None):
-            self.events.publish("providers")
+            self._providers_changed()
 
     def _validate_model_for_provider(
         self, provider_id: str, model: Optional[str]
@@ -1221,6 +1227,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
             self.current_provider = None
         if self.secondary_provider_name == provider:
             self.secondary_provider = None
+        self._providers_changed()
         return {"success": True, "effort": effort or ""}
 
     def get_step_limit(self) -> Dict[str, Any]:
@@ -1695,6 +1702,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
                 self.current_provider = None
             if self.secondary_provider_name == "local":
                 self.secondary_provider = None
+            self._providers_changed()
             result: Dict[str, Any] = {"success": success}
             if warning:
                 result["warning"] = warning
@@ -2091,6 +2099,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
             if target == self.secondary_provider_name:
                 self.secondary_provider = None
 
+            self._providers_changed()
             result: Dict[str, Any] = {"success": success}
             if warning:
                 result["warning"] = warning
@@ -2696,6 +2705,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
             started = time.monotonic()
             loaded: List[str] = []
             images: List[AIImage] = []
+            shows: Optional[Dict[str, Any]] = None
             if tc.id in refused:
                 content, is_error = refused[tc.id], True
             elif run.cancel.is_set():
@@ -2710,7 +2720,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
                     content, is_error = await self._talk_to_user(run, tc)
                     guard.clear()  # the user may have done what was missing
                 else:
-                    content, is_error, images = await self._run_tool(tc, run, ctx_mgr)
+                    content, is_error, images, shows = await self._run_tool(tc, run, ctx_mgr)
                 going.remove(label)
                 run.set_activity(going[0] if going else None)
                 if not run.cancel.is_set():
@@ -2719,7 +2729,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
                 run.placed.append(str(tc.arguments.get("draft_id", "")))
             run.finish_tool(
                 step, content, tool_texts.outcome(tc.name, content, is_error, tc.arguments), is_error,
-                int((time.monotonic() - started) * 1000),
+                int((time.monotonic() - started) * 1000), shows,
             )
             return AIToolResult(tool_call_id=tc.id, content=content, is_error=is_error, tool_names=loaded, images=images)
 
@@ -2789,11 +2799,11 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
         call: AIToolCall,
         run: Run,
         ctx_mgr: Optional["ContextWindowManager"],
-    ) -> tuple[str, bool, List[AIImage]]:
-        """Run one approved call; returns text that fits the context, and pictures."""
+    ) -> tuple[str, bool, List[AIImage], Optional[Dict[str, Any]]]:
+        """Run one approved call; returns text that fits the context, pictures, and what the user can open."""
         if call.name == PAGE_TOOL_NAME:
             if ctx_mgr is None:
-                return "There are no further pages.", True, []
+                return "There are no further pages.", True, [], None
             try:
                 page = ctx_mgr.pager.page(
                     str(call.arguments.get("result_id", "")),
@@ -2801,19 +2811,21 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
                     int(call.arguments.get("offset") or 0),
                 )
             except (TypeError, ValueError) as exc:
-                return f"Invalid page request: {exc}", True, []
-            return json.dumps(page, ensure_ascii=False, default=str), page["status"] == "error", []
+                return f"Invalid page request: {exc}", True, [], None
+            return json.dumps(page, ensure_ascii=False, default=str), page["status"] == "error", [], None
         access = review(call.name, call.arguments).access
         execute = self._execute_mcp_tool
         if call.name == "web_search" and run.search_web is not None:
             execute = functools.partial(self._search_web, run.search_web, run.provider, run.model)
         content, is_error = await self._tool_runner.run(execute, call.name, call.arguments, access, run.cancel)
         images: List[AIImage] = []
+        shows: Optional[Dict[str, Any]] = None
         if not is_error:
             content, images = _pictures_of(call.name, content, run.sees)
+            shows = tool_texts.shows(call.name, content)
         if ctx_mgr is not None:
             content = ctx_mgr.fit_tool_result(content)
-        return content, is_error, images
+        return content, is_error, images, shows
 
     async def _search_web(
         self, search: Callable[[str], Optional[WebAnswer]], provider: str, model: str, name: str, arguments: Dict[str, Any],
@@ -4810,12 +4822,18 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
         webview.create_window(title, page, **options)
         return False
 
-    def open_main_window(self) -> Dict[str, Any]:
-        """Bring the main window to the front."""
+    def open_main_window(self, settings: Optional[str] = None) -> Dict[str, Any]:
+        """Bring the main window to the front.
+
+        Args:
+            settings: Show the settings of the assistant there, and those of this provider unless it is empty.
+        """
         if not webview.windows:
             return {"success": False, "error": "KiAssist's window is not open."}
         webview.windows[0].restore()
         webview.windows[0].show()
+        if settings is not None:
+            self.events.publish("settings", provider=str(settings))
         return {"success": True}
 
     def shutdown(self) -> None:

@@ -49,6 +49,44 @@ export interface StreamToolEntry {
   /** The result in a few words.  Missing in chats of earlier versions. */
   result?: string;
   content_summary: string;
+  /** What can be opened beside the chat. */
+  shows?: ShownSheet | ShownSimulation;
+}
+
+/** Pages of a datasheet that the assistant read. */
+export interface ShownSheet {
+  datasheet: string;
+  title: string;
+  /** The best answer first. */
+  pages: number[];
+  /** How many pages it has. */
+  of: number;
+}
+
+export interface ShownSimulation {
+  simulation: string;
+  title: string;
+}
+
+/** A page of a datasheet, with what was read on it marked. */
+export interface SheetPage {
+  id: string;
+  title: string;
+  /** Where it is in the web, or empty. */
+  address: string;
+  page: number;
+  pages: number;
+  picture: DraftPicture;
+}
+
+export interface Simulation {
+  analysis: 'transient' | 'ac';
+  summary: string[];
+  assumed: string[];
+  left_out: string[];
+  uncertain: string[];
+  /** By net or `I(NET)`: seconds and value, or hertz, dB and degrees. */
+  curves: Record<string, number[][]>;
 }
 
 /** One change the assistant wants to make. */
@@ -102,7 +140,7 @@ export interface DraftSummary {
 }
 
 export interface DraftMark {
-  kind: 'added' | 'changed' | 'removed';
+  kind: 'added' | 'changed' | 'removed' | 'read';
   x: number;
   y: number;
   width: number;
@@ -320,6 +358,7 @@ export type BackendEvent =
   | { type: 'edits_allowed'; session_id: string; allowed: boolean }
   | { type: 'draft'; draft_id: string }
   | { type: 'dock_view'; view: DockView }
+  | { type: 'settings'; provider: string }
   | { type: 'kicad'; documents: KiCadDocument[]; selection: KiCadSelection | null; busy: boolean }
   | { type: 'run_started' | 'run_finished'; run: RunState }
   | { type: 'text' | 'thinking'; stream_id: string; text: string }
@@ -1194,11 +1233,14 @@ export interface BackendApi {
   remove_router: () => Promise<RouterStatus>;
   change_board_button: (wanted: boolean) => Promise<KiCadSetup>;
   open_dock: (view?: DockView) => Promise<ApiResult>;
-  open_main_window: () => Promise<ApiResult>;
+  /** With *settings*, a provider or an empty text, the window shows the settings of the assistant. */
+  open_main_window: (settings?: string) => Promise<ApiResult>;
   get_draft: (draftId: string) => Promise<ApiResult & { draft?: DraftSummary }>;
   get_draft_before: (draftId: string) => Promise<ApiResult & { pictures?: DraftPicture[] }>;
   skip_changes: (streamId: string, approvalId: string, draftId: string, skip: number[]) => Promise<ApiResult>;
   open_review: () => Promise<ApiResult>;
+  get_datasheet_page: (id: string, page: number, question: string) => Promise<ApiResult & Partial<SheetPage>>;
+  get_simulation: (id: string) => Promise<ApiResult & { simulation?: Simulation }>;
   close_review: () => Promise<ApiResult>;
   undo_draft: (draftId: string) => Promise<ApiResult>;
   respond_to_approval: (streamId: string, approvalId: string, decision: ApprovalDecision, reason?: string, comments?: PictureComment[]) => Promise<ApiResult>;
