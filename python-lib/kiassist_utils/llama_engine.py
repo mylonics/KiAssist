@@ -326,7 +326,9 @@ class EngineManager:
     :meth:`get_install_progress`.
     """
 
-    def __init__(self, root: Optional[Path] = None, build: str = LLAMA_CPP_BUILD) -> None:
+    def __init__(self, root: Optional[Path] = None, build: str = LLAMA_CPP_BUILD,
+                 changed: Callable[[], None] = lambda: None) -> None:
+        self._changed = changed  # called when an engine was installed
         default_root = os.environ.get("KIASSIST_ENGINE_DIR") or (kiassist_home() / "llama.cpp")
         self._root = Path(root or default_root)
         self._build = build
@@ -572,6 +574,7 @@ class EngineManager:
                 archive.unlink(missing_ok=True)
             self._set_progress(status="completed")
             logger.info("Installed llama.cpp %s (%s) to %s", self._build, backend, final)
+            self._changed()
         except _Cancelled:
             self._set_progress(status="cancelled")
             for part in downloads.glob("*.part"):

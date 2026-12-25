@@ -210,6 +210,23 @@ class TestSetProvider:
         assert [model["id"] for model in listed["models"]].count(now) == 1
         assert api.set_provider(provider, saved)["model"] == now
 
+    def test_every_window_hears_of_a_choice(self, api):
+        """The dock and the main window both show the model, and either can change it."""
+        heard: List[str] = []
+        api.events.subscribe(lambda event: heard.append(event["type"]), dict)
+        for change in (
+            lambda: api.set_provider("openai", "gpt-6.2-sol"),
+            lambda: api.set_secondary_model("openai", "gpt-6.2-sol"),
+            lambda: api.set_effort("claude", "high"),
+            lambda: api.set_api_key("a-key", "openai"),
+            lambda: api.set_local_base_url("http://localhost:1234/v1"),
+        ):
+            heard.clear()
+            assert change()["success"]
+            assert heard == ["providers"]
+        heard.clear()
+        assert not api.set_provider("foobar", "model-x")["success"] and not heard
+
     def test_set_provider_no_key_returns_warning(self, api):
         result = api.set_provider("openai", "gpt-6.2-sol")
         assert result["success"] is True

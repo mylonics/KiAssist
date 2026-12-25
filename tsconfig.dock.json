@@ -1,9 +1,0 @@
-{
-  "extends": "./tsconfig.json",
-  "compilerOptions": {
-    "jsx": "react-jsx"
-  },
-  "include": ["src/dock/**/*.ts", "src/dock/**/*.tsx", "src/vite-env.d.ts"],
-  "exclude": [],
-  "references": []
-}

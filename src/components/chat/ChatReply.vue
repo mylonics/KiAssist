@@ -1,8 +1,7 @@
 <script setup lang="ts">
 /** Text, steps and their outcomes in the order they came. */
 import { computed, ref } from 'vue';
-import { partsPage } from '../../composables/usePartsPage';
-import { useWindow } from '../../composables/useWindow';
+import { useAround } from '../../composables/useAround';
 import type { KnownNames } from '../../shared/names';
 import type { Piece, Work } from '../../shared/runs';
 import ChatQuestion from './ChatQuestion.vue';
@@ -25,11 +24,7 @@ const folded = computed(() => Boolean(props.work) && !open.value);
 const shown = computed(() => props.pieces.map((piece, key) => ({ piece, key }))
   .filter(({ piece }) => !folded.value || !props.work?.hidden.has(piece)));
 
-const { page } = useWindow();
-function look(name: string) {
-  page.value = 'parts';
-  void partsPage.openDrawn(name);
-}
+const { showDrawn } = useAround();
 </script>
 
 <template>
@@ -45,8 +40,8 @@ function look(name: string) {
     <PlacedDraft v-else-if="piece.type === 'draft'" :draft-id="piece.id" />
     <div v-else-if="piece.type === 'drawn'" class="card placed">
       <div class="row">
-        <span>The symbol of <b>{{ piece.name }}</b> is drawn. It is not saved yet.</span>
-        <button type="button" class="push" @click="look(piece.name)">Look at it</button>
+        <span class="what">The symbol of <b>{{ piece.name }}</b> is drawn. It is not saved yet.</span>
+        <button type="button" @click="showDrawn(piece.name)">Look at it</button>
       </div>
     </div>
   </template>

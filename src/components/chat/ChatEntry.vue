@@ -2,9 +2,9 @@
 /** A message of the saved chat. */
 import { computed, ref } from 'vue';
 import type { SessionMessage } from '../../types/backend';
+import { useAround } from '../../composables/useAround';
 import { useChat } from '../../composables/useChat';
 import { useProviders } from '../../composables/useProviders';
-import { useWindow } from '../../composables/useWindow';
 import type { KnownNames } from '../../shared/names';
 import { savedPieces, workOf } from '../../shared/runs';
 import ChatFailure from './ChatFailure.vue';
@@ -23,7 +23,7 @@ const emit = defineEmits<{ sent: [text: string] }>();
 
 const chat = useChat();
 const { modelName } = useProviders();
-const { forDevelopers, logEntry } = useWindow();
+const { forDevelopers, showLog } = useAround();
 
 const meta = computed(() => props.message.meta ?? {});
 const pieces = computed(() => savedPieces(props.message));
@@ -62,7 +62,7 @@ async function copy() {
     <p v-if="!message.ui_only" class="quiet tools">
       <button v-if="message.content" type="button" class="link" @click="copy">{{ copied ? 'Copied' : 'Copy' }}</button>
       <button v-if="!error" type="button" class="link" :disabled="busy" @click="chat.again(message)">Ask again</button>
-      <button v-if="forDevelopers && meta.log_id" type="button" class="link" @click="logEntry = { id: meta.log_id }">Log</button>
+      <button v-if="showLog && forDevelopers && meta.log_id" type="button" class="link" @click="showLog(meta.log_id)">Log</button>
       <span>{{ about }}</span>
     </p>
   </div>

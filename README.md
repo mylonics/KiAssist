@@ -14,7 +14,7 @@ AI assistance for KiCad: a desktop app that chats about your project, reads and 
 - **Symbols from a datasheet.** When nobody has a symbol of a part, the assistant draws it from the pin table of its datasheet. You look at it on the same page before it is saved.
 - **Beside your schematic and board.** The dock sits in KiCad's Schematic Editor, and a button in the PCB Editor opens it there. It knows what you selected, puts parts on your cursor, says where the board differs from the schematic, and tries another footprint for the selected parts. The same tools also work in Claude Code.
 - **Libraries that work.** KiAssist says what KiCad cannot use in a library, and why. It shows each repair before it makes it, and can take it back.
-- **Desktop app.** The window is Python + [pywebview](https://pywebview.flowrl.com/) + Vue 3, the dock is React, and it runs on Windows, macOS and Linux.
+- **Desktop app.** The window is Python + [pywebview](https://pywebview.flowrl.com/) + Vue 3, and it runs on Windows, macOS and Linux.
 
 ## Install (users)
 
@@ -181,9 +181,9 @@ Set `KIASSIST_HOME` to relocate everything under `~/.kiassist` (useful for porta
 ```
 KiAssist/
 ├── src/                       TypeScript frontend
-│   ├── components/            Main window (Vue 3): pages for chat, parts, design, libraries and settings
+│   ├── components/            The chat, the check and the pages of the main window (Vue 3)
 │   ├── composables/           What the pages share: useProviders, useDesign, usePartsPage, …
-│   ├── dock/                  Dock and review window (React)
+│   ├── dock/                  Dock and review window, with the same chat and check
 │   └── shared/                Calls, events, colors, and the work on parts, chat and board for both
 ├── public/agents/             System prompt + skills (copied into dist/)
 ├── python-lib/kiassist_utils/ Python backend

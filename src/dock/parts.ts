@@ -1,8 +1,11 @@
-/** Finding a part and putting it into the schematic: what the page "Parts" shows. */
+/** Finding a part and putting it into the schematic: what the dock's page "Parts" shows. */
+import { onScopeDispose, watch } from 'vue';
+import { useChat } from '../composables/useChat';
+import { useKiCad } from '../composables/useKiCad';
+import { useObserved } from '../composables/useObserved';
 import { backend, onEvent } from '../shared/backend';
 import { PartWork, plainNumber } from '../shared/partWork';
 import type { FoundPart, PartSearch, SelectedPart } from '../types/backend';
-import { useObservable } from './observable';
 
 class PartsStore extends PartWork {
   /** What the search box holds. */
@@ -90,4 +93,15 @@ class PartsStore extends PartWork {
 
 export const parts = new PartsStore();
 
-export const useParts = () => useObservable(parts);
+/** The parts that are selected in KiCad; `parts.selected` says what the design knows about them. */
+export function useDescribed() {
+  const chat = useObserved(useChat());
+  const { references } = useKiCad();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  watch([() => references.value.join(' '), () => chat.value.project], ([names]) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => void parts.look(names ? names.split(' ') : []), 250);
+  }, { immediate: true });
+  onScopeDispose(() => clearTimeout(timer));
+  return references;
+}

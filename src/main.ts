@@ -1,8 +1,9 @@
 import { createApp } from 'vue';
-import App from './App.vue';
+// First, so that a component can change what they say.
 import './shared/theme.css';
 import './shared/chat.css';
 import './window.css';
+import App from './App.vue';
 
 const app = createApp(App);
 

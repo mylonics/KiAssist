@@ -1,5 +1,4 @@
 import { defineConfig } from "vite";
-import react from "@vitejs/plugin-react";
 import vue from "@vitejs/plugin-vue";
 import { fileURLToPath, URL } from "node:url";
 
@@ -10,8 +9,7 @@ const backend = `127.0.0.1:${process.env.KIASSIST_PORT || 42001}`;
 
 // https://vite.dev/config/
 export default defineConfig({
-  // The app's window is written in Vue; the dock and the review in React.
-  plugins: [vue(), react({ include: /\/src\/dock\/.*\.tsx?$/ })],
+  plugins: [vue()],
   resolve: {
     alias: {
       "@": path("./src"),

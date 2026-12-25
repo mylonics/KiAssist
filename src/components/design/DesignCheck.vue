@@ -1,28 +1,20 @@
 <script setup lang="ts">
 /** The check of the design: what was found, with evidence, and what was not looked at. */
 import { computed } from 'vue';
-import { useBoard } from '../../composables/useBoard';
+import { useAround } from '../../composables/useAround';
 import { useDesign } from '../../composables/useDesign';
 import { useProviders } from '../../composables/useProviders';
-import { useWindow } from '../../composables/useWindow';
 import { ROUTE_REQUEST, SEVERITY, countFindings, groupFindings, inOneLine, leftToDo, mistakesOf, placeOf, type LeftToDo } from '../../shared/findings';
 import DesignFinding from './DesignFinding.vue';
 
 const design = useDesign();
 const { review, outdated } = design;
 const { providerReady } = useProviders();
-const { ask } = useWindow();
+const { ask, draftBoard } = useAround();
 const groups = computed(() => groupFindings(mistakesOf(review.value?.findings ?? [])));
 const left = computed(() => leftToDo(review.value?.findings ?? []));
 
-function start(work: LeftToDo) {
-  if (work.id === 'unrouted') {
-    ask(ROUTE_REQUEST);
-    return;
-  }
-  design.tab.value = 'board';
-  void useBoard().draftUpdate();
-}
+const start = (work: LeftToDo) => (work.id === 'unrouted' ? ask(ROUTE_REQUEST) : draftBoard());
 </script>
 
 <template>
