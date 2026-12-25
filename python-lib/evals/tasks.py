@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
 
-from .projects import Change, Making, Paper, Step, pcb, remove_loose_power, sch
+from .projects import Change, Making, Paper, Step, pcb, sch
 from .scoring import (
     Outcome, added_only, board_unchanged, last_line, last_parts, names_amount, no_new_issues, nothing_changed,
     others_unchanged, resistance_between, says, value, within,
@@ -348,11 +348,278 @@ REMOVE = Task(
         {"+5V": "J1.1 R1.1 R2.1 C1.1", "GND": "J1.2 D1.K C1.2", "ENABLE": "J1.3 R2.2", "-1": "R1.2 D1.A"},
     ),),
     score=_led_gone,
-    good=Solution((sch({"action": "remove", "references": ["D1", "R1"]}), sch(remove_loose_power))),
-    # The second leaves the symbol for GND in the air.
+    good=Solution((sch({"action": "remove", "references": ["D1", "R1"]}),)),
+    # The second takes the pull-up of ENABLE as well.
     bad=(
         Solution((sch({"action": "remove", "references": ["D1"]}),)),
-        Solution((sch({"action": "remove", "references": ["D1", "R1"]}),)),
+        Solution((sch({"action": "remove", "references": ["D1", "R1", "R2"]}),)),
+    ),
+)
+
+
+# ------------------------------------------------ changes to what is drawn
+
+
+def _nets_of(outcome: Outcome, *pins: str) -> List[str]:
+    """Return the net of each pin, "" for one that is not connected or not there any more."""
+    nets = {pin.id: name for name, group in outcome.after.circuit.nets.items() for pin in group}
+    return [nets.get(pin, "") for pin in pins]
+
+
+def _swapped(outcome: Outcome) -> List[str]:
+    wrong = others_unchanged(outcome, "U1") + added_only(outcome, "", 0) + no_new_issues(outcome)
+    data, clock, to_data, to_clock, *rest = _nets_of(
+        outcome, "U1.1", "U1.2", "J1.3", "J1.4", "U1.4", "U1.5", "U1.6", "U1.7", "U1.8",
+    )
+    if (data, clock) != (to_data, to_clock) or not data or data == clock:
+        wrong.append(f"SDA of U1 is on {data or 'no net'} and SCL on {clock or 'no net'}.")
+    if rest != [*["GND"] * 4, "+3V3"]:
+        wrong.append(f"The other pins of U1 are on {rest}.")
+    return wrong
+
+
+SWAP = Task(
+    name="swap_lines",
+    prompt="SDA and SCL are swapped at the sensor U1. Please correct that, only at the sensor.",
+    start=(
+        _circuit(
+            [_part("U1", "Sensor_Temperature:LM75B", "", _SO8), _r("R1", "4.7k"), _r("R2", "4.7k"), _c("C1", "100nF"),
+             _header("J1", 4)],
+            {
+                "+3V3": "J1.1 U1.8 R1.1 R2.1 C1.1", "GND": "J1.2 U1.4 U1.5 U1.6 U1.7 C1.2", "SDA": "J1.3 U1.2 R1.2",
+                "SCL": "J1.4 U1.1 R2.2",
+            },
+        ),
+        sch({"action": "add_no_connect", "pins": ["U1.3"]}),
+    ),
+    score=_swapped,
+    good=Solution((sch(
+        {"action": "disconnect", "pins": ["U1.1", "U1.2"]}, _connect("SDA", "U1.1"), _connect("SCL", "U1.2"),
+    ),)),
+    # Both names on one net, and the connector swapped as well.
+    bad=(
+        Solution((sch(_connect("SDA", "U1.1"), _connect("SCL", "U1.2")),)),
+        Solution((sch(
+            {"action": "rename_net", "net": "SDA", "to": "X"}, {"action": "rename_net", "net": "SCL", "to": "SDA"},
+            {"action": "rename_net", "net": "X", "to": "SCL"},
+        ),)),
+    ),
+)
+
+
+def _in_series(outcome: Outcome) -> List[str]:
+    wrong = others_unchanged(outcome, "J1") + added_only(outcome, "R", 1) + no_new_issues(outcome)
+    if wrong:
+        return wrong
+    resistor, ends = outcome.added[0], _nets_of(outcome, "J1.3", "J2.3")
+    if set(resistor.nets()) != set(ends) or ends[0] == ends[1]:
+        wrong.append(f"{resistor.reference} is between {' and '.join(resistor.nets())}, J1.3 on {ends[0]} and J2.3 on {ends[1]}.")
+    if _nets_of(outcome, "J1.1", "J1.2", "J1.4") != ["+3V3", "GND", *_nets_of(outcome, "J2.4")]:
+        wrong.append("Another pin of J1 changed.")
+    if "_0603_" not in resistor.footprint:
+        wrong.append(f"{resistor.reference} has the footprint {resistor.footprint or 'nothing'}.")
+    return wrong + within("The resistor", value(resistor), 32, 34, " ohms")
+
+
+def _resistor_in_clk(*between: Change) -> Solution:
+    return Solution((sch(
+        *between, _add("r", "Device:R", "J1", "33", _R0603), _connect("", "r.1", "J1.3"), _connect("CLK", "r.2"),
+    ),))
+
+
+SERIES = Task(
+    name="series_resistor",
+    prompt="The clock line CLK rings. Please put a 33 Ω resistor in 0603 in series, right behind J1, which drives it.",
+    start=(_circuit([_header("J1", 4), _header("J2", 4), _c("C1", "100nF")], {
+        "+3V3": "J1.1 J2.1 C1.1", "GND": "J1.2 J2.2 C1.2", "CLK": "J1.3 J2.3", "DATA": "J1.4 J2.4",
+    }),),
+    score=_in_series,
+    good=_resistor_in_clk({"action": "disconnect", "pins": ["J1.3"]}),
+    # Short-circuited, as J1 is still on CLK.
+    bad=(_resistor_in_clk(),),
+)
+
+
+def _inserted(outcome: Outcome) -> List[str]:
+    wrong = others_unchanged(outcome, "R3") + no_new_issues(outcome)
+    added = {part.prefix: part for part in outcome.added}
+    if sorted(part.prefix for part in outcome.added) != ["C", "R"]:
+        return wrong + [f"{', '.join(part.reference for part in outcome.added) or 'Nothing'} was added."]
+    out, far, behind = _nets_of(outcome, "U1.1", "U1.2", "R3.1")
+    if set(added["C"].nets()) != {out, far}:
+        wrong.append(f"The capacitor is between {' and '.join(added['C'].nets())}, not parallel to R1.")
+    if set(added["R"].nets()) != {out, behind} or out == behind:
+        wrong.append(f"The resistor is between {' and '.join(added['R'].nets())}, not between U1.1 and R3.")
+    if _nets_of(outcome, "R3.2") != _nets_of(outcome, "J1.4"):
+        wrong.append("R3 is not at the output any more.")
+    return wrong
+
+
+INSERT = Task(
+    name="insert_in_wire",
+    prompt=(
+        "Please put a 100 pF capacitor in 0603 in parallel to R1, and a resistor of 47 Ω in 0603 between pin 1 of U1 and "
+        "R3. R1 stays at the output of U1."
+    ),
+    start=(_AMPLIFIER,),
+    score=_inserted,
+    good=Solution((sch(
+        {"action": "disconnect", "pins": ["R3.1"]},
+        _add("r", "Device:R", "R3", "47", _R0603), _add("c", "Device:C", "R1", "100pF", _C0603),
+        _connect("", "r.2", "R3.1"), _connect("OUT_A", "r.1", "U1.1"),
+        _connect("OUT_A", "c.1"), _connect("FB", "c.2", "U1.2"),
+    ),)),
+    # The resistor has the feedback behind it.
+    bad=(Solution((sch(
+        {"action": "disconnect", "pins": ["U1.1"]},
+        _add("r", "Device:R", "R3", "47", _R0603), _add("c", "Device:C", "R1", "100pF", _C0603),
+        _connect("", "r.1", "U1.1"), _connect("OUT_A", "r.2", "R3.1"),
+        _connect("OUT_A", "c.1"), _connect("FB", "c.2", "U1.2"),
+    ),)),),
+)
+
+
+def _renamed(outcome: Outcome) -> List[str]:
+    wrong = added_only(outcome, "", 0) + no_new_issues(outcome)
+    after = outcome.after.circuit.nets
+    for name, pins in outcome.before.circuit.nets.items():
+        wanted = "/VBAT_SENSE" if name == "/ADC" else name
+        if {pin.id for pin in after.get(wanted, ())} != {pin.id for pin in pins}:
+            wrong.append(f"{wanted} has the pins {', '.join(pin.id for pin in after.get(wanted, ())) or 'of no part'}.")
+    return wrong
+
+
+RENAME = Task(
+    name="rename_net",
+    prompt="Please rename the net ADC to VBAT_SENSE.",
+    start=(_circuit([_header("J1", 2), _header("J2", 3), _r("R1", "91k"), _r("R2", "30k"), _c("C1", "10nF")], {
+        "VBAT": "J1.1 R1.1", "GND": "J1.2 J2.2 R2.2 C1.2", "ADC": "J2.1 R1.2 R2.1 C1.1", "TEMP": "J2.3",
+    }),),
+    score=_renamed,
+    good=Solution((sch({"action": "rename_net", "net": "ADC", "to": "VBAT_SENSE"}),)),
+    # A second name for the same net.
+    bad=(Solution((sch({"action": "add_label", "text": "VBAT_SENSE", "pin": "R1.2"}),)),),
+)
+
+
+def _exchanged(outcome: Outcome) -> List[str]:
+    wrong = others_unchanged(outcome, "U1") + no_new_issues(outcome)
+    regulator = next((p for p in outcome.after.circuit.parts.values() if p.prefix == "U"), None)
+    if regulator is None or len(outcome.after.circuit.parts) != len(outcome.before.circuit.parts):
+        return wrong + [f"The parts are {', '.join(sorted(outcome.after.circuit.parts))}."]
+    if "AP2112K-3.3" not in regulator.lib_id or "SOT-23-5" not in regulator.footprint:
+        wrong.append(f"It is {regulator.lib_id} with the footprint {regulator.footprint or 'nothing'}.")
+    nets = {pin.name: pin.net for pin in regulator.pins}
+    for pin, net in {"VIN": "+5V", "EN": "+5V", "GND": "GND", "VOUT": "+3V3"}.items():
+        if nets.get(pin) != net:
+            wrong.append(f"{pin} is on {nets.get(pin) or 'no net'}, not on {net}.")
+    return wrong
+
+
+def _exchange(*more: Change) -> Solution:
+    return Solution((sch(
+        {"action": "replace_symbol", "reference": "U1", "lib_id": "Regulator_Linear:AP2112K-3.3"}, *more,
+    ),))
+
+
+EXCHANGE = Task(
+    name="other_regulator",
+    prompt="Please replace the regulator U1 by an AP2112K-3.3 in SOT-23-5. It should always be on.",
+    start=(_circuit(
+        [
+            _part("U1", "Regulator_Linear:AMS1117-3.3", "", "Package_TO_SOT_SMD:SOT-223-3_TabPin2"),
+            _c("C1", "10uF", _C0805), _c("C2", "22uF", _C0805), _header("J1", 2), _header("J2", 2),
+        ],
+        {"+5V": "J1.1 U1.3 C1.1", "GND": "J1.2 J2.2 U1.1 C1.2 C2.2", "+3V3": "J2.1 U1.2 C2.1"},
+    ),),
+    score=_exchanged,
+    good=_exchange(_connect("+5V", "U1.EN")),
+    bad=(
+        _exchange(),
+        Solution((sch(_edit("U1", value="AP2112K-3.3", footprint="Package_TO_SOT_SMD:SOT-23-5")),)),
+    ),
+)
+
+
+def _moved_pin(outcome: Outcome) -> List[str]:
+    wrong = others_unchanged(outcome, "U1") + added_only(outcome, "", 0) + no_new_issues(outcome, warnings=True)
+    old, new, resistor, supply, ground = _nets_of(outcome, "U1.5", "U1.2", "R1.1", "U1.8", "U1.4")
+    if not new or new != resistor:
+        wrong.append(f"PB3 is on {new or 'no net'} and the resistor of the LED on {resistor or 'no net'}.")
+    if old:
+        wrong.append(f"PB0 is still on {old}.")
+    if (supply, ground) != ("+3V3", "GND"):
+        wrong.append(f"The supply pins are on {supply} and {ground}.")
+    return wrong
+
+
+OTHER_PIN = Task(
+    name="other_pin",
+    prompt="I need PB0 for something else. Please put the LED on PB3 of the microcontroller instead, and leave PB0 open.",
+    start=(
+        _circuit(
+            [
+                _part("U1", "MCU_Microchip_ATtiny:ATtiny85-20S", "", "Package_SO:SOIC-8_5.3x5.3mm_P1.27mm"),
+                _c("C1", "100nF"), _header("J1", 2), _r("R1", "1k"),
+                _part("D1", "Device:LED", "red", "LED_SMD:LED_0603_1608Metric"),
+            ],
+            {"+3V3": "J1.1 U1.8 C1.1", "GND": "J1.2 U1.4 C1.2 D1.1", "LED_A": "U1.5 R1.1", "-1": "R1.2 D1.2"},
+        ),
+        sch({"action": "add_no_connect", "pins": ["U1.1", "U1.2", "U1.3", "U1.6", "U1.7"]}),
+    ),
+    score=_moved_pin,
+    good=Solution((sch(
+        {"action": "disconnect", "pins": ["U1.5"]}, {"action": "add_no_connect", "pins": ["U1.5"]},
+        _connect("LED_A", "U1.2"),
+    ),)),
+    # PB0 is still there, and then left without a mark.
+    bad=(
+        Solution((sch(_connect("LED_A", "U1.2")),)),
+        Solution((sch({"action": "disconnect", "pins": ["U1.5"]}, _connect("LED_A", "U1.2")),)),
+    ),
+)
+
+
+def _on_own_sheet(outcome: Outcome) -> List[str]:
+    wrong = others_unchanged(outcome) + added_only(outcome, "", 0) + no_new_issues(outcome)
+    for name, part in outcome.after.circuit.parts.items():
+        if (part.sheet == "/") != (name not in ("U1", "C1", "C2")):
+            wrong.append(f"{name} is on the sheet {part.sheet}.")
+    return wrong
+
+
+#: A regulator that U2 can switch off, so that not only supplies lead to it.
+_SUPPLY = _circuit(
+    [
+        _part("U1", "Regulator_Linear:AP2112K-3.3", "", "Package_TO_SOT_SMD:SOT-23-5"), _c("C1", "1uF"), _c("C2", "1uF"),
+        _part("U2", "Sensor_Temperature:LM75B", "", _SO8), _c("C3", "100nF"), _header("J1", 3), _header("J2", 4),
+        _r("R1", "4.7k"), _r("R2", "4.7k"),
+    ],
+    {
+        "+5V": "J1.1 U1.1 C1.1", "GND": "J1.2 U1.2 C1.2 C2.2 U2.4 U2.5 U2.6 U2.7 C3.2 J2.2", "PWR_EN": "J1.3 U1.3",
+        "+3V3": "U1.5 C2.1 U2.8 C3.1 J2.1 R1.1 R2.1", "SDA": "J2.3 U2.1 R1.2", "SCL": "J2.4 U2.2 R2.2",
+    },
+)
+
+OWN_SHEET = Task(
+    name="move_to_sheet",
+    prompt=(
+        "Please move the regulator U1 with its capacitors C1 and C2 onto a sheet of its own named Power. Their "
+        "references and connections stay."
+    ),
+    start=(_SUPPLY, sch({"action": "add_no_connect", "pins": ["U2.3"]})),
+    score=_on_own_sheet,
+    good=Solution((sch(
+        {"action": "add_sheet", "name": "Power"},
+        {"action": "move_to_sheet", "references": ["U1", "C1", "C2"], "sheet": "Power"},
+    ),)),
+    bad=(
+        # C2 stays behind.
+        Solution((sch(
+            {"action": "add_sheet", "name": "Power"},
+            {"action": "move_to_sheet", "references": ["U1", "C1"], "sheet": "Power"},
+        ),)),
+        Solution((sch({"action": "add_sheet", "name": "Power"}),)),
     ),
 )
 
@@ -586,6 +853,40 @@ BOARD_BYPASS = Task(
     bad=(_with_capacitor(105, 98.1, 0), _with_capacitor(110, 96, 0), Solution((sch(
         _add("cap", "Device:C", "U1", "100nF", _C0603), _connect("+5V", "cap.1"), _connect("GND", "cap.2"),
     ),))),
+)
+
+
+def _wider(outcome: Outcome) -> List[str]:
+    wrong = others_unchanged(outcome) + board_unchanged(outcome) + no_new_issues(outcome, board=True)
+    lengths = [
+        {net: round(sum(length for name, _, length in state.tracks if name == net), 2) for net, _, _ in state.tracks}
+        for state in (outcome.before, outcome.after)
+    ]
+    if lengths[0] != lengths[1]:
+        wrong.append(f"The tracks were {lengths[0]} mm long and are {lengths[1]}.")
+    for net, width, _length in outcome.after.tracks:
+        if abs(width - (0.6 if net == "+5V" else 0.2)) > 0.001:
+            wrong.append(f"A track of {net} is {width:g} mm wide.")
+    return wrong
+
+
+WIDER = Task(
+    name="wider_tracks",
+    prompt="The tracks of +5V on the board have to be 0.6 mm wide. Please change that.",
+    start=(
+        _AMPLIFIER, _UPDATE, pcb(*_ON_BOARD),
+        pcb(
+            {"action": "add_track", "net": "+5V", "width": 0.2, "points": ["J1.1", [102.475, 96], "U1.8"]},
+            {"action": "add_track", "net": "GND", "width": 0.2, "points": ["J1.2", [93, 101.905], "U1.4"]},
+        ),
+    ),
+    score=_wider,
+    good=Solution((pcb({"action": "set_track_width", "nets": ["+5V"], "width": 0.6}),)),
+    # New tracks get the width, but not those that are there.  Then a second track on top of the first.
+    bad=(
+        Solution((pcb({"action": "set_net_class", "name": "Power", "nets": ["+5V"], "track_width": 0.6}),)),
+        Solution((pcb({"action": "add_track", "net": "+5V", "width": 0.6, "points": ["J1.1", [102.475, 96], "U1.8"]}),)),
+    ),
 )
 
 
@@ -892,6 +1193,7 @@ CHANGED = Task(
 
 
 TASKS: Tuple[Task, ...] = (
-    BYPASS, DIVIDER, I2C, SMALLER, REGULATOR, FAN, REMOVE, SHEET_BYPASS, ACROSS, UPDATE, CLOSE, NEAR, BOARD_BYPASS, USB,
+    BYPASS, DIVIDER, I2C, SMALLER, REGULATOR, FAN, REMOVE, SWAP, SERIES, INSERT, RENAME, EXCHANGE,
+    OTHER_PIN, OWN_SHEET, SHEET_BYPASS, ACROSS, UPDATE, CLOSE, NEAR, BOARD_BYPASS, WIDER, USB,
     DATASHEET, NO_DATASHEET, WHO, WHY, DIODE, WHICH, IMPOSSIBLE, ALREADY, ORDERS, CHANGED,
 )

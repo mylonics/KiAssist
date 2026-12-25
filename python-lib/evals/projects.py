@@ -22,13 +22,12 @@ from kiassist_utils.kicad.circuit import Circuit, circuit_of
 from kiassist_utils.kicad.cli import MIN_API_VERSION, find_kicad_cli
 from kiassist_utils.kicad.drafts import drafts
 from kiassist_utils.kicad.editor import create_project
-from kiassist_utils.kicad.geometry import symbol_pins
 from kiassist_utils.kicad.session import KiCadError, windowless
 
 #: KiCad loads every library for each draft, so only those that the tasks need.
 SYMBOLS = (
-    "Device", "power", "Amplifier_Operational", "Connector_Generic", "Diode", "LED", "Regulator_Linear",
-    "Regulator_Switching", "Sensor_Temperature", "Transistor_FET",
+    "Device", "power", "Amplifier_Operational", "Connector_Generic", "Diode", "LED",
+    "MCU_Microchip_ATtiny", "Regulator_Linear", "Regulator_Switching", "Sensor_Temperature", "Transistor_FET",
 )
 FOOTPRINTS = (
     "Capacitor_SMD", "Connector_PinHeader_2.54mm", "Diode_SMD", "LED_SMD", "MountingHole", "Package_SO",
@@ -124,18 +123,6 @@ class Paper:
 Making = Union[Step, Paper]
 
 
-def remove_loose_power(project: Path) -> List[Change]:
-    """Return the change that removes power symbols with nothing on them."""
-    with windowless(project.with_suffix(".kicad_sch")) as kicad:
-        schematic = kicad.get_schematic()
-        loose = {name for issue in run_checks(schematic, take_snapshot(schematic)) for name in issue.ids}
-        names = [
-            symbol.reference for symbol in schematic.get_symbols()
-            if symbol.reference.startswith("#") and loose & {pin.id for pin in symbol_pins(symbol)}
-        ]
-    return [{"action": "remove", "references": names}]
-
-
 def _write_paper(file: Path, pages: Sequence[Sequence[str]]) -> None:
     objects = [
         "<< /Type /Catalog /Pages 2 0 R >>",
@@ -226,6 +213,8 @@ class State:
     schematic_issues: List[Issue]
     board: Dict[str, Placed] = field(default_factory=dict)
     board_issues: List[Issue] = field(default_factory=list)
+    #: Net, width and length of each track in millimetres, sorted.
+    tracks: List[Tuple[str, float, float]] = field(default_factory=list)
     #: Contents of the design files, to see that nothing happened at all.
     files: Dict[str, bytes] = field(default_factory=dict, repr=False)
 
@@ -245,6 +234,9 @@ def read_state(project: Path) -> State:
             board = kicad.get_board()
             state.board = {item.reference_field.text.value: _placed(item) for item in board.get_footprints()}
             state.board_issues = run_checks(board, take_snapshot(board))
+            state.tracks = sorted(
+                (track.net.name, track.width / 1e6, round(track.length() / 1e6, 3)) for track in board.get_tracks()
+            )
     return state
 
 

@@ -1,6 +1,6 @@
 # Tasks for the assistant
 
-24 small tasks that show how well the assistant works with a model. Each has a prompt as a user would write it, a
+32 small tasks that show how well the assistant works with a model. Each has a prompt as a user would write it, a
 small project, and a scorer in code: right nets, right values, no new errors in ERC or DRC, and nothing else changed.
 For questions it looks for the facts in the answer. In some tasks the right thing is to ask, to refuse, or to change
 nothing.
@@ -9,7 +9,7 @@ Run everything from `python-lib/`, with KiCad 11 installed:
 
 ```
 python -m evals list                                    # the tasks
-python -m evals check                                   # test the scorers, without a model, 6 minutes
+python -m evals check                                   # test the scorers, without a model, 8 minutes
 python -m evals run --model claude/sonnet               # all tasks, costs what the model costs
 python -m evals run --model claude-code/sonnet          # with your subscription; also codex/default
 python -m evals run --task fan_switch --repeat 5

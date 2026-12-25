@@ -23,7 +23,7 @@ def _keys(*having):
 
 def test_tasks_are_complete():
     names = [task.name for task in TASKS]
-    assert 12 <= len(names) == len(set(names)) <= 24
+    assert 12 <= len(names) == len(set(names)) <= 40
     for task in TASKS:
         assert task.bad and task.start and re.fullmatch("[a-z0-9_]+", task.name)
         # The name must not reach the model, so it is no use there either.
