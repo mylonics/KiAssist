@@ -62,7 +62,9 @@ touch its files.
 | `libraries.py` | lets KiCad load a library before it is saved |
 | `editor.py` | status, nets, showing parts, new projects |
 | `selection.py` | what is open and selected, for the dock and the model |
-| `setup.py` | turns on KiCad's API and adds the dock |
+| `setup.py`, `board_button.py` | turn on KiCad's API, add the dock, and the button in the PCB Editor |
+| `board_sync.py` | what is different between the schematic and the board |
+| `library_health.py` | what KiCad cannot use in a library, and its repair |
 
 In the review window the user can leave out single changes. That makes a new draft without them
 (`DraftStore.without`), which is checked again. `kicad_place` then places the new one and tells
@@ -194,13 +196,19 @@ address after the `#`. Requests that name another host or come from another web 
 ## The dock in KiCad
 
 KiCad 11 can show a web page in the **Remote Symbols** panel of the Schematic Editor. KiAssist
-uses it for the dock. The PCB Editor has no such panel.
+uses it for the dock. The PCB Editor has no such panel, but it shows buttons of programs.
 
 - The panel's address is `http://127.0.0.1:42001/<key>`. KiCad turns it into lower case and asks
   `<address>/.well-known/kicad-remote-provider` for the page to show.
 - `setup.py` writes the address into `eeschema.json` and the API switch into
   `kicad_common.json`. KiCad writes both files when it closes, so this only works while it is
   closed, and after its first start.
+- `board_button.py` writes the folder `io.github.mylonics.kiassist` into KiCad's folder for plugins,
+  `<documents>/KiCad/11.0/plugins` (`kicad` on Linux). Its `plugin.json` names a script that starts
+  KiAssist with `--dock`. A KiAssist that runs already gets the request and shows the dock.
+- KiCad reads that folder each time the PCB Editor opens. It shows a button only when its API is on,
+  the plugin's name has at least three parts, and the action has icons. It says nothing about a
+  plugin that it leaves out.
 - macOS stops the timers of a page nobody can see, for example behind the lock screen. The dock
   connects again when it becomes visible.
 

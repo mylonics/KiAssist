@@ -1,0 +1,33 @@
+PCBNEW-LibModule-V1  2015-01-01 00:00:00
+# encoding utf-8
+Units mm
+$INDEX
+R_0603
+$EndINDEX
+$MODULE R_0603
+Po 0 0 0 15 54A00000 00000000 ~~
+Li R_0603
+Cd res
+Kw res
+Sc 0
+AR
+Op 0 0 0
+T0 0 -1.4 1 1 0 0.15 N V 21 N "REF**"
+T1 0 1.4 1 1 0 0.15 N V 21 N "R_0603"
+DS -0.8 0.4 0.8 0.4 0.1 21
+$PAD
+Sh "1" R 0.8 0.9 0 0 0
+Dr 0 0 0
+At SMD N 00888000
+Ne 0 ""
+Po -0.75 0
+$EndPAD
+$PAD
+Sh "2" R 0.8 0.9 0 0 0
+Dr 0 0 0
+At SMD N 00888000
+Ne 0 ""
+Po 0.75 0
+$EndPAD
+$EndMODULE R_0603
+$EndLIBRARY

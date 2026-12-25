@@ -6,6 +6,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
+from typing import Optional
 
 from .cli import find_kicad_cli, run_kicad_cli
 from .session import KiCadError
@@ -24,6 +25,18 @@ def _loads(file: Path, suffix: str) -> bool:
             shutil.copyfile(file, source)
             command = "sym"
         code, _, _ = run_kicad_cli(cli.path, [command, "upgrade", "--force", "-o", str(target), str(source)])
+        return code == 0
+
+
+def kicad_loads(library: str | os.PathLike) -> Optional[bool]:
+    """Say if KiCad can load a symbol library, a footprint, or a folder of footprints; ``None`` without KiCad."""
+    library, cli = Path(library), find_kicad_cli()
+    if cli is None:
+        return None
+    if library.suffix != ".pretty":
+        return library.suffix not in (".kicad_sym", ".kicad_mod") or _loads(library, library.suffix)
+    with tempfile.TemporaryDirectory(prefix="kiassist-library-", ignore_cleanup_errors=True) as folder:
+        code, _, _ = run_kicad_cli(cli.path, ["fp", "upgrade", "--force", "-o", str(Path(folder) / "out.pretty"), str(library)])
         return code == 0
 
 

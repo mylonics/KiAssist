@@ -137,7 +137,6 @@ def import_lcsc(
             )
 
         # --- 3D Model (STEP) ---
-        step_data: bytes | None = None
         model_paths: list[Path] = []
         try:
             model_imp = Easyeda3dModelImporter(
@@ -158,10 +157,6 @@ def import_lcsc(
                         model_paths.append(wrl_path)
                     if step_path.exists():
                         model_paths.append(step_path)
-
-                # Pass raw STEP binary for frontend 3D preview
-                if model_imp.output.step:
-                    step_data = model_imp.output.step
         except Exception as exc:
             warnings.append(f"3D model export failed: {exc}")
 
@@ -246,7 +241,6 @@ def import_lcsc(
             fields=fields,
             symbol_sexpr=sym_text,
             footprint_sexpr=fp_text,
-            step_data=step_data,
             import_method=ImportMethod.LCSC,
             source_info=f"LCSC:{lcsc_id}",
         )

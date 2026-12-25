@@ -1,6 +1,6 @@
 # KiAssist
 
-AI assistance for KiCad: a desktop app that chats about your project, reads and edits schematics and boards through KiCad 11, and imports and cleans up symbol / footprint libraries.
+AI assistance for KiCad: a desktop app that chats about your project, reads and edits schematics and boards through KiCad 11, finds and places parts, and repairs symbol and footprint libraries.
 
 - **Choose your model.** You can use your Claude or ChatGPT subscription through Claude Code or Codex. You can use Google Gemini, Anthropic Claude or OpenAI with your own API key. You can use Ollama or LM Studio. Or you can run Gemma models entirely on your computer through the built-in llama.cpp engine.
 - **Project-aware chat.** KiAssist uses the open KiCad project as context. Conversations are saved per project, and the model can call KiCad tools, for example to list symbols, add parts, wire nets or search libraries.
@@ -9,9 +9,10 @@ AI assistance for KiCad: a desktop app that chats about your project, reads and 
 - **From the schematic to a routed board.** Hierarchical sheets, an outline that fits your enclosure, net classes and design rules, capacitors placed next to the pin they serve, track widths and impedances worked out from your stackup, a score for the placement, and automatic routing with [KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools), which KiAssist downloads when you first need it and agree.
 - **Compared with the real thing.** A symbol and its footprint with the pin table of the datasheet, the schematic with the pins your firmware uses, and the board with your enclosure on a print in real size.
 - **Up to the first test.** Supplies and pinouts at a glance, a parts list with stock and prices, a check before you order, the files for the board maker with part rotations as JLCPCB counts them, a plan for the first measurements, and what changed since an earlier version.
-- **Beside your schematic.** The dock sits in KiCad's Schematic Editor and knows what you selected. Its **Parts** page finds a part, saves its symbol, footprint and 3D model into the project, and puts it on your cursor. The same tools also work in Claude Code.
-- **Find a part.** Say what it has to do. KiAssist looks through your design and libraries first, then lists parts from JLCPCB with their values, stock and price, side by side if you like, and imports the one you pick.
-- **Library tools.** You can import parts (LCSC, ZIP, KiCad libraries) into the project or a library of your own, generate symbols with AI, and scan and fix libraries.
+- **One search for parts.** Type a part number, a value such as "resistor 4.7k 0603", what the part has to do, or a link from a shop, or drop the files of a CAD site. KiAssist looks through your design and libraries first, then at JLCPCB, with values, stock and price side by side if you like. You see the symbol, the footprint, the 3D model and if they fit together before you save the part or place it. No assistant is needed.
+- **Symbols from a datasheet.** When nobody has a symbol of a part, the assistant draws it from the pin table of its datasheet. You look at it on the same page before it is saved.
+- **Beside your schematic and board.** The dock sits in KiCad's Schematic Editor, and a button in the PCB Editor opens it there. It knows what you selected, puts parts on your cursor, says where the board differs from the schematic, and tries another footprint for the selected parts. The same tools also work in Claude Code.
+- **Libraries that work.** KiAssist says what KiCad cannot use in a library, and why. It shows each repair before it makes it, and can take it back.
 - **Desktop app.** The window is Python + [pywebview](https://pywebview.flowrl.com/) + Vue 3, the dock is React, and it runs on Windows, macOS and Linux.
 
 ## Install (users)
@@ -24,11 +25,15 @@ Download the latest build from the [Actions / Releases page](https://github.com/
 | macOS | `KiAssist-<version>-macos.dmg` | Drag KiAssist.app to Applications |
 | Linux | `KiAssist-<version>-x86_64.AppImage` | `chmod +x` it, then run |
 
-On first launch, open **Settings → Models & Keys** and use a [subscription](#use-a-subscription), add a cloud API key or download a local model. Editing schematics and boards needs **KiCad 11** (release candidate 1 or later); reading works without it. [KICAD_INTERFACE_REFERENCE.md](KICAD_INTERFACE_REFERENCE.md) has the details.
+On first launch, open a project and choose who answers in the chat: a [subscription](#use-a-subscription), a model with an API key, or one that runs on your computer. Parts, checks and libraries work without it. Editing schematics and boards needs **KiCad 11** (release candidate 1 or later); reading works without it. [KICAD_INTERFACE_REFERENCE.md](KICAD_INTERFACE_REFERENCE.md) has the details.
 
 ### Connect it to KiCad
 
-Open KiCad and its Schematic Editor once, close KiCad, and click **Settings → KiCad → Set up KiCad**. This turns on KiCad's API and adds the dock to the Schematic Editor's **Remote Symbols** panel (**View → Panels → Remote Symbols**). The PCB Editor has no such panel; **Open the dock** shows it as a small window that stays above KiCad. The dock works while KiAssist runs.
+Open KiCad and its Schematic Editor once, close KiCad, and click **Settings → KiCad → Connect to KiCad**. This does three things:
+
+- It turns on KiCad's API.
+- It adds the dock to the Schematic Editor's **Remote Symbols** panel (**View → Panels → Remote Symbols**). The panel works while KiAssist runs.
+- It adds the button **KiAssist** to the toolbar of the PCB Editor, which has no such panel. The button shows the dock as a small window that stays above KiCad, and starts KiAssist if it does not run. `KiAssist --dock` does the same.
 
 ### Use a subscription
 
@@ -36,7 +41,7 @@ KiAssist can answer through Claude Code or Codex. Your Claude or ChatGPT plan th
 
 1. Install [Claude Code](https://code.claude.com/docs/en/setup) or [Codex](https://developers.openai.com/codex/cli) (0.179 or later).
 2. Sign in in a terminal, with `claude auth login` or `codex login`.
-3. Choose **Claude Code** or **Codex** in **Settings → Models & Keys**. It shows the account that pays.
+3. Choose **Claude Code** or **Codex** in **Settings → Assistant**. It shows the account that pays.
 
 KiAssist runs the program that you installed and does not see your sign-in. If the program has an API key, for example from `ANTHROPIC_API_KEY` in your environment, it uses that and each request is billed by use. The settings tell you when this is so.
 
@@ -113,7 +118,7 @@ CI builds all three platforms on every push. The version comes from `python-lib/
 
 | Provider | Setup | Notes |
 |---|---|---|
-| Google Gemini | API key from <https://aistudio.google.com/apikey> | "Load available models" lists every model your key can use |
+| Google Gemini | API key from <https://aistudio.google.com/apikey> | **Load the models it can use** lists every model of your key |
 | Anthropic Claude | API key from <https://console.anthropic.com/> | |
 | OpenAI | API key from <https://platform.openai.com/api-keys> | |
 | Claude Code | Claude Code, signed in to your Claude account | Uses your Claude subscription |
@@ -123,7 +128,7 @@ CI builds all three platforms on every push. The version comes from `python-lib/
 
 API keys are stored in the OS credential store (Windows Credential Manager, macOS Keychain, Secret Service). If no credential store is available, they fall back to `~/.kiassist/config.json`. Environment variables override stored keys: `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `LOCAL_BASE_URL` for the Ollama/LM Studio URL.
 
-The **main model** handles chat. The **quick model** handles background work such as summarising project context.
+**Settings → Assistant** has two choices: who answers in the chat, and who does small tasks such as describing the project. A quick and cheap model is enough for those.
 
 ### Claude Code and Codex
 
@@ -137,9 +142,9 @@ KiAssist starts the installed program in the background and talks to it over its
 KiAssist runs GGUF models with the official [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server`. It downloads a pinned prebuilt release, so no compiler or CUDA toolkit is needed:
 
 - **Acceleration:** Automatic picks CUDA when the NVIDIA driver supports a published CUDA build, then Vulkan, then CPU. macOS builds use Metal. You can override the choice in Settings.
-- **Context size:** defaults to 32K tokens. *Auto* lets llama.cpp choose the largest context that fits in memory. The KiCad tools need about 5K tokens, more when the model asks for further ones. Small contexts automatically drop the tools for that message.
+- **Context size:** defaults to 32K tokens. *Auto* lets llama.cpp choose the largest context that fits in memory. The KiCad tools need about 6K tokens, more when the model asks for further ones. Small contexts automatically drop the tools for that message.
 - **Tools:** local models can call KiCad tools, and you can turn this off in Settings.
-- The server starts when you first chat (or when you click **Load**). It stops when KiAssist closes, and on Windows it stops even if KiAssist crashes.
+- The server starts when you first chat (or when you click **Start** at the model). It stops when KiAssist closes, and on Windows it stops even if KiAssist crashes.
 - CLI: `python -m kiassist_utils.llama_engine status|install [--backend cpu|vulkan|cuda]`
 - Use your own binary with `KIASSIST_LLAMA_SERVER=/path/to/llama-server`. Extra `.gguf` files placed in the models folder appear in the model list.
 
@@ -162,20 +167,21 @@ Set `KIASSIST_HOME` to relocate everything under `~/.kiassist` (useful for porta
 
 - **The window says "Frontend not found".** Run `npm run build`, or use a start script, which builds it for you.
 - **KiCad's panel shows an error or "KiAssist is not running".** Start KiAssist. If another program uses port 42001, KiAssist takes a free port and the panel cannot find it; the log says so.
-- **"Another program is using the model server port".** A server from an older KiAssist version may still be running. Use **Stop it** in Settings → Models & Keys → Gemma.
+- **"Another program is using the model server port".** A server from an older KiAssist version may still be running. Use **Stop it** in **Settings → Assistant → Gemma 4 (Local)**.
 - **A local model replies with nothing, or with "does not fit the context window".** Increase the context size in Settings, or switch tools off for local models. `~/.kiassist/logs/llama-server.log` has the details.
+- **The PCB Editor has no button for KiAssist.** Close the PCB Editor and open it again. The button needs KiCad's API, and **Settings → KiCad** says if it is on.
 - **Claude Code or Codex is "not installed", but it is.** Set `KIASSIST_CLAUDE` or `KIASSIST_CODEX` to the full path of the program and start KiAssist again.
-- **Something else.** Start with `start_debug.bat` / `./start.sh --debug` and check `~/.kiassist/logs/kiassist.log`.
+- **Something else.** **Settings → For developers → Show the log** shows what is sent to the model and what comes back. Or start with `start_debug.bat` / `./start.sh --debug` and check `~/.kiassist/logs/kiassist.log`.
 
 ## Project structure
 
 ```
 KiAssist/
 ├── src/                       TypeScript frontend
-│   ├── components/            Main window (Vue 3): ChatBox, settings, importers, …
-│   ├── composables/           useProviders (shared model state), useApi, useAppSettings, …
+│   ├── components/            Main window (Vue 3): pages for chat, parts, design, libraries and settings
+│   ├── composables/           What the pages share: useProviders, useDesign, usePartsPage, …
 │   ├── dock/                  Dock and review window (React)
-│   └── shared/                Calls, events and Markdown for both
+│   └── shared/                Calls, events, colors, and the work on parts, chat and board for both
 ├── public/agents/             System prompt + skills (copied into dist/)
 ├── python-lib/kiassist_utils/ Python backend
 │   ├── main.py                Backend (chat, sessions, projects, settings) and windows
@@ -188,9 +194,11 @@ KiAssist/
 │   ├── tool_catalog.py        Which tools the model gets, and when
 │   ├── tool_policy.py         What each tool may change
 │   ├── design_api.py, design_review.py  Checks, parts, orders and versions for the windows
-│   ├── part_api.py            The dock's page "Parts": fetch a part, save it, place it
+│   ├── loading_api.py, part_api.py  Finding a part, looking at it, saving and placing it
+│   ├── board_api.py, library_api.py  The board beside its schematic; what is wrong in a library
 │   ├── datasheets.py          Finds, keeps and searches datasheets
 │   ├── kicad/                 Drafts, checks and pictures through KiCad 11
+│   ├── importer/              Parts from JLCPCB, EasyEDA, files and datasheets, and the libraries they go into
 │   ├── kicad_parser/          Readers for KiCad files, writers for libraries
 │   └── context/               Conversation history, prompts, project context
 ├── python-lib/evals/          Tasks that measure the assistant with a real model

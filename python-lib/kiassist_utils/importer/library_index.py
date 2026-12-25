@@ -63,7 +63,7 @@ class SymbolEntry:
 
 
 # ---------------------------------------------------------------------------
-# Text normalisation (shared with kicad_lib_importer scoring)
+# Text normalisation
 # ---------------------------------------------------------------------------
 
 _SEP_RE = re.compile(r"[-_.,/\\:\s]+")
@@ -314,8 +314,8 @@ class LibraryIndex:
     ) -> List[Dict[str, str]]:
         """Search the footprint index.
 
-        If the index isn't ready yet, blocks up to 30 s for it.  Returns
-        the same dict format as :func:`kicad_lib_importer.search_footprints`.
+        Finds nothing while the index is not ready.  Each result has
+        ``library``, ``name`` and ``path``.
         """
         # If nothing loaded yet, kick off a background build but
         # return immediately — the cache is the source of truth.
@@ -360,8 +360,7 @@ class LibraryIndex:
     ) -> List[Dict[str, str]]:
         """Search the symbol index.
 
-        Returns the same dict format as
-        :func:`kicad_lib_importer.search_symbols`.
+        Finds nothing while the index is not ready.
         """
         if not self._ready.is_set():
             if not self._building:

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from . import datasheets
-from .cancellation import Cancelled, cancel_scope
+from .cancellation import Cancelled, cancel_scope, current_event
 from .design_review import DesignReview, ModelReview
 from .kicad import editor as kicad_editor
 from .kicad.bom import Bom, read_bom, to_csv
@@ -46,13 +46,15 @@ class DesignCalls:
     def _start_design_calls(self) -> None:
         self._design_review = DesignReview(self.events)
         self._job_lock = threading.Lock()
-        self._job_cancel = threading.Event()
+        #: What stops each job: the one that runs, and those that wait for it to stop.
+        self._jobs: List[threading.Event] = []
+        self._jobs_lock = threading.Lock()
         #: The parts list with prices, so that the order check knows the stock.
         self._priced_bom: Optional[Bom] = None
 
     def _forget_design(self) -> None:
         """Another project was opened."""
-        self._job_cancel.set()
+        self.cancel_design_job()
         self._priced_bom = None
         self._design_review.reset()
 
@@ -188,25 +190,35 @@ class DesignCalls:
         path = self._design_path()
         if needs_design and not path:
             return {"success": False, "error": _NO_PROJECT}
-        if not self._job_lock.acquire(blocking=False):
-            return {"success": False, "error": "KiAssist is still working on something else here. Stop it or wait."}
-        self._job_cancel.clear()
+        cancel = threading.Event()
+        with self._jobs_lock:
+            if any(not other.is_set() for other in self._jobs):
+                return {"success": False, "error": "KiAssist is still working on something else here. Stop it or wait."}
+            self._jobs.append(cancel)
         try:
-            with cancel_scope(self._job_cancel):
-                return {"success": True, **work(path)}
+            # One that was told to stop may still wait for an answer from the network.
+            with self._job_lock, cancel_scope(cancel):
+                try:
+                    if cancel.is_set():
+                        raise Cancelled("Stopped by the user.")
+                    return {"success": True, **work(path)}
+                finally:
+                    self._say("")
         except Cancelled:
             return {"success": False, "cancelled": True, "error": "Stopped."}
         except (KiCadError, OSError) as exc:
             return {"success": False, "error": str(exc)}
         finally:
-            self._job_lock.release()
-            self._say("")
+            with self._jobs_lock:
+                self._jobs.remove(cancel)
 
     def _say(self, stage: str) -> None:
         self.events.publish("job", stage=stage)
 
     def cancel_design_job(self) -> Dict[str, Any]:
-        self._job_cancel.set()
+        with self._jobs_lock:
+            for job in self._jobs:
+                job.set()
         return {"success": True}
 
     # ------------------------------------------- supplies, pins, requirements
@@ -261,7 +273,7 @@ class DesignCalls:
                     without one.
         """
         def work(path: str) -> Dict[str, Any]:
-            bom = read_bom(path, boards, prices=prices, cancel=self._job_cancel, progress=self._say)
+            bom = read_bom(path, boards, prices=prices, cancel=current_event(), progress=self._say)
             if prices and path == self._design_path():
                 self._priced_bom = bom
             return {"bom": bom.to_dict()}

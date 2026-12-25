@@ -18,5 +18,10 @@ async function run(action: () => Promise<KiCadSetup>) {
 }
 
 export function useKiCadSetup() {
-  return { status, error, ready, check: () => run(() => backend.get_kicad_setup()), setUp: () => run(() => backend.set_up_kicad()) };
+  return {
+    status, error, ready,
+    check: () => run(() => backend.get_kicad_setup()),
+    setUp: () => run(() => backend.set_up_kicad()),
+    changeButton: (wanted: boolean) => run(() => backend.change_board_button(wanted)),
+  };
 }

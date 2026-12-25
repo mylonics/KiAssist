@@ -26,7 +26,7 @@ function Pins({ comments, size }: { comments: PictureComment[]; size: number }) 
 
 function Drawing({ picture, box, marks, comments = [] }: { picture: DraftPicture; box: Box; marks: boolean; comments?: PictureComment[] }) {
   return (
-    <svg viewBox={box.join(' ')} role="img" aria-label={`${picture.title}${marks ? ', with the changes marked' : ''}`}>
+    <svg className={picture.board ? 'copper' : undefined} viewBox={box.join(' ')} role="img" aria-label={`${picture.title}${marks ? ', with the changes marked' : ''}`}>
       <image href={picture.image} x={0} y={0} width={picture.width} height={picture.height} />
       {marks && <Marks picture={picture} />}
       <Pins comments={comments} size={Math.max(box[2], box[3] * 1.4) * 0.013} />

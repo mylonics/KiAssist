@@ -1,7 +1,7 @@
-"""Get KiCad ready for KiAssist: turn on its API and add the dock.
+"""Get KiCad ready for KiAssist: turn on its API, and add the dock and the button of the PCB Editor.
 
-Both are settings that KiCad keeps in its own files.  KiCad writes these files
-when it closes, so they can only be changed while it is not running.
+The first two are settings that KiCad keeps in its own files.  KiCad writes
+these files when it closes, so they can only be changed while it is not running.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from . import board_button
 from .cli import MIN_API_VERSION, find_kicad_cli
 from .session import KiCadError, editor_sockets, running_editors
 
@@ -35,6 +36,14 @@ def _settings_dir() -> Optional[Path]:
         return None
     folder = _kicad_config_dir().parent / f"{cli.version[0]}.{cli.version[1]}"
     return folder if (folder / _COMMON).is_file() else None
+
+
+def plugins_dir() -> Optional[Path]:
+    """Return the folder in which the installed KiCad looks for the user's plugins."""
+    from ..kicad_parser.library import kicad_documents_dir
+
+    cli = find_kicad_cli(MIN_API_VERSION)
+    return kicad_documents_dir().with_name(f"{cli.version[0]}.{cli.version[1]}") / "plugins" if cli else None
 
 
 def _read(path: Path) -> Dict[str, Any]:
@@ -108,6 +117,7 @@ def status(panel_address: str) -> Dict[str, Any]:
     common = _read(folder / _COMMON) if folder else {}
     schematic = _read(folder / _SCHEMATIC) if folder else {}
     providers = (schematic.get("remote_symbols") or {}).get("providers") or []
+    plugins = plugins_dir()
     return {
         "kicad_version": cli.version_text if cli else "",
         "can_edit": bool(cli and cli.supports_api),
@@ -117,12 +127,13 @@ def status(panel_address: str) -> Dict[str, Any]:
         "dock_added": any(
             str(entry.get("metadata_url", "")).rstrip("/").lower() == panel_address.lower() for entry in providers
         ),
+        "button_added": bool(plugins and board_button.is_added(plugins)),
         "panel_address": panel_address,
     }
 
 
 def apply(panel_address: str) -> None:
-    """Turn on KiCad's API and add the dock to the Schematic Editor.
+    """Turn on KiCad's API, and add the dock to the Schematic Editor and its button to the PCB Editor.
 
     Raises:
         KiCadError: KiCad is running, not installed, or was never opened.
@@ -159,3 +170,25 @@ def apply(panel_address: str) -> None:
     _section(schematic, "aui")["remote_symbol_show"] = True
     _write(folder / _COMMON, common)
     _write(folder / _SCHEMATIC, schematic)
+    change_button(True)
+
+
+def change_button(wanted: bool) -> None:
+    """Add the button to the PCB Editor, or take it away.  KiCad may be running."""
+    plugins = plugins_dir()
+    if plugins is None:
+        raise KiCadError("The button needs KiCad 11.")
+    if wanted:
+        board_button.add(plugins)
+    else:
+        board_button.remove(plugins)
+
+
+def refresh_button() -> None:
+    """Let a button that is there start the KiAssist that runs now."""
+    plugins = plugins_dir()
+    try:
+        if plugins and board_button.is_added(plugins):
+            board_button.add(plugins)
+    except KiCadError as exc:
+        logger.warning("%s", exc)

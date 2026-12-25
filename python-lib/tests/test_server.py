@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import socket
+import sys
 import threading
 import urllib.error
 import urllib.parse
@@ -17,6 +18,8 @@ from websockets.sync.client import connect
 from kiassist_utils.events import EventHub
 from kiassist_utils.runs import Run
 from kiassist_utils.server import KiCadWatch, LocalServer, server_key
+
+_main = sys.modules["kiassist_utils.main"]
 
 KEY = "k" * 48
 
@@ -236,3 +239,63 @@ def test_the_key_never_reaches_the_log(server, monkeypatch):
             root.removeHandler(handler)
             handler.close()
         root.setLevel(level)
+
+
+class TestDock:
+    """The button in KiCad's PCB Editor starts KiAssist again, which asks the one that runs."""
+
+    @pytest.fixture
+    def windows(self, monkeypatch):
+        class Window:
+            def __init__(self, title: str, page: str = "", **_options: Any) -> None:
+                self.title, self.page, self.shown = title, page, 0
+                opened.append(self)
+
+            def restore(self) -> None:
+                pass
+
+            def show(self) -> None:
+                self.shown += 1
+
+        opened: List[Window] = []
+        monkeypatch.setattr(_main.webview, "windows", opened, raising=False)
+        monkeypatch.setattr(_main.webview, "create_window", Window)
+        Window("KiAssist")
+        return opened
+
+    @pytest.fixture
+    def app(self, tmp_path, windows):
+        api = _main.KiAssistAPI()
+        api.server = LocalServer(api, tmp_path, key=server_key(), port=0, look=lambda: {})
+        api.server.start()
+        yield api
+        api.shutdown()
+
+    def test_opens_at_the_board(self, app, windows):
+        events: List[Any] = []
+        app.events.subscribe(events.append, dict)
+        assert _main._show_running_dock(app.server.port)
+        assert [window.title for window in windows] == ["KiAssist", "KiAssist dock"]
+        assert windows[1].page.endswith("&place=window&view=board") and not events
+        # The second time it is there, and has to be told.
+        assert _main._show_running_dock(app.server.port)
+        assert len(windows) == 2 and windows[1].shown == 1
+        assert events == [{"type": "dock_view", "view": "board"}]
+
+    def test_unknown_page(self, app, windows):
+        assert not app.open_dock("x&key=1")["success"] and len(windows) == 1
+
+    def test_nothing_runs(self, server):
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            assert not _main._show_running_dock(free.getsockname()[1])
+        assert not _main._show_running_dock(server.port)  # has another key
+
+    def test_start_with_the_dock(self, monkeypatch):
+        asked: List[int] = []
+        monkeypatch.setattr(sys, "argv", ["kiassist", "--dock"])
+        monkeypatch.setenv("KIASSIST_PORT", "4242")
+        monkeypatch.setattr(_main, "_show_running_dock", lambda port: asked.append(port) or True)
+        monkeypatch.setattr(_main, "setup_logging", lambda **_options: pytest.fail("a second KiAssist starts"))
+        _main.main()
+        assert asked == [4242]

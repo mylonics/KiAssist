@@ -79,6 +79,7 @@ class PCBFootprint:
     #: The room it needs on ``"F"`` and ``"B"``, as KiCad's courtyard or, without one, a box around its pads.
     courtyard: Dict[str, List[Path2D]] = field(default_factory=dict)
     has_courtyard: bool = True
+    board_only: bool = False  #: a hole or a logo, which no schematic knows
 
     @property
     def side(self) -> str:
@@ -261,6 +262,7 @@ def read_footprint(node: List[SExpr], net_of: Any = lambda node: "") -> PCBFootp
         reference=properties.get("Reference", ""), value=properties.get("Value", ""),
         layer=_text(node, "layer", default="F.Cu"), position=position, uuid=_text(node, "uuid"),
         pads=[_pad(pad, position, net_of(pad)) for pad in _find_all(node, "pad")], properties=properties,
+        board_only="board_only" in (_find(node, "attr") or ()),
     )
     found = {side: _drawings(node, f"{side}.CrtYd", position) for side in "FB"}
     footprint.courtyard = {side: paths for side, paths in found.items() if paths}

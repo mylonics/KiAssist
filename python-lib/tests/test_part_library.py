@@ -9,10 +9,10 @@ from pathlib import Path
 import pytest
 
 from kiassist_utils.importer import part_library
-from kiassist_utils.importer.kicad_lib_importer import add_variant, import_from_symbol_lib
+from kiassist_utils.importer.loaded_part import Drawing, LoadedPart, fields_of, library_symbol
 from kiassist_utils.importer.models import FieldSet, ImportedComponent
 from kiassist_utils.importer.part_library import (
-    Library, PinMismatch, Target, look_up, named_target, panel_folders, project_target, register, save_part,
+    Library, PinMismatch, look_up, named_target, panel_folders, project_target, register, save_part,
 )
 from kiassist_utils.kicad import session
 from kiassist_utils.kicad.cli import MIN_API_VERSION, find_kicad_cli, run_kicad_cli
@@ -21,7 +21,6 @@ from kiassist_utils.kicad.session import KiCadError
 from kiassist_utils.kicad_parser.footprint import Footprint
 from kiassist_utils.kicad_parser.library import LibraryDiscovery, find_model, model_is_lost
 from kiassist_utils.kicad_parser.symbol_lib import SymbolLibrary
-from tests.test_chat_streaming import api  # noqa: F401
 
 REFERENCE = Path(__file__).parent / "fixtures" / "kicad11"
 
@@ -245,44 +244,6 @@ class TestNamedLibraries:
         assert asked == [["kiassist_parts"]] * 2
 
 
-class TestMainWindow:
-    """The calls of the importer in the window."""
-
-    COMPONENT = {
-        "name": "X1", "import_method": "lcsc", "fields": {"mpn": "X1", "reference": "U", "extra": {"Pitch": "1"}},
-        "symbol_sexpr": _part().symbol_sexpr, "footprint_sexpr": _part().footprint_sexpr, "step_data": "SVNPLTEwMzAzLTIxOw==",
-    }
-
-    def test_into_the_project(self, api, project):  # noqa: F811
-        api._current_project_path = None
-        assert "No project is open" in api.importer_commit_to_library(self.COMPONENT, into_project=True)["error"]
-        api._current_project_path = str(project / "psu.kicad_pro")
-        api._library_index.set_project_dir(project)
-        assert api.importer_get_sym_libraries()["libraries"] == []
-        saved = api.importer_commit_to_library(self.COMPONENT, into_project=True)
-        assert saved["success"] is True and saved["warnings"] == []
-        assert saved["symbol_ref"] == saved["footprint_ref"] == "kiassist_parts:X1"
-        assert Path(saved["model_paths"][0]).read_text() == "ISO-10303-21;"
-        # What was chosen for one project is no default for the next.
-        assert api.importer_get_library_defaults()["sym_lib"] == ""
-
-        there = api.importer_check_library_existing("X1", has_symbol=True, has_footprint=True, has_model=True, into_project=True)
-        assert (there["symbol_exists"], there["footprint_exists"], there["model_exists"]) == (True, True, True)
-        # It can be shown and found without a restart.
-        shown = api.importer_get_footprint_sexpr("kiassist_parts", "X1")
-        assert shown["step_data"] == self.COMPONENT["step_data"]
-        api._library_index.build()
-        assert [found["name"] for found in api.importer_search_symbols("X1")["results"]] == ["X1"]
-
-    def test_into_a_library(self, api, tmp_path, settings):  # noqa: F811
-        saved = api.importer_commit_to_library(
-            self.COMPONENT, sym_lib_path=str(tmp_path / "my.kicad_sym"), fp_lib_path=str(tmp_path / "my.pretty"),
-        )
-        assert saved["symbol_ref"] == "my:X1" and api.importer_get_library_defaults()["sym_lib"].endswith("my.kicad_sym")
-        assert '(model "3dmodels/X1.step"' in Path(saved["footprint_path"]).read_text()
-        assert "no symbol library Nope" in api.importer_commit_to_library(self.COMPONENT, sym_lib_nickname="Nope")["error"]
-
-
 def test_where_kicad_looks_for_a_model(tmp_path, project):
     library = tmp_path / "my.pretty"
     for file in (library / "3dmodels" / "a.step", project / "b.step"):
@@ -295,6 +256,11 @@ def test_where_kicad_looks_for_a_model(tmp_path, project):
     assert not model_is_lost("kicad-embed://a.step", library, project)
     # KiCad's own models may only be missing on this computer.
     assert not model_is_lost("${KICAD9_3DMODEL_DIR}/Resistor_SMD.3dshapes/R_0402_1005Metric.step", library, project)
+
+
+def _from_library(lib_id: str, project: Path | None = None) -> ImportedComponent:
+    drawing, symbol = library_symbol(lib_id, LibraryDiscovery(project_dir=project))
+    return LoadedPart(symbol.name, fields_of(symbol)[0], drawing, Drawing("")).component()
 
 
 class TestDerivedSymbols:
@@ -327,17 +293,11 @@ class TestDerivedSymbols:
         with pytest.raises(ValueError):
             SymbolLibrary.load(file).standalone(name)
 
-    def test_import_and_variant(self, file, project):
+    def test_from_its_library_into_the_project(self, file, project):
         (project / "sym-lib-table").write_text(f'(sym_lib_table (lib (name "chips")(type "KiCad")(uri "{file.as_posix()}")))')
-        found = import_from_symbol_lib("Child", "chips", project_dir=str(project))
-        assert found.success, found.error
-        saved = save_part(found.component, project_target(project))
+        saved = save_part(_from_library("chips:Child", project), project_target(project))
         copy = SymbolLibrary.load(saved.symbol_path)
         assert [s.name for s in copy.symbols] == ["Child"] and "extends" not in Path(saved.symbol_path).read_text()
-
-        made = add_variant("chips", "Child", "Child-B", {"Value": "B"}, project_dir=str(project))
-        assert made["success"], made
-        assert "extends" not in str(SymbolLibrary.load(file).find_by_name("Child-B").to_tree())
 
 
 @pytest.mark.kicad
@@ -351,7 +311,7 @@ def test_kicad_places_what_was_saved(tmp_path):
     if not body.is_file():
         pytest.skip("KiCad's 3D models are not installed")
 
-    part = import_from_symbol_lib("LM358", "Amplifier_Operational").component  # one that is derived from another
+    part = _from_library("Amplifier_Operational:LM358")  # one that is derived from another
     part.name = "LM358 (copy)"
     part.footprint_sexpr = _part(pads="12345678").footprint_sexpr
     part.model_paths = [body]

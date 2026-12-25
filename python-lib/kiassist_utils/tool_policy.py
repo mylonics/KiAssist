@@ -74,7 +74,7 @@ RULES: Dict[str, ToolRule] = {
         "library_search", "part_search", "part_lookup", "web_search", "web_read", "block_list", "block_draft",
         "design_check", "design_power_tree", "design_pinout", "design_bom", "design_compare",
         "order_check", "simulate_circuit", "datasheet_read", "calculate",
-        "design_firmware_pins", "design_bench_plan", "part_check_pins", "pcb_get_rules", "pcb_score_placement",
+        "design_firmware_pins", "design_bench_plan", "part_check_pins", "part_draw", "pcb_get_rules", "pcb_score_placement",
     ),
     # Schematics and boards.  What a draft does is only known from the draft
     # itself, see _review_draft.
@@ -115,7 +115,7 @@ _UNKNOWN = ToolRule(Access.DELETE, "Run {_tool}", ("path", "file_path", "project
 
 
 #: Reads that make a draft or change what the user sees.  Their order counts.
-_ONE_BY_ONE = frozenset({"kicad_draft", "block_draft", "kicad_show"})
+_ONE_BY_ONE = frozenset({"kicad_draft", "block_draft", "kicad_show", "part_draw"})
 
 
 def side_by_side(name: str) -> bool:
@@ -187,7 +187,7 @@ def review(name: str, arguments: Mapping[str, Any]) -> CallReview:
 
 
 #: The argument with which a tool reads something that need not belong to the project.
-_READS_FROM = {"datasheet_read": "source", "part_check_pins": "datasheet", "design_firmware_pins": "firmware"}
+_READS_FROM = {"datasheet_read": "source", "part_check_pins": "datasheet", "part_draw": "datasheet", "design_firmware_pins": "firmware"}
 
 
 def outside_read(name: str, arguments: Mapping[str, Any], project: Optional[Path]) -> Optional[Path]:
@@ -258,7 +258,7 @@ def annotations(name: str) -> Dict[str, bool]:
         "readOnlyHint": rule.access is Access.READ,
         "destructiveHint": rule.access is Access.DELETE,
         "openWorldHint": name in (
-            "web_search", "web_read", "part_search", "part_lookup", "part_import", "datasheet_read", "part_check_pins", "design_bom",
+            "web_search", "web_read", "part_search", "part_lookup", "part_import", "datasheet_read", "part_check_pins", "part_draw", "design_bom",
             "order_check", "router_install",
         ),
     }

@@ -360,7 +360,7 @@ class TestLoadingTools:
         before, after = model.tool_lists
         assert "web_search" not in before
         # At the end, so that a local model does not read the others again.
-        assert after == [*before, "web_search", "web_read", "part_search", "part_lookup", "part_import"]
+        assert after == [*before, "web_search", "web_read", "part_search", "part_lookup", "part_import", "part_draw"]
         assert ran == []
 
     def test_they_stay_for_the_rest_of_the_chat(self, api, monkeypatch, ran):  # noqa: F811

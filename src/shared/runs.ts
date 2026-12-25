@@ -1,10 +1,5 @@
 /** Keeps a copy of a run up to date with the backend's events. */
-import type { BackendEvent, RunState } from '../types/backend';
-
-/** When the current activity began, by this computer's clock. */
-export function activityStart(run: RunState): number {
-  return Date.now() - run.activity_ms;
-}
+import type { BackendEvent, RunPart, RunState, SessionMessage, StreamToolEntry } from '../types/backend';
 
 /** Apply *event* to *run*; events of other runs change nothing. */
 export function applyEvent(run: RunState, event: BackendEvent): void {
@@ -51,4 +46,49 @@ export function applyEvent(run: RunState, event: BackendEvent): void {
       run.log_id = event.log_id;
       break;
   }
+}
+
+/** What a finished step leaves behind that can be opened or taken back. */
+function outcomeOf(step: StreamToolEntry): { draft: string } | { drawn: string } | null {
+  if (step.running || step.is_error) return null;
+  if (step.name === 'kicad_place') return { draft: String(step.arguments.draft_id ?? '') };
+  if (step.name === 'part_draw') return { drawn: String(step.arguments.name ?? '') };
+  return null;
+}
+
+/** A piece of a reply as it is shown: steps in a row stand together, followed by what came of them. */
+export type Piece =
+  | { type: 'text' | 'user' | 'note'; text: string }
+  | { type: 'steps'; steps: StreamToolEntry[] }
+  | { type: 'draft'; id: string }
+  | { type: 'drawn'; name: string };
+
+export function piecesOf(parts: RunPart[], steps: StreamToolEntry[]): Piece[] {
+  const pieces: Piece[] = [];
+  let group: StreamToolEntry[] = [];
+  const flush = () => {
+    if (!group.length) return;
+    pieces.push({ type: 'steps', steps: group });
+    for (const outcome of group.map(outcomeOf)) {
+      if (outcome) pieces.push('draft' in outcome ? { type: 'draft', id: outcome.draft } : { type: 'drawn', name: outcome.drawn });
+    }
+    group = [];
+  };
+  for (const part of parts) {
+    if (part.type === 'tool') {
+      if (steps[part.index]) group.push(steps[part.index]);
+    } else if (part.text.trim()) {
+      flush();
+      pieces.push({ type: part.type, text: part.text });
+    }
+  }
+  flush();
+  return pieces;
+}
+
+/** A saved reply in order; chats of earlier versions only know its text and its tools. */
+export function savedPieces({ content, meta }: SessionMessage): Piece[] {
+  const steps = meta?.tool_history ?? [];
+  const text: RunPart[] = content ? [{ type: 'text', text: content }] : [];
+  return piecesOf(meta?.parts ?? [...text, ...steps.map((_, index) => ({ type: 'tool' as const, index }))], steps);
 }

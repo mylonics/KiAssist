@@ -1,8 +1,9 @@
 /** The changes that wait for an answer, large, one by one. */
 import { useState } from 'react';
 import { backend } from '../shared/backend';
+import { checkResult } from '../shared/drafts';
 import type { ApprovalChange, PictureComment, RunState } from '../types/backend';
-import { checkResult, Discard, DraftDetails, Placed, usePictures } from './Changes';
+import { Discard, DraftDetails, Placed, usePictures } from './Changes';
 import { Step } from './Message';
 import { PictureViewer } from './Picture';
 import { nameOf, useDock } from './store';

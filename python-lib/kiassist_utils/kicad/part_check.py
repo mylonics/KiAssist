@@ -33,7 +33,7 @@ from ..kicad_parser.symbol_lib import SymbolLibrary
 from .circuit import Part, reference_key
 from .session import KiCadError
 
-__all__ = ["PartChecks", "Subject", "compare_with_datasheet", "subject_of_library", "subject_of_part"]
+__all__ = ["PartChecks", "Subject", "compare_with_datasheet", "subject_of_drawing", "subject_of_library", "subject_of_part"]
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +77,11 @@ def subject_of_part(part: Part, project_dir: str | os.PathLike) -> Subject:
     return Subject(
         part.reference, part.lib_id, part.footprint, pins, _pads(part.footprint, project_dir), part.prefix in ("U", "IC"),
     )
+
+
+def subject_of_drawing(name: str, pins: Dict[str, str], footprint: str, project_dir: str | os.PathLike | None) -> Subject:
+    """Return a symbol that is in no library yet, with a footprint of the libraries."""
+    return Subject(name, name, footprint, pins, _pads(footprint, project_dir))
 
 
 def subject_of_library(symbol: str, footprint: str, project_dir: str | os.PathLike | None) -> Subject:

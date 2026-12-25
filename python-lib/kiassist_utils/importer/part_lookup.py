@@ -503,7 +503,7 @@ def _octopart_cad_models(
                 preview_symbol=_get_default(previews.get("symbol")),
                 preview_footprint=_get_default(previews.get("footprint")),
                 preview_3d=_get_default(previews.get("three_d")),
-                download_url=model.get("cad_source_url", ""),
+                download_url=model.get("cad_source_url") or "",
             )
         )
 
@@ -734,7 +734,7 @@ def import_by_part(
     # LCSC numbers (e.g. "C8734") are meaningless on Octopart; we need
     # the real MPN before querying Octopart.
     if lcsc and not mpn and not spn:
-        _progress("Resolving via JLCPCB…")
+        _progress("Asking JLCPCB…")
         try:
             jlcpcb_data = _jlcpcb_search(lcsc)
             if jlcpcb_data.get("found"):
@@ -752,7 +752,7 @@ def import_by_part(
 
     # --- Step 1: Octopart cross-reference (MPN/SPN only) ---
     if octopart_terms:
-        _progress("Querying Octopart…")
+        _progress("Asking Octopart…")
         try:
             octopart_data = lookup_part(octopart_terms[0])
             if not octopart_data.get("found"):
@@ -776,7 +776,7 @@ def import_by_part(
     if not lcsc_pn and not jlcpcb_data.get("found"):
         jlcpcb_query = mpn or spn or (octopart_data.get("mpn") or "")
         if jlcpcb_query:
-            _progress("Searching JLCPCB…")
+            _progress("Asking JLCPCB…")
             try:
                 jlcpcb_data = _jlcpcb_search(jlcpcb_query)
                 if jlcpcb_data.get("found") and jlcpcb_data.get("lcsc_pn"):
@@ -797,7 +797,7 @@ def import_by_part(
     # --- Step 3: Import via EasyEDA if we have an LCSC number ---
     easyeda_result: Optional[ImportResult] = None
     if lcsc_pn:
-        _progress("Importing from EasyEDA…")
+        _progress("Getting its drawings from EasyEDA…")
         try:
             from .lcsc_importer import import_lcsc, is_available
 

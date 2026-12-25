@@ -32,7 +32,12 @@ def cancel_scope(event: Optional[threading.Event]) -> Iterator[None]:
         _current.reset(token)
 
 
+def current_event() -> Optional[threading.Event]:
+    """Return what stops the surrounding call, to hand it to other threads."""
+    return _current.get()
+
+
 def is_cancelled() -> bool:
     """Return True when the surrounding tool call has been asked to stop."""
-    event = _current.get()
+    event = current_event()
     return event is not None and event.is_set()

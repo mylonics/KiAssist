@@ -38,7 +38,11 @@ function serialiseResult(result: any) {
   const meshes = [];
   const transfers: ArrayBuffer[] = [];
   for (const mesh of result.meshes) {
-    const entry: any = { color: mesh.color ?? null };
+    // Red, green and blue from 0 to 1. A face can have a color of its own, as the pins of a chip do.
+    const entry: any = {
+      color: mesh.color ?? null,
+      faces: (mesh.brep_faces ?? []).map(({ first, last, color }: any) => ({ first, last, color: color ?? null })),
+    };
 
     if (mesh.attributes?.position?.array) {
       const arr = new Float32Array(mesh.attributes.position.array);

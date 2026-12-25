@@ -54,7 +54,7 @@ from .kicad.firmware_pins import firmware_check
 from .kicad.fit_print import fit_print
 from .kicad.libraries import check_library
 from .kicad.order_check import check_for_order
-from .kicad.part_check import PartChecks, compare_with_datasheet, subject_of_library, subject_of_part
+from .kicad.part_check import PartChecks, compare_with_datasheet, subject_of_drawing, subject_of_library, subject_of_part
 from .kicad.part_search import search_parts
 from .kicad.pictures import design_picture
 from .kicad.placement import placement_of
@@ -1946,7 +1946,7 @@ def part_import(
         how = "replace" if overwrite else "add"
         saved = save_part(component, target, symbol=how, footprint=how, model=how)
     except PinMismatch as exc:
-        return _err(f"{exc} Nothing was saved. The user can save it anyway in KiAssist's importer.")
+        return _err(f"{exc} Nothing was saved. The user can save it anyway on KiAssist's page Parts.")
     except (KiCadError, OSError) as exc:
         return _err(f"part_import could not save the part: {exc}")
     payload["warnings"].extend(saved.warnings)
@@ -1955,6 +1955,81 @@ def part_import(
         "footprint_path": saved.footprint_path, "model_paths": saved.model_paths,
     }.items() if value})
     return _ok(payload)
+
+
+@_tool
+def part_draw(
+    name: str, pins: List[Dict[str, str]], datasheet: str, pages: str, footprint: str = "", description: str = "",
+    manufacturer: str = "", prefix: str = "U", project_path: str = "",
+) -> Dict[str, Any]:
+    """Draw the symbol of a part from the pin table of its datasheet.
+
+    Only for a part that has no symbol: look with ``library_search`` and
+    ``part_lookup`` or ``part_import`` first.  Read the table with
+    ``datasheet_read`` and copy every row for the package that is used, also
+    the exposed pad and the pins that are not connected.  Each row is looked
+    for on the pages.  When the result names a problem, read again and draw it
+    again under the same name.
+
+    Nothing is saved.  The user gets a button in the chat that opens the part
+    on the page Parts, compares it there, and saves or places it.
+
+    Args:
+        name:         The full part number.
+        pins:         ``{"number": "1", "name": "VIN", "type": "power_in"}``
+                      for each row.  Several pins of one row are ``"4, 7-9"``.
+                      An inverted name is ``~{RESET}``.  ``type`` is one of
+                      input, output, bidirectional, tri_state, passive, free,
+                      unspecified, power_in, power_out, open_collector,
+                      open_emitter, no_connect.  ``side`` (left, right, top,
+                      bottom) only where the usual one is wrong: supplies are
+                      on top, grounds at the bottom, inputs on the left,
+                      outputs on the right.
+        datasheet:    Address, file or id of the datasheet.
+        pages:        Where the table is, for example ``5`` or ``5-6``.
+        footprint:    The one for this package in KiCad's libraries, as
+                      ``LIBRARY:NAME`` from ``library_search``.
+        description:  What the part is, in a few words.
+        manufacturer: Its maker.
+        prefix:       Of the reference: ``U`` for a chip, ``J`` for a
+                      connector, ``Q`` for a transistor.
+        project_path: The open project, for its datasheets and libraries.
+    """
+    from .importer.drawn_symbol import draw_symbol, drawn_parts, read_pins
+    from .importer.loaded_part import Drawing, LoadedPart, library_footprint
+    from .importer.models import FieldSet
+
+    name = " ".join(str(name).split())
+    if not name:
+        return _err("Say which part it is.")
+    try:
+        drawn = read_pins(pins)
+        folder = find_design(project_path).folder if project_path else None
+        sheet = datasheets.find_datasheet(datasheet, project_path or None)
+
+        def page_text(page: int) -> str:
+            return "\n".join(shown["text"] for shown in datasheets.read_pages(sheet, page)["pages"])
+
+        numbers = [shown["page"] for shown in datasheets.read_pages(sheet, pages)["pages"]]
+        subject = subject_of_drawing(name, {pin.number: pin.name for pin in drawn}, footprint, folder)
+        found = compare_with_datasheet(subject, [{"pin": pin.number, "name": pin.name} for pin in drawn], numbers, page_text)
+        drawing = library_footprint(footprint, LibraryDiscovery(folder), str(folder) if folder else None) if footprint else Drawing("")
+    except (KiCadError, OSError) as exc:
+        return _err(str(exc))
+    problems = [*found["wrong"], *found["unclear"]]
+    part = LoadedPart(
+        name, FieldSet(
+            mpn=name, value=name, manufacturer=manufacturer, description=description, reference=prefix,
+            datasheet=sheet.source if sheet.source.startswith("http") else "",
+        ),
+        Drawing(draw_symbol(name, drawn, prefix), source=f"Drawn from page {pages} of the datasheet"), drawing,
+        source="Drawn by the assistant", warnings=problems,
+    )
+    drawn_parts.keep(part)
+    return _ok({
+        "part": name, "pins": len(drawn), "footprint": footprint, "in_datasheet": not problems, "problems": problems,
+        "notes": found["notes"], "next": "The user can open it from the chat. It is not saved yet.",
+    })
 
 
 @_tool

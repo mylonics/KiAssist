@@ -1,132 +1,75 @@
 <script setup lang="ts">
-/** The design of the open project: checks, supplies, parts, orders and versions. */
+/** The design of the open project: what is left to do, and its checks, parts, orders and versions. */
+import { computed } from 'vue';
 import { useDesign, type DesignTab } from '../composables/useDesign';
+import { useProject } from '../composables/useProject';
+import DesignBoard from './design/DesignBoard.vue';
 import DesignCheck from './design/DesignCheck.vue';
 import DesignOrder from './design/DesignOrder.vue';
+import DesignOverview from './design/DesignOverview.vue';
 import DesignParts from './design/DesignParts.vue';
 import DesignSupplies from './design/DesignSupplies.vue';
 import DesignVersions from './design/DesignVersions.vue';
 
-const emit = defineEmits<{ ask: [text: string] }>();
-const { tab, busy, stage, error, close, stop } = useDesign();
+const { tab, busy, stage, error, review, outdated, stop, startCheck } = useDesign();
+const { project } = useProject();
 
 const TABS: { id: DesignTab; title: string; view: object }[] = [
+  { id: 'overview', title: 'Overview', view: DesignOverview },
   { id: 'check', title: 'Check', view: DesignCheck },
-  { id: 'supplies', title: 'Supplies and pins', view: DesignSupplies },
+  { id: 'board', title: 'Board', view: DesignBoard },
   { id: 'parts', title: 'Parts list', view: DesignParts },
   { id: 'order', title: 'Order', view: DesignOrder },
   { id: 'versions', title: 'Versions', view: DesignVersions },
+  { id: 'supplies', title: 'Supplies and pins', view: DesignSupplies },
 ];
-
-/** Tabs are changed with the arrow keys, as everywhere else. */
-function move(event: KeyboardEvent, step: number) {
-  const index = TABS.findIndex(entry => entry.id === tab.value);
-  const next = (index + step + TABS.length) % TABS.length;
-  tab.value = TABS[next].id;
-  ((event.currentTarget as HTMLElement).children[next] as HTMLElement).focus();
-}
+const view = computed(() => TABS.find(entry => entry.id === tab.value)?.view);
 </script>
 
 <template>
   <div class="design">
-    <header>
-      <div role="tablist" aria-label="Design" @keydown.left="move($event, -1)" @keydown.right="move($event, 1)">
-        <button
-          v-for="entry in TABS" :id="`design-tab-${entry.id}`" :key="entry.id" role="tab" :aria-selected="entry.id === tab"
-          :tabindex="entry.id === tab ? 0 : -1" @click="tab = entry.id"
-        >{{ entry.title }}</button>
-      </div>
-      <button class="back" @click="close">Back to the chat</button>
+    <header class="row">
+      <h2>Design</h2>
+      <nav class="tabs row" aria-label="Design">
+        <button v-for="entry in TABS" :key="entry.id" type="button" :aria-current="entry.id === tab ? 'page' : undefined" @click="tab = entry.id">{{ entry.title }}</button>
+      </nav>
+      <template v-if="project && tab === 'overview'">
+        <span v-if="review?.finished && outdated.check" class="quiet push">The design has changed since the check</span>
+        <button type="button" :class="['primary', { push: !(review?.finished && outdated.check) }]" :disabled="review?.running" @click="startCheck(false)">
+          {{ review?.running ? 'Checking…' : review?.path ? 'Check again' : 'Check the design' }}
+        </button>
+      </template>
     </header>
-    <div class="content" role="tabpanel" :aria-labelledby="`design-tab-${tab}`">
+    <div class="page">
       <p v-if="error" class="problem" role="alert">{{ error }}</p>
-      <div v-if="busy" class="working">
-        <span role="status">{{ stage || 'Reading the design' }}…</span>
-        <button @click="stop">Stop</button>
-      </div>
-      <component :is="TABS.find(entry => entry.id === tab)?.view" @ask="(text: string) => emit('ask', text)" />
+      <div v-if="busy && tab !== 'overview'" class="working"><span role="status">{{ stage || 'Reading the design' }}…</span><button type="button" @click="stop">Stop</button></div>
+      <component :is="view" v-if="project" :key="project.path" />
+      <p v-else class="quiet">Open a project first. Its name is at the top on the left.</p>
     </div>
   </div>
 </template>
 
 <style scoped>
 .design {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  color: var(--text-primary);
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-height: 0;
 }
 header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 0.5rem;
-  padding: 0 0.75rem;
-  border-bottom: 1px solid var(--border-color);
-  background: var(--bg-secondary);
+  flex-wrap: wrap;
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--line);
 }
-[role='tablist'] {
-  display: flex;
-  overflow-x: auto;
+.tabs {
+  flex-wrap: wrap;
+  gap: 2px;
 }
-button {
-  font: inherit;
-  font-size: 0.8125rem;
-  color: var(--text-primary);
-  white-space: nowrap;
-  cursor: pointer;
+.tabs button {
+  border-color: transparent;
 }
-button:focus-visible {
-  outline: 2px solid var(--accent-color);
-  outline-offset: -2px;
-}
-[role='tab'] {
-  padding: 0.75rem 0.625rem;
-  border: 0;
-  border-bottom: 2px solid transparent;
-  background: none;
-  color: var(--text-secondary);
-}
-[role='tab'][aria-selected='true'] {
-  border-bottom-color: var(--accent-color);
-  color: var(--text-primary);
+.tabs button[aria-current] {
+  border-color: var(--line);
+  background: var(--raised);
   font-weight: 600;
-}
-.back,
-.working button {
-  padding: 0.25rem 0.625rem;
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-md);
-  background: var(--bg-primary);
-}
-.content {
-  flex: 1;
-  overflow-y: auto;
-  padding: 1rem;
-  font-size: 0.875rem;
-  line-height: 1.45;
-}
-.content > * {
-  max-width: 64rem;
-}
-.working {
-  position: sticky;
-  top: -1rem;
-  z-index: 1;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  margin-bottom: 0.75rem;
-  padding: 0.5rem 0.75rem;
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-md);
-  background: var(--bg-secondary);
-}
-.problem {
-  margin-bottom: 0.75rem;
-  padding: 0.25rem 0 0.25rem 0.5rem;
-  border-left: 3px solid #b91c1c;
-  overflow-wrap: anywhere;
 }
 </style>

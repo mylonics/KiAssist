@@ -1,0 +1,618 @@
+/* The chat, as the window and the dock show it. */
+.chat {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 12px 10px;
+}
+
+.nothing {
+  display: grid;
+  gap: 8px;
+  padding: 24px 6px;
+}
+
+.question {
+  display: grid;
+  justify-items: end;
+  gap: 2px;
+}
+
+.question .quiet {
+  font-size: 12px;
+}
+
+.bubble {
+  max-width: 88%;
+  padding: 7px 11px;
+  border-radius: 12px 12px 3px 12px;
+  background: var(--accent);
+  color: var(--on-accent);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.reply {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+
+.text {
+  overflow-wrap: anywhere;
+}
+
+.text > :first-child {
+  margin-top: 0;
+}
+
+.text > :last-child {
+  margin-bottom: 0;
+}
+
+.text p,
+.text ul,
+.text ol,
+.text table {
+  margin: 0 0 8px;
+}
+
+.text ul,
+.text ol {
+  padding-inline-start: 20px;
+  list-style: revert;
+}
+
+.text h1,
+.text h2,
+.text h3,
+.text h4 {
+  margin: 12px 0 4px;
+  font-size: 14px;
+}
+
+.text table {
+  display: block;
+  overflow-x: auto;
+  border-collapse: collapse;
+}
+
+.text th,
+.text td {
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  text-align: start;
+}
+
+.text pre code.hljs {
+  padding: 0;
+  background: none;
+  color: inherit;
+}
+
+.text .name {
+  padding: 0;
+  border: 0;
+  border-bottom: 1px dotted currentcolor;
+  border-radius: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+}
+
+.text .name:hover:not(:disabled) {
+  background: var(--tint);
+}
+
+.question .edit {
+  margin-inline-start: 8px;
+  font-size: 12px;
+}
+
+.sent-images,
+.thumbs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sent-images {
+  justify-content: flex-end;
+}
+
+.sent-images img {
+  max-width: 160px;
+  max-height: 120px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.thoughts .text {
+  margin-top: 4px;
+  color: var(--muted);
+}
+
+/* Steps */
+
+.steps {
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.steps:empty {
+  display: none;
+}
+
+.step + .step {
+  border-top: 1px solid var(--line);
+}
+
+.step summary {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 6px 10px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.step summary::-webkit-details-marker {
+  display: none;
+}
+
+.step summary:hover {
+  background: var(--raised);
+}
+
+.step summary:focus-visible {
+  outline-offset: -2px;
+}
+
+.step > :not(summary) {
+  margin-inline: 10px;
+}
+
+.step > :last-child {
+  margin-bottom: 8px;
+}
+
+.dot {
+  display: inline-block;
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--good);
+}
+
+.dot.busy {
+  background: var(--accent);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.dot.failed {
+  background: var(--bad);
+}
+
+.dot.off {
+  background: var(--muted);
+}
+
+@keyframes pulse {
+  50% {
+    opacity: 0.25;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dot.busy {
+    animation: none;
+  }
+}
+
+.step .what {
+  flex: none;
+  max-width: 70%;
+}
+
+.step .result {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  text-align: end;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Changes */
+
+.card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.approval {
+  border-color: var(--accent);
+}
+
+.approval.removes {
+  border-color: var(--bad);
+}
+
+.approval h3 + .quiet {
+  margin-top: -8px;
+}
+
+.picture {
+  margin-inline: -10px;
+  background: #fff;
+}
+
+.picture svg {
+  display: block;
+  width: 100%;
+  height: 210px;
+}
+
+.picture.loading {
+  display: grid;
+  place-items: center;
+  height: 210px;
+  color: #5c6370;
+}
+
+figcaption {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.mark {
+  fill: none;
+  stroke-width: 2px;
+}
+
+.mark.added {
+  fill: #15803d1f;
+  stroke: #15803d;
+}
+
+.mark.changed {
+  stroke: #b45309;
+  stroke-dasharray: 6 3;
+}
+
+.mark.removed {
+  stroke: #b91c1c;
+  stroke-dasharray: 2 3;
+}
+
+.changes,
+.more ul {
+  display: grid;
+  gap: 3px;
+  overflow-wrap: anywhere;
+}
+
+.more summary {
+  cursor: pointer;
+}
+
+.more ul {
+  margin-top: 4px;
+  padding-inline-start: 14px;
+}
+
+.tag {
+  margin-inline-end: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bad);
+  color: var(--bg);
+  font-size: 12px;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.actions button {
+  padding-inline: 8px;
+}
+
+.actions .primary {
+  flex: 1 1 auto;
+}
+
+.placed {
+  padding: 6px 10px;
+}
+
+.placed .title {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.placed .title:hover {
+  background: none;
+  text-decoration: underline;
+}
+
+.reason {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Questions and plans */
+
+.bullets,
+.plan-list {
+  display: grid;
+  gap: 4px;
+  padding-inline-start: 18px;
+  list-style: revert;
+}
+
+.plan {
+  margin: 0 10px 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.reply .plan {
+  margin: 0;
+}
+
+.plan summary {
+  display: flex;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.plan summary b {
+  flex: none;
+  max-width: 55%;
+}
+
+.plan summary .quiet {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-align: end;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plan-steps {
+  display: grid;
+  gap: 4px;
+  max-height: 220px;
+  margin-top: 6px;
+  overflow: auto;
+}
+
+.plan-steps li {
+  display: flex;
+  gap: 7px;
+}
+
+.plan-steps li > :first-child {
+  flex: none;
+  width: 1em;
+  color: var(--accent);
+}
+
+.plan-steps .done > :first-child {
+  color: var(--good);
+}
+
+.plan-steps .done,
+.plan-steps .skipped,
+.plan-steps em {
+  color: var(--muted);
+}
+
+/* Composer */
+
+.waiting {
+  display: grid;
+  gap: 6px;
+  max-height: 160px;
+  margin: 0 10px 8px;
+  overflow: auto;
+}
+
+.waiting li {
+  padding: 6px 10px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+}
+
+.waiting .quiet,
+.waiting button {
+  font-size: 12px;
+}
+
+.waiting .row {
+  justify-content: space-between;
+}
+
+.waiting p {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.notice {
+  margin: 0 10px 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--raised);
+  overflow-wrap: anywhere;
+}
+
+.composer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  margin: 0 10px 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.composer:focus-within {
+  border-color: var(--accent);
+}
+
+.composer.dropping {
+  border-style: dashed;
+  border-color: var(--accent);
+}
+
+.composer .tools {
+  flex-wrap: wrap;
+}
+
+.composer .send {
+  margin-inline-start: auto;
+}
+
+.thumbs span {
+  position: relative;
+}
+
+.thumbs img {
+  display: block;
+  width: 52px;
+  height: 52px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  object-fit: cover;
+}
+
+.thumbs button {
+  position: absolute;
+  inset: -6px -6px auto auto;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 50%;
+  line-height: 1;
+}
+
+.icon {
+  flex: none;
+  padding: 3px 5px;
+  border: 0;
+}
+
+.icon svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.composer textarea {
+  width: 100%;
+  padding: 0;
+  resize: none;
+  border: 0;
+  outline: 0;
+  background: none;
+  line-height: 1.5;
+}
+
+.composer textarea::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+.mode select {
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.mode option {
+  background: var(--bg);
+}
+
+.composer .model {
+  flex: 1 1 60px;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: end;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 1px 8px;
+  border-radius: 6px;
+  background: var(--tint);
+  color: var(--accent);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.chip.plain {
+  background: var(--raised);
+  color: var(--muted);
+}
+
+.chip button {
+  margin-inline: 4px -6px;
+  padding: 0 6px;
+  border: 0;
+  background: none;
+}
+
+/* Earlier chats */
+
+.chats button {
+  display: grid;
+  width: 100%;
+  padding: 9px 12px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.chats button[aria-current='true'] {
+  background: var(--tint);
+}

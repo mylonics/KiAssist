@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from types import MappingProxyType
 from typing import Any, Callable, Dict, Mapping
 
 from .chat_tools import ASK_USER_NAME, PROPOSE_PLAN_NAME, UPDATE_PLAN_NAME
@@ -77,6 +78,7 @@ _RUNNING: Dict[str, str] = {
     "part_search": "Looking for parts",
     "part_lookup": "Looking the part up",
     "part_import": "Importing the part",
+    "part_draw": "Drawing the symbol",
     ASK_USER_NAME: "Asking you",
     PROPOSE_PLAN_NAME: "Making a plan",
     UPDATE_PLAN_NAME: "Following the plan",
@@ -187,11 +189,12 @@ _DONE: Dict[str, Callable[[Any], str]] = {
     "web_search": lambda d: count(len(d["sources"] if "sources" in d else d["results"]), "page"),
     "web_read": lambda d: d["title"] or d["address"],
     "part_search": lambda d: f"{len(d['in_design']) + len(d['in_libraries']) + len(d['found'])} found",
+    "part_draw": lambda d: f"{d['part']}, {count(d['pins'], 'pin')}" + (f", {count(len(d['problems']), 'problem')}" if d["problems"] else ""),
     "project_requirement": lambda d: count(len(d["requirements"]), "requirement"),
 }
 
 
-def outcome(name: str, content: str, is_error: bool) -> str:
+def outcome(name: str, content: str, is_error: bool, arguments: Mapping[str, Any] = MappingProxyType({})) -> str:
     """Return the result of a call in a few words."""
     if content == DECLINED:
         return "You declined"
@@ -208,7 +211,10 @@ def outcome(name: str, content: str, is_error: bool) -> str:
         return "You answered" if isinstance(answer, dict) else "You skipped it"
     if name == PROPOSE_PLAN_NAME:
         return "You agreed" if content.startswith("The user agreed") else "You want another plan"
-    if name in (UPDATE_PLAN_NAME, LOAD_TOOLS_NAME, LOAD_SKILL_NAME, PAGE_TOOL_NAME):
+    if name == UPDATE_PLAN_NAME:
+        state = arguments.get("state")
+        return f"Step {arguments.get('step')} {'started' if state == 'doing' else state}"
+    if name in (LOAD_TOOLS_NAME, LOAD_SKILL_NAME, PAGE_TOOL_NAME):
         return "Done"
     data = answer.get("data", answer) if isinstance(answer, dict) else answer
     try:

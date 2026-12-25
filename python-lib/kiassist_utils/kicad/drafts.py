@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import functools
 import logging
+import re
 import tempfile
 import threading
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 from . import saved_drafts, session
 from .board_edits import SYNC, BoardEditor, sync_settings
@@ -29,7 +30,7 @@ from .design import (
     Design, Files, editor_of, find_design, format_version, read_current, read_open, read_saved, replace_files, write_copy,
 )
 from .geometry import MM, Box, item_box
-from .pictures import Picture, board_picture, sheet_pictures
+from .pictures import Picture, board_pictures, sheet_pictures
 from .placement import compare_placements, score_of
 from .legibility import check_legibility
 from .requirements_check import Requirements, check_requirements
@@ -220,32 +221,103 @@ def _named_near(places: Sequence[Tuple[str, Box]], x: float, y: float) -> List[s
     return list(dict.fromkeys(name for far, _size, name in close if far <= 8 * MM))[:3]
 
 
+def _other_footprints(changes: ChangeSet) -> Dict[str, Tuple[str, str]]:
+    """Return the parts that get another footprint, with the names of the old and the new one."""
+    def named(items: Iterable[Item]) -> Dict[str, str]:
+        found = [item.wrapper for item in items if item.kind == "FootprintInstance"]
+        return {one.reference_field.text.value: one.definition.id.name for one in found}
+
+    old = named([*changes.removed, *(before for before, _ in changes.updated)])
+    new = named([*changes.created, *(after for _, after in changes.updated)])
+    return {name: (old[name], new[name]) for name in sorted(old, key=reference_key) if name and new.get(name, old[name]) != old[name]}
+
+
+def _new_parts(changes: ChangeSet) -> List[Item]:
+    """Return the footprints of parts that the board did not have."""
+    exchanged = _other_footprints(changes)
+    return [
+        item for item in changes.created
+        if item.kind == "FootprintInstance" and item.wrapper.reference_field.text.value not in exchanged
+    ]
+
+
+def _what_an_update_shows(changes: ChangeSet) -> Tuple[ChangeSet, List[Item]]:
+    """Return the changes of an update that can be seen on a board, and the new parts among them.
+
+    Parts that only got another value or net look as before.
+    """
+    new, exchanged = _new_parts(changes), _other_footprints(changes)
+    seen = tuple(pair for pair in changes.updated if any(name in exchanged for name in _references([pair[1]])))
+    visible = ChangeSet(changes.created, changes.removed, seen)
+    return (visible if visible else changes), new
+
+
+def _without_new_parts(issues: List[Issue], changes: ChangeSet) -> List[Issue]:
+    """Leave out what a DRC says about parts that KiCad put into the corner of the page."""
+    new = {name for item in _new_parts(changes) for name in (item.id, *(pad.id.value for pad in item.wrapper.definition.pads))}
+    return [issue for issue in issues if new.isdisjoint(issue.ids)]
+
+
 def _describe_sync(changes: ChangeSet, nets: Dict[Tuple[str, str], Tuple[str, str]]) -> List[str]:
-    added, removed = _references(changes.created), _references(changes.removed)
-    updated = [n for n in _references([after for _, after in changes.updated]) if n not in added]
+    exchanged = _other_footprints(changes)
+    added, removed = ([name for name in _references(items) if name not in exchanged] for items in (changes.created, changes.removed))
+    updated = [n for n in _references([after for _, after in changes.updated]) if n not in added and n not in exchanged]
     connected = {reference for reference, _ in nets} - set(added)
     said = []
     if added:
         said.append(f"Add {', '.join(added)} from the schematic")
     if removed:
         said.append(f"Remove {', '.join(removed)}, not in the schematic any more")
+    said += [f"Give {name} the footprint {new} instead of {old}" for name, (old, new) in exchanged.items()]
     if connected:
         said.append(f"Change the nets of {', '.join(sorted(connected, key=reference_key))}")
-    if rest := [name for name in updated if name not in connected]:
+    values = {
+        name: (before.wrapper.value_field.text.value, after.wrapper.value_field.text.value)
+        for before, after in changes.updated if after.kind == "FootprintInstance"
+        and (name := after.wrapper.reference_field.text.value) in updated
+    }
+    revalued = {name: values[name] for name in updated if name in values and values[name][0] != values[name][1]}
+    said += [f"Set {name} value to {new} instead of {old}" for name, (old, new) in revalued.items()]
+    if rest := [name for name in updated if name not in connected and name not in revalued]:
         said.append(f"Refresh the fields of {len(rest)} part{'s' if len(rest) > 1 else ''} from the schematic")
     return said
 
 
+#: What KiCad's report of an update says about problems.  It does not mark these lines, and most others are routine.
+_PROBLEM = re.compile(
+    r"Cannot |Could not |Warning: |Invalid |Symbol .* has pins with no number|Copper zone .* has no pads connected"
+    r"|Via connected to unknown net|Found a footprint matching|Net chain assignment|\S+ pad \S+ not found in "
+)
+_NO_PIN = re.compile(r"No net found for component (\S+) pad (\S+) \(no pin")
+
+
+def _problems_of_update(answer: Any) -> List[str]:
+    """Return what went wrong when KiCad updated a board, by its report."""
+    count = answer.error_count + answer.warning_count
+    if not count:
+        return []
+    lines = [line.strip() for line in answer.report.splitlines()]
+    said = [line for line in dict.fromkeys(lines) if _PROBLEM.match(line)]
+    without_pin: Dict[str, List[str]] = {}
+    for line in lines:
+        if found := _NO_PIN.match(line):
+            without_pin.setdefault(found[1], []).append(found[2])
+    for reference, pads in without_pin.items():
+        pads.sort(key=reference_key)
+        one = len(pads) == 1
+        said.append(
+            f"{reference} pad{'' if one else 's'} {', '.join(pads[:12])}{f' and {len(pads) - 12} more' if len(pads) > 12 else ''} "
+            f"ha{'s' if one else 've'} no pin in the schematic. A unit of {reference} may be missing there."
+        )
+    # The report is in KiCad's language.
+    return _cut(said) if said else [f"KiCad reports {count} problem{'s' if count > 1 else ''} with the update."]
+
+
 def _sync_notes(answer: Any, board: Any, schematic: Any, settings: Any) -> List[str]:
     """Say what is left to do after a board was updated from its schematic."""
-    said = []
-    if problems := answer.error_count + answer.warning_count:
-        lines = [line.strip() for line in answer.report.splitlines()]
-        said += [line for line in lines if line.startswith(("Error", "Warning"))][:10] or [
-            f"KiCad reports {problems} problem{'s' if problems > 1 else ''} with the update."
-        ]
+    said = _problems_of_update(answer)
     if answer.new_footprint_count:
-        said.append("New parts are at the corner of the page. They still have to be placed.")
+        said.append("New parts are at the corner of the page. They still have to be placed and connected.")
     known = {symbol.reference for symbol in schematic.get_symbols()}
     extra = sorted({
         name for footprint in board.get_footprints()
@@ -327,12 +399,14 @@ class DraftStore:
     @_plain_errors
     def make(
         self, path: str, changes: Sequence[Dict[str, Any]], nets: Optional[Sequence[str]] = None,
-        about: Sequence[str] = (),
+        about: Sequence[str] = (), source: Optional[Files] = None,
     ) -> Draft:
         """Work out *changes* on a copy of the design at *path*.
 
         With *nets* it is an error when a pin joins or leaves any other net.
         *about* is what the user should know of how the changes came about.
+        *source* is the schematic to update a board from, when it is not the
+        one that is there: that of a draft that comes first.
         """
         if isinstance(changes, (str, dict)) or not changes:
             raise EditError('changes must be a list, for example [{"action": "add_symbol", ...}].')
@@ -346,15 +420,14 @@ class DraftStore:
             sync = sync_settings(changes[0])
 
         before = read_current(design)
-        source: Files = {}
         with tempfile.TemporaryDirectory(prefix="kiassist-draft-", ignore_cleanup_errors=True) as folder:
             work = Path(folder).resolve()
             root = write_copy(design, before, work)
             if sync:
-                source = read_current(design.partner())
+                source = source or read_current(design.partner())
                 write_copy(design.partner(), source, work)
             draft = self._work_out(design, root, changes, sync, nets)
-            draft.before, draft.source = dict(before), source
+            draft.before, draft.source = dict(before), source or {}
             draft.path, draft.edits = str(path), [dict(change) for change in changes]
             if design.is_board:
                 draft.after = {root.name: root.read_bytes()}
@@ -490,6 +563,8 @@ class DraftStore:
             added, fixed = (
                 new_and_fixed_on_board(old_issues, old, issues, new) if design.is_board else new_and_fixed(old_issues, issues)
             )
+            if sync:
+                added, issues = _without_new_parts(added, changed), _without_new_parts(issues, changed)
             document.save()
             sheets = {
                 sheet_key(sheet): Sheet(
@@ -507,7 +582,7 @@ class DraftStore:
     def _draw(draft: Draft, root: Path, sheets: Optional[Dict[str, Sheet]] = None) -> List[Picture]:
         try:
             if draft.design.is_board:
-                return [board_picture(root, draft.changes)] if draft.changes else []
+                return board_pictures(root, *(_what_an_update_shows(draft.changes) if draft.sync else (draft.changes,)))
             return sheet_pictures(root, draft.sheets if sheets is None else sheets, draft.changes)
         except (OSError, ValueError) as exc:
             logger.warning("No picture of the draft: %s", exc)

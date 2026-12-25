@@ -10,7 +10,7 @@ Handles:
 from __future__ import annotations
 
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 from .models import FieldSet
 
@@ -98,7 +98,7 @@ _JUNK_FIELDS: frozenset = frozenset(
 )
 
 
-def _normalize_field_name(raw: str) -> str:
+def normalize_field_name(raw: str) -> str:
     """Return the canonical field name for *raw*, or *raw* unchanged."""
     return _FIELD_ALIASES.get(raw.strip().lower(), raw.strip())
 
@@ -146,7 +146,7 @@ def normalize_fields(raw_fields: Dict[str, str]) -> FieldSet:
     for name, value in raw_fields.items():
         if not value or not value.strip():
             continue
-        norm_name = _normalize_field_name(name)
+        norm_name = normalize_field_name(name)
         # Skip junk / supplier metadata fields
         if norm_name.lower() in _JUNK_FIELDS or norm_name.lower() == "~":
             continue

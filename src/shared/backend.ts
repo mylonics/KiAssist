@@ -4,7 +4,7 @@
  * Used by the app's window, the dock and the panel inside KiCad.  The key
  * comes with the page's address, after the #, which is never sent anywhere.
  */
-import type { BackendApi, BackendEvent } from '../types/backend';
+import type { BackendApi, BackendEvent, DockView } from '../types/backend';
 
 const STORED_KEY = 'kiassist-key';
 
@@ -18,6 +18,9 @@ if (key) sessionStorage.setItem(STORED_KEY, key); // survives a changed #
 /** Where this page is shown: `panel` in KiCad, `window` for the floating dock. */
 export const place = readOption('place') ?? '';
 
+/** The page that the dock opens with, if one was asked for. */
+export const startView = (readOption('view') ?? '') as DockView | '';
+
 export function hasBackend(): boolean {
   return Boolean(key);
 }
@@ -25,7 +28,36 @@ export function hasBackend(): boolean {
 /** The backend answered with an error, or did not answer. */
 export class BackendError extends Error {}
 
+/** A call that was answered, for the log for developers. */
+export interface Call {
+  method: string;
+  args: unknown[];
+  result?: unknown;
+  error?: string;
+  started: number;
+  milliseconds: number;
+}
+
+/** Called after each call.  Nobody listens unless the log is shown. */
+export const callListeners = new Set<(call: Call) => void>();
+
 async function call(method: string, args: unknown[]): Promise<unknown> {
+  if (!callListeners.size) return ask(method, args);
+  const started = Date.now();
+  const tell = (how: Pick<Call, 'result' | 'error'>) => callListeners.forEach(
+    listener => listener({ method, args, started, milliseconds: Date.now() - started, ...how }),
+  );
+  try {
+    const result = await ask(method, args);
+    tell({ result });
+    return result;
+  } catch (reason) {
+    tell({ error: String(reason) });
+    throw reason;
+  }
+}
+
+async function ask(method: string, args: unknown[]): Promise<unknown> {
   let response: Response;
   try {
     response = await fetch(`/api/${method}`, {

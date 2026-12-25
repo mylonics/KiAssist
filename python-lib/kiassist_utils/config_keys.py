@@ -23,13 +23,16 @@ class ConfigKeys:
     # Steps a reply may take before it asks whether to go on
     STEP_LIMIT = "chat_step_limit"
 
-    # Persisted library paths
+    # New parts: into the "project" or the "library" of the user, which is
+    # given by its names in KiCad or its paths
+    NEW_PARTS_GO = "new_parts_go"
     LAST_SYM_LIB = "last_sym_lib"
     LAST_FP_LIB = "last_fp_lib"
     LAST_MODELS_DIR = "last_models_dir"
 
-    # Symbol field defaults
+    # Fields of new symbols (importer/loaded_part.py), and the symbols of resistors, capacitors…
     SYMBOL_FIELD_DEFAULTS = "symbol_field_defaults"
+    SIMPLE_PART_SYMBOLS = "simple_part_symbols"
 
     # Local llama.cpp engine / Gemma server
     LLAMA_BACKEND = "llama_backend"            # auto | cpu | vulkan | cuda | metal
