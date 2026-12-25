@@ -1,12 +1,13 @@
 <script setup lang="ts">
 /** The window for a change that waits for an answer: what led to it, its drawing, and the answer. */
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import PlacedDraft from '../components/chat/PlacedDraft.vue';
 import ToolStep from '../components/chat/ToolStep.vue';
+import ReviewQuestion from '../components/review/ReviewQuestion.vue';
 import { useChat } from '../composables/useChat';
 import { useObserved } from '../composables/useObserved';
+import { backend } from '../shared/backend';
 import { count } from '../shared/partWork';
-import ReviewQuestion from './ReviewQuestion.vue';
 
 const chat = useObserved(useChat());
 const run = computed(() => chat.value.run);
@@ -19,6 +20,12 @@ const placed = computed(() => [...new Set(
 const request = computed(() => {
   const approval = run.value?.approval;
   return approval?.changes.some(change => change.draft) ? approval : null;
+});
+/** The answer that was given here: with comments the window stays open for the corrected draft. */
+const correct = ref<boolean | null>(null);
+watch(request, (now) => {
+  if (!now && correct.value === false) void backend.close_review().catch(() => null);
+  correct.value = null;
 });
 /** In a small window the run is folded, so that the drawing has the room. */
 const open = ref(false);
@@ -35,7 +42,7 @@ const open = ref(false);
       <div class="steps"><ToolStep v-for="(step, index) in steps" :key="index" :step="step" :since="chat.activitySince" /></div>
       <PlacedDraft v-for="id in placed" :key="id" :draft-id="id" />
     </nav>
-    <ReviewQuestion v-if="request" :key="request.id" :request="request" />
+    <ReviewQuestion v-if="request" :key="request.id" :request="request" @answer="correct = $event" />
     <div v-else class="viewer loading">{{ chat.connected ? 'No change is waiting for your answer.' : 'KiAssist is not running.' }}</div>
   </div>
 </template>

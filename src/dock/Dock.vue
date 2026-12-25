@@ -1,6 +1,7 @@
 <script setup lang="ts">
 /** The dock: the chat beside KiCad, which knows what is selected there, and pages for parts, the board and the check. */
 import { computed, ref, watch } from 'vue';
+import BesideChat from '../components/beside/BesideChat.vue';
 import ChatPane from '../components/chat/ChatPane.vue';
 import DesignCheck from '../components/design/DesignCheck.vue';
 import Notices from '../components/Notices.vue';
@@ -9,6 +10,7 @@ import { useBoard } from '../composables/useBoard';
 import { useDesign } from '../composables/useDesign';
 import { useObserved } from '../composables/useObserved';
 import { place } from '../shared/backend';
+import { nameOf } from '../shared/drafts';
 import { errorsOf } from '../shared/findings';
 import type { DockView } from '../types/backend';
 import BoardActions from './BoardActions.vue';
@@ -16,7 +18,7 @@ import BoardPage from './BoardPage.vue';
 import PartActions from './PartActions.vue';
 import { parts } from './parts';
 import PartsPage from './PartsPage.vue';
-import { nameOf, useDock } from './useDock';
+import { useDock } from './useDock';
 
 const { view, earlier, chat, documents, projectName, otherProject, hasBoardPage, useProject, ask, openMainWindow, draftBoard } = useDock();
 const board = useObserved(useBoard());
@@ -25,6 +27,7 @@ const { review, error } = useDesign();
 provideAround({
   chatShown: computed(() => view.value === 'chat'), forDevelopers: ref(false), ask, draftBoard,
   openSettings: (provider = '') => openMainWindow(provider),
+  review: () => void chat.value.review(),
   showDrawn(name) {
     view.value = 'parts';
     void parts.openDrawn(name);
@@ -75,13 +78,13 @@ const tabs = computed(() => VIEWS.filter(([name]) => name !== 'board' || hasBoar
     </header>
 
     <!-- The chat stays, so that a reply goes on while another page is shown. -->
-    <ChatPane v-show="view === 'chat'" ref="pane" v-model:earlier="earlier">
+    <BesideChat v-show="view === 'chat'"><ChatPane ref="pane" v-model:earlier="earlier">
       <template #empty>
         <p v-if="documents.length || place === 'panel'">Select something in KiCad and say what should happen with it, or ask about the design.</p>
         <p v-else>No design is open in KiCad, or its API is off. KiAssist’s settings under “KiCad” show how to connect.</p>
         <p class="quiet">You see every change before it goes into your design.</p>
       </template>
-    </ChatPane>
+    </ChatPane></BesideChat>
     <template v-if="view !== 'chat'">
       <!-- Each page starts at its top. -->
       <main :key="view">

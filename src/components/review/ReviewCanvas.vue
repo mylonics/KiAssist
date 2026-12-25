@@ -1,11 +1,11 @@
 <script setup lang="ts">
 /** The drawing of a draft, large: before and after, and a place for comments. */
 import { computed, ref, watch } from 'vue';
-import { backend } from '../shared/backend';
-import type { DraftPicture, PictureComment } from '../types/backend';
+import { backend } from '../../shared/backend';
+import type { DraftPicture, PictureComment } from '../../types/backend';
 import PictureViewer from './PictureViewer.vue';
 
-const props = defineProps<{ draftId: string; comments: PictureComment[] }>();
+const props = defineProps<{ draftId: string; /** Missing when nobody asks for some. */ comments?: PictureComment[] }>();
 const emit = defineEmits<{ comment: [comment: PictureComment] }>();
 
 const side = ref<'before' | 'after'>('after');
@@ -40,14 +40,14 @@ function pick(x: number, y: number) {
 
 <template>
   <div v-if="!picture" class="viewer loading">{{ shown ? 'There is no picture of this change.' : 'Drawing…' }}</div>
-  <PictureViewer v-else :picture="picture" :marks="marks" :picking="commenting" :comments="comments" @pick="pick">
+  <PictureViewer v-else :picture="picture" :marks="marks" :picking="commenting" :comments="comments ?? []" @pick="pick">
     <span class="group" role="group" aria-label="What to show">
       <button type="button" :aria-pressed="side === 'before'" @click="side = 'before'">Before</button>
       <button type="button" :aria-pressed="side === 'after'" @click="side = 'after'">After</button>
     </span>
     <span class="group">
       <button type="button" :aria-pressed="marks" @click="marks = !marks">Marks</button>
-      <button type="button" :aria-pressed="commenting" @click="commenting = !commenting">{{ commenting ? 'Click a place' : 'Comment' }}</button>
+      <button v-if="comments" type="button" :aria-pressed="commenting" @click="commenting = !commenting">{{ commenting ? 'Click a place' : 'Comment' }}</button>
     </span>
     <span v-if="shown!.length > 1" class="group" role="group" aria-label="Sheets">
       <button v-for="(entry, index) in shown!" :key="index" type="button" :aria-pressed="index === sheet" @click="sheet = index">{{ entry.title }}</button>

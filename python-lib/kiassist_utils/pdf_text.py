@@ -4,10 +4,11 @@ This runs as a process of its own (see :mod:`.datasheets`): PDFs come from the
 internet, and a broken one may hang or crash the library that reads it.
 
     python pdf_text.py text IN.pdf OUT.jsonl
-    python pdf_text.py picture IN.pdf OUT.png PAGE DPI
+    python pdf_text.py picture IN.pdf OUT.png PAGE DPI [PLACES.json]
 
 ``text`` writes one line of JSON for the document and one for each page, so
-that what was read before a crash is not lost.
+that what was read before a crash is not lost.  ``PLACES.json`` says where the
+lines of that text are on the page.
 
 The library gives every character with its place.  Its own text order drops the
 gaps between columns, and in a table with empty cells nobody could then tell a
@@ -31,6 +32,8 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, TextIO, Tuple
 #: Fewer readable characters than this on a page are a page number or a logo.
 _LITTLE_TEXT = 40
 _WIDEST_LINE = 260
+#: Millimetres of a point.
+_MM = 25.4 / 72
 
 #: What the font "Symbol" shows.  It often comes without saying so, or as the
 #: letter on the same key: a "1mF" that everybody sees as 1µF.
@@ -281,16 +284,21 @@ def _written(block: List[Line]) -> List[str]:
 # ------------------------------------------------------------------ pages
 
 
+def _read(directions: Dict[int, List[_Piece]]) -> Tuple[int, List[Line], List[List[Line]]]:
+    """Return the direction most of the text runs in, its lines, and these in the order they are read, in blocks."""
+    main = max(directions, key=lambda turn: sum(len(piece.text) for piece in directions[turn]))
+    lines = _lines(directions[main])
+    return main, lines, [block for part in _side_by_side(lines) for block in _blocks(part)]
+
+
 def _page(page: Any) -> Dict[str, Any]:
     """Return the text of a page, and its larger lines as possible headings."""
     directions = _pieces(page.get_textpage())
     if not directions:
         return {"text": "", "note": _why_empty(page), "large": []}
-    main = max(directions, key=lambda turn: sum(len(piece.text) for piece in directions[turn]))
-    lines = _lines(directions.pop(main))
-    text = "\n\n".join(
-        "\n".join(_written(block)) for part in _side_by_side(lines) for block in _blocks(part)
-    )
+    main, lines, blocks = _read(directions)
+    del directions[main]
+    text = "\n\n".join("\n".join(_written(block)) for block in blocks)
     if other := [" ".join(piece.text for piece in line) for pieces in directions.values() for line in _lines(pieces)]:
         text += "\n\nWritten sideways: " + "; ".join(other)
     text = _HIDDEN.sub("", text)
@@ -308,6 +316,40 @@ def _page(page: Any) -> Dict[str, Any]:
         if len(line) == 1 and line[0].size > 1.12 * usual and 3 < len(line[0].text) < 90
     ]
     return {"text": text, "note": note, "large": large}
+
+
+def _places(page: Any) -> Dict[str, Any]:
+    """Say where each line of the text of :func:`_page` is: left, top, width and height in millimetres.
+
+    An empty line has no place, and neither has what is written sideways.
+    """
+    import pypdfium2.raw as pdfium
+
+    width, height = page.get_size()
+    fine = 100  # for the library, which counts whole pixels
+    x, y = ctypes.c_int(), ctypes.c_int()
+
+    def on_paper(across: float, up: float, turn: int) -> Tuple[float, float]:
+        """Undo the turn of :func:`_characters`, and that of the page."""
+        left, bottom = {0: (across, up), 1: (up, -across), 2: (-across, -up), 3: (-up, across)}[turn]
+        pdfium.FPDF_PageToDevice(page, 0, 0, round(width * fine), round(height * fine), 0, left, bottom, x, y)
+        return x.value / fine * _MM, y.value / fine * _MM
+
+    places: List[Optional[List[float]]] = []
+    if directions := _pieces(page.get_textpage()):
+        turn, _, blocks = _read(directions)
+        for block in blocks:
+            if places:
+                places.append(None)
+            for line in block:
+                size = max(piece.size for piece in line)
+                corners = [
+                    on_paper(across, up, turn) for across in (line[0].left, max(piece.right for piece in line))
+                    for up in (line[0].base - 0.25 * size, line[0].base + 0.8 * size)
+                ]
+                (left, right), (top, bottom) = ((min(of), max(of)) for of in zip(*corners))
+                places.append([round(value, 2) for value in (left, top, right - left, bottom - top)])
+    return {"width": round(width * _MM, 2), "height": round(height * _MM, 2), "lines": places}
 
 
 def _why_empty(page: Any) -> str:
@@ -355,8 +397,8 @@ def read_text(source: str, out: TextIO) -> None:
             write({"text": "", "note": "broken", "large": []})
 
 
-def draw(source: str, target: str, number: int, dpi: int) -> None:
-    """Draw a page as a PNG."""
+def draw(source: str, target: str, number: int, dpi: int, places: str = "") -> None:
+    """Draw a page as a PNG, and write where its lines are to the file *places*."""
     import pypdfium2
 
     page = pypdfium2.PdfDocument(source)[number - 1]
@@ -375,6 +417,9 @@ def draw(source: str, target: str, number: int, dpi: int) -> None:
             + chunk(b"IHDR", struct.pack(">IIBBBBB", picture.width, picture.height, 8, kind, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
         )
+    if places:
+        with open(places, "w", encoding="utf-8") as file:
+            json.dump(_places(page), file)
 
 
 def main(arguments: Sequence[str]) -> int:
@@ -385,7 +430,7 @@ def main(arguments: Sequence[str]) -> int:
     job, source, target, *more = arguments
     try:
         if job == "picture":
-            draw(source, target, int(more[0]), int(more[1]))
+            draw(source, target, int(more[0]), int(more[1]), *more[2:])
         else:
             with open(target, "w", encoding="utf-8") as out:
                 read_text(source, out)

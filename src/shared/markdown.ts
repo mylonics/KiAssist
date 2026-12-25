@@ -56,12 +56,15 @@ function restoreMath(html: string, placeholders: string[]): string {
   return html.replace(/\uE000(\d+)\uE001/g, (_m, idx) => placeholders[Number(idx)] ?? '');
 }
 
-/** Render the model's Markdown, or a user's text as it is, to safe HTML.  Known parts and nets become buttons. */
-export function renderMarkdown(text: string, isUser: boolean = false, names: KnownNames = NO_NAMES): string {
+/**
+ * Render the model's Markdown, or a user's text as it is, to safe HTML.  Known parts and nets become buttons.
+ * *link* can turn more of it into buttons.
+ */
+export function renderMarkdown(text: string, isUser: boolean = false, names: KnownNames = NO_NAMES, link = (html: string) => html): string {
   if (!text) return '';
   if (isUser) return escapeHtml(text).replace(/\n/g, '<br>');
   const { text: protectedText, placeholders } = renderMath(text);
-  const rawHtml = linkNames(marked.parse(protectedText) as string, names);
+  const rawHtml = link(linkNames(marked.parse(protectedText) as string, names));
   const html = DOMPurify.sanitize(rawHtml, { ADD_TAGS: ['span'], ADD_ATTR: ['class', 'style', 'aria-hidden'] });
   return restoreMath(html, placeholders);
 }

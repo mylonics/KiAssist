@@ -325,6 +325,11 @@ figcaption {
   stroke-dasharray: 2 3;
 }
 
+/* On a page of a datasheet, like a text marker. */
+.mark.read {
+  fill: rgb(255 208 0 / 0.3);
+}
+
 .changes,
 .more ul {
   display: grid;
@@ -623,4 +628,34 @@ figcaption {
 
 .chats button[aria-current='true'] {
   background: var(--tint);
+}
+
+/* Pages that are chosen with a button each. */
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.tabs button {
+  border-color: transparent;
+}
+
+.tabs button[aria-pressed='true'] {
+  background: var(--tint);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.tabs .end {
+  margin-inline-start: auto;
+  color: var(--muted);
+}
+
+.badge {
+  margin-inline-start: 5px;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: var(--tint);
+  color: var(--accent);
 }

@@ -16,3 +16,8 @@ export function checkResult(draft: DraftSummary): string {
 export function headline({ state, changes: [first, ...more] }: DraftSummary): string {
   return `${state === 'undone' ? 'Taken back: ' : 'In the design: '}${first}${more.length ? ` and ${more.length} more` : ''}`;
 }
+
+/** The name of a file or folder, without KiCad's extension. */
+export function nameOf(path: string): string {
+  return path.split(/[\\/]/).filter(Boolean).pop()?.replace(/\.kicad_(pro|sch|pcb)$/, '') ?? path;
+}

@@ -50,10 +50,13 @@ export function applyEvent(run: RunState, event: BackendEvent): void {
 }
 
 /** What a finished step leaves behind that can be opened or taken back. */
-function outcomeOf(step: StreamToolEntry): { draft: string } | { drawn: string } | null {
+type Outcome = { type: 'draft'; id: string } | { type: 'drawn'; name: string } | { type: 'curves'; id: string; title: string };
+
+function outcomeOf(step: StreamToolEntry): Outcome | null {
   if (step.running || step.is_error) return null;
-  if (step.name === 'kicad_place') return { draft: String(step.arguments.draft_id ?? '') };
-  if (step.name === 'part_draw') return { drawn: String(step.arguments.name ?? '') };
+  if (step.name === 'kicad_place') return { type: 'draft', id: String(step.arguments.draft_id ?? '') };
+  if (step.name === 'part_draw') return { type: 'drawn', name: String(step.arguments.name ?? '') };
+  if (step.shows && 'simulation' in step.shows) return { type: 'curves', id: step.shows.simulation, title: step.shows.title };
   return null;
 }
 
@@ -61,8 +64,7 @@ function outcomeOf(step: StreamToolEntry): { draft: string } | { drawn: string }
 export type Piece =
   | { type: 'text' | 'user' | 'note'; text: string }
   | { type: 'steps'; steps: StreamToolEntry[] }
-  | { type: 'draft'; id: string }
-  | { type: 'drawn'; name: string };
+  | Outcome;
 
 export function piecesOf(parts: RunPart[], steps: StreamToolEntry[]): Piece[] {
   const pieces: Piece[] = [];
@@ -70,9 +72,7 @@ export function piecesOf(parts: RunPart[], steps: StreamToolEntry[]): Piece[] {
   const flush = () => {
     if (!group.length) return;
     pieces.push({ type: 'steps', steps: group });
-    for (const outcome of group.map(outcomeOf)) {
-      if (outcome) pieces.push('draft' in outcome ? { type: 'draft', id: outcome.draft } : { type: 'drawn', name: outcome.drawn });
-    }
+    pieces.push(...group.map(outcomeOf).filter(outcome => outcome !== null));
     group = [];
   };
   for (const part of parts) {
@@ -84,7 +84,9 @@ export function piecesOf(parts: RunPart[], steps: StreamToolEntry[]): Piece[] {
     }
   }
   flush();
-  return pieces;
+  // A simulation is often repeated until it is right.
+  const last = new Map(pieces.flatMap(piece => (piece.type === 'curves' ? [[piece.title, piece] as const] : [])));
+  return pieces.filter(piece => piece.type !== 'curves' || last.get(piece.title) === piece);
 }
 
 /** A saved reply in order; chats of earlier versions only know its text and its tools. */

@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 from pathlib import Path
 from typing import Any, Dict, List
 
 import pytest
 
+from kiassist_utils import simulations
 from kiassist_utils.kicad import simulation
 from kiassist_utils.kicad.circuit import Part
 from kiassist_utils.kicad.schematic_edits import SchematicEditor
 from kiassist_utils.kicad.session import KiCadError, windowless
 from kiassist_utils.kicad.simulation import _key, _over_frequency, _over_time, _statements, _with_value, simulate
+from kiassist_utils.mcp_server import in_process_call
 
 
 def _read(text: str, folder: Path) -> List[str]:
@@ -76,7 +79,8 @@ def test_over_time():
 def test_over_frequency_of_a_band_pass():
     hertz = [10 ** (step / 50) for step in range(301)]
     values = [(1j * f / 100) / (1 + 1j * f / 100) / (1 + 1j * f / 10_000) for f in hertz]
-    found = _over_frequency(hertz, [[value.real, value.imag] for value in values])
+    found, curve = _over_frequency(hertz, [[value.real, value.imag] for value in values])
+    assert len(curve) == 301 and curve[0][0] == 1 and curve[-1][0] == 1e6
     assert found["max_at_hz"] == pytest.approx(1000, rel=0.01)
     assert found["low_cutoff_hz"] == pytest.approx(98, rel=0.01)
     assert found["high_cutoff_hz"] == pytest.approx(10_200, rel=0.01)
@@ -135,6 +139,13 @@ def test_low_pass(tmp_path):
     answer = simulate(schematic, "transient", ["OUT"], sources={"IN": "PULSE(0 1 0 1n 1n 1 2)"}, time="500us")
     for seconds, volts in answer["results"]["OUT"]["points_s_v"]:
         assert volts == pytest.approx(1 - math.exp(-seconds / 1e-4), abs=0.001)
+    assert len(answer["curves"]["OUT"]) > 400
+
+    # The model gets the numbers, and the user the curves.
+    call = {"path": str(schematic), "analysis": "transient", "probes": ["OUT"], "sources": {"IN": 1}, "time": "1ms"}
+    told = asyncio.run(in_process_call("simulate_circuit", call))["data"]
+    assert "curves" not in told and simulations.get(told["simulation"])["summary"] == told["summary"]
+    assert "simulation" not in asyncio.run(in_process_call("simulate_circuit", {**call, "analysis": "op"}))["data"]
 
     for arguments, message in (
         ({"analysis": "noise"}, "must be one of op, transient, ac"), ({"analysis": "ac"}, "Say in probes"),

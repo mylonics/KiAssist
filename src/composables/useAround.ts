@@ -14,6 +14,8 @@ export interface Around {
   showDrawn: (name: string) => void;
   /** Work out what the board has to get from the schematic, and show it. */
   draftBoard: () => void;
+  /** Show the change that waits for an answer, large. */
+  review: () => void;
   /** Show the call to the model that led to a reply. */
   showLog?: (id: string) => void;
 }

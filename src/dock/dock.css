@@ -61,34 +61,8 @@
 
 /* Views */
 
-.tabs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
+.dock > header .tabs {
   margin-top: 8px;
-}
-
-.tabs button {
-  border-color: transparent;
-}
-
-.tabs button[aria-pressed='true'] {
-  background: var(--tint);
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.tabs .end {
-  margin-inline-start: auto;
-  color: var(--muted);
-}
-
-.badge {
-  margin-inline-start: 5px;
-  padding: 0 6px;
-  border-radius: 8px;
-  background: var(--tint);
-  color: var(--accent);
 }
 
 /* ----------------------------------------------------------- the review */
@@ -103,17 +77,13 @@
   grid-template: 'run canvas' minmax(0, 1fr) / 280px minmax(0, 1fr);
 }
 
-.review nav,
-.proposal {
+.review nav {
   display: grid;
+  grid-area: run;
   align-content: start;
   gap: 10px;
   padding: 14px;
   overflow: hidden auto;
-}
-
-.review nav {
-  grid-area: run;
   border-inline-end: 1px solid var(--line);
 }
 
@@ -127,8 +97,7 @@
   font-weight: 400;
 }
 
-.proposal {
-  grid-area: proposal;
+.review .proposal {
   border-inline-start: 1px solid var(--line);
 }
 
@@ -154,166 +123,6 @@
 
 .review .step .result:empty {
   display: none;
-}
-
-.viewer {
-  position: relative;
-  grid-area: canvas;
-  min-width: 0;
-  min-height: 0;
-  background: var(--sheet);
-}
-
-.viewer.loading {
-  display: grid;
-  place-items: center;
-  background: var(--raised);
-  color: var(--muted);
-}
-
-.viewer-area {
-  width: 100%;
-  height: 100%;
-  cursor: grab;
-  touch-action: none;
-}
-
-.viewer-area:active {
-  cursor: grabbing;
-}
-
-.viewer-area.picking {
-  cursor: crosshair;
-}
-
-.pin circle {
-  fill: #2f49b0;
-  stroke: #fff;
-  stroke-width: 2px;
-  vector-effect: non-scaling-stroke;
-}
-
-.pin text {
-  fill: #fff;
-  font-weight: 600;
-}
-
-.comments {
-  display: grid;
-  gap: 8px;
-}
-
-.comments li {
-  display: flex;
-  gap: 6px;
-  align-items: start;
-}
-
-.comments .field {
-  flex: 1;
-}
-
-.comments .number {
-  flex: none;
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  background: #2f49b0;
-  color: #fff;
-  font-size: 12px;
-  line-height: 20px;
-  text-align: center;
-}
-
-.viewer-area svg {
-  display: block;
-  width: 100%;
-  height: 100%;
-}
-
-.viewer-tools {
-  position: absolute;
-  inset: 10px 10px auto;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  pointer-events: none;
-}
-
-.group {
-  display: inline-flex;
-  width: fit-content;
-  overflow: hidden;
-  border: 1px solid var(--edge);
-  border-radius: 6px;
-  pointer-events: auto;
-}
-
-.group button {
-  border: 0;
-  border-radius: 0;
-}
-
-.group button + button {
-  border-inline-start: 1px solid var(--line);
-}
-
-.group button:focus-visible {
-  outline-offset: -2px;
-}
-
-.group button[aria-pressed='true'] {
-  background: var(--accent);
-  color: var(--on-accent);
-}
-
-.change-list {
-  display: grid;
-  gap: 8px;
-}
-
-.change-list li {
-  display: grid;
-  justify-items: start;
-  gap: 6px;
-  padding: 9px 10px;
-  border: 1px solid var(--line);
-  border-inline-start: 3px solid var(--good);
-  border-radius: 8px;
-  overflow-wrap: anywhere;
-}
-
-.change-list li.skipped {
-  border-inline-start-color: var(--line);
-}
-
-.change-list li.skipped p {
-  color: var(--muted);
-  text-decoration: line-through;
-}
-
-.review footer {
-  display: flex;
-  grid-area: footer;
-  gap: 10px;
-  align-items: center;
-  padding: 12px 14px;
-  border-top: 1px solid var(--line);
-}
-
-.review footer span:first-child {
-  display: grid;
-  flex: 1;
-  min-width: 0;
-}
-
-.review footer button {
-  padding: 7px 16px;
-}
-
-.review footer .reason {
-  flex: 1;
-  flex-wrap: nowrap;
 }
 
 /* In a small window the run is one line above the drawing. */

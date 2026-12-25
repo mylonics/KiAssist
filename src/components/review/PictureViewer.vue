@@ -1,8 +1,8 @@
 <script setup lang="ts">
 /** A picture to move around in: drag, scroll to zoom, or use the buttons.  A click tells where, while a place is picked. */
 import { computed, ref, watch } from 'vue';
-import MarkedPicture from '../components/chat/MarkedPicture.vue';
-import type { DraftPicture, PictureComment } from '../types/backend';
+import type { DraftPicture, PictureComment } from '../../types/backend';
+import MarkedPicture from '../chat/MarkedPicture.vue';
 
 type Box = [x: number, y: number, width: number, height: number];
 
