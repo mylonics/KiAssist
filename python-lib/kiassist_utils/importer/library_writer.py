@@ -16,11 +16,12 @@ import re
 import shutil
 import tempfile
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 from ..kicad.libraries import check_library
 from ..kicad_parser.symbol_lib import NEW_LIBRARY_FORMAT, SymbolLibrary, SymbolDef
 from ..kicad_parser.footprint import bare_footprint
+from ..kicad_parser.library import model_is_lost, user_variables
 from ..kicad_parser.models import Position, Effects, Property
 from ..kicad_parser.sexpr import parse, serialize, QStr
 from .models import ImportedComponent, ImportResult
@@ -66,8 +67,10 @@ def _apply_fields_to_symbol(sym: SymbolDef, component: ImportedComponent) -> Non
     fs = component.fields
 
     # Wipe all existing properties so only GUI-visible fields survive.  The
-    # two that show on the sheet keep the place the symbol gave them.
-    sym.properties = [prop for prop in sym.properties if prop.key in ("Reference", "Value") and not prop.private]
+    # two that show on the sheet keep the place the symbol gave them, and
+    # KiCad's own notes stay: search words, fitting footprints, fixed units.
+    kept = {"Reference", "Value", "ki_keywords", "ki_fp_filters", "ki_locked"}
+    sym.properties = [prop for prop in sym.properties if prop.key in kept and not prop.private]
 
     # KiCad built-in fields (always present)
     _update_or_append(sym, "Reference", fs.reference or "U", hidden=False)
@@ -214,6 +217,7 @@ def write_footprint_to_library(
     overwrite: bool = False,
     overwrite_models: Optional[bool] = None,
     skip_models: bool = False,
+    project_dir: Optional[str | Path] = None,
 ) -> Tuple[bool, str, List[Path]]:
     """Write a ``.kicad_mod`` footprint into a ``*.pretty`` library directory.
 
@@ -232,7 +236,10 @@ def write_footprint_to_library(
         If ``True``, replace existing 3-D model files.  If *None*, falls
         back to the *overwrite* flag.
     skip_models:
-        If ``True``, do not copy 3-D model files at all (ignore).
+        If ``True``, do not copy 3-D model files.  The footprint then uses
+        the model that is already there under this name.
+    project_dir:
+        The project that the library belongs to, if it belongs to one.
 
     Returns
     -------
@@ -258,31 +265,34 @@ def write_footprint_to_library(
     else:
         m_dir = Path(models_dir)
 
+    fp_text = bare_footprint(component.footprint_sexpr)
+
     # Copy 3-D models (unless skip_models is set)
     # Use the resolved fp_name as the base stem so model filenames track
     # the (possibly incremented) footprint name.
     eff_overwrite_models = overwrite_models if overwrite_models is not None else overwrite
     copied_models: List[Path] = []
-    if not skip_models:
-        for src in component.model_paths:
-            m_dir.mkdir(parents=True, exist_ok=True)
-            model_suffix = src.suffix  # .step, .wrl, etc.
-            dst = m_dir / f"{fp_name}{model_suffix}"
-            if dst.exists() and not eff_overwrite_models:
-                i = 2
-                while (m_dir / f"{fp_name}_{i}{model_suffix}").exists():
-                    i += 1
-                dst = m_dir / f"{fp_name}_{i}{model_suffix}"
-            shutil.copy2(src, dst)
-            copied_models.append(dst)
-
-    # Prepare footprint text
-    fp_text = bare_footprint(component.footprint_sexpr)
+    used_models: List[Path] = []
+    for src in _models_to_use(component.model_paths, fp_text):
+        there = m_dir / f"{_safe_fp_name(component.name)}{src.suffix}"
+        if skip_models:
+            used_models += [there] if there.is_file() else []
+            continue
+        m_dir.mkdir(parents=True, exist_ok=True)
+        dst, i = m_dir / f"{fp_name}{src.suffix}", 2
+        while dst.exists() and (not eff_overwrite_models or dst in copied_models):
+            dst, i = m_dir / f"{fp_name}_{i}{src.suffix}", i + 1
+        shutil.copy2(src, dst)
+        copied_models.append(dst)
+        used_models.append(dst)
 
     if fp_text:
-        # Patch 3-D model references into the footprint text if we copied models
-        if copied_models:
-            fp_text = _inject_3d_models(fp_text, copied_models, fp_lib_dir=lib_dir)
+        # Name the 3-D models the way KiCad finds them.  Those that a download
+        # names but does not contain would only be an error in KiCad.
+        if used_models:
+            fp_text = name_models(fp_text, used_models, lib_dir, project_dir)
+        else:
+            fp_text = _drop_lost_models(fp_text, lib_dir, project_dir)
 
         # Update the internal footprint name to match the (possibly
         # incremented) filename so the .kicad_mod is self-consistent.
@@ -355,29 +365,73 @@ def _rename_footprint_in_sexpr(fp_text: str, new_name: str) -> str:
     return serialize(tree, number_precision=6) + "\n"
 
 
-def _inject_3d_models(fp_text: str, model_paths: List[Path], fp_lib_dir: Optional[Path] = None) -> str:
-    """Append / replace ``(model …)`` nodes in *fp_text* for the given paths.
+#: In the order in which KiCad makes the best of them: only STEP files end up in a STEP export.
+_MODEL_KINDS = (".step", ".stp", ".stpz", ".wrl", ".wrz")
 
-    Paths are stored using the ``${FOOTPRINTLIB_DIR}`` KiCad variable when the
-    model is inside *fp_lib_dir*, making the library portable.  Absolute paths
-    (normalised to forward slashes) are used as a fallback.
+
+def _models_to_use(files: Sequence[Path], fp_text: str) -> List[Path]:
+    """Return the 3-D models among *files* that show the part.
+
+    A download often has the same body in several formats.  KiCad would draw
+    all of them on top of each other.
+    """
+    best: dict[str, Path] = {}
+    for file in sorted(map(Path, files), key=lambda f: (
+        _MODEL_KINDS.index(f.suffix.lower()) if f.suffix.lower() in _MODEL_KINDS else len(_MODEL_KINDS)
+    )):
+        best.setdefault(file.stem.lower(), file)
+    named = re.findall(r'\(model\s+"?([^"\s)]+)', fp_text)
+    stems = {re.split(r"[/\\:]", name)[-1].rsplit(".", 1)[0].lower() for name in named}
+    return [file for stem, file in best.items() if stem in stems] or list(best.values())[:max(len(named), 1)]
+
+
+def model_reference(model: str | Path, footprints: str | Path, project_dir: Optional[str | Path] = None) -> str:
+    """Return how a footprint in the folder *footprints* has to name the file *model*, so that KiCad finds it.
+
+    KiCad looks for a plain relative path in the folder of the footprint's
+    library, so a library with its models inside can be moved and shared.  What
+    belongs to a project is named from there.
+    """
+    file = Path(model).resolve()
+    if file.is_relative_to(library := Path(footprints).resolve()):
+        return file.relative_to(library).as_posix()
+    places = {"KIPRJMOD": str(project_dir)} if project_dir else {}
+    for name, folder in {**places, **user_variables()}.items():
+        if folder and file.is_relative_to(place := Path(folder).resolve()):
+            return f"${{{name}}}/{file.relative_to(place).as_posix()}"
+    return file.as_posix()
+
+
+def name_models(
+    fp_text: str, models: Sequence[str | Path], footprints: str | Path, project_dir: Optional[str | Path] = None,
+) -> str:
+    """Return the footprint with these files as its 3-D models, placed as those it had."""
+    return _inject_3d_models(fp_text, [model_reference(model, footprints, project_dir) for model in models])
+
+
+def _drop_lost_models(fp_text: str, footprints: Path, project_dir: Optional[str | Path]) -> str:
+    """Return the footprint without the 3-D models that KiCad cannot find."""
+    try:
+        tree = parse(fp_text.strip())
+    except ValueError:
+        return fp_text
+    lost = [
+        node for node in tree if isinstance(node, list) and node[:1] == ["model"]
+        and (len(node) < 2 or model_is_lost(str(node[1]), footprints, project_dir))
+    ]
+    if not lost:
+        return fp_text
+    tree[:] = [node for node in tree if not any(node is one for one in lost)]
+    return serialize(tree, number_precision=6) + "\n"
+
+
+def _inject_3d_models(fp_text: str, model_refs: List[str]) -> str:
+    """Append / replace ``(model …)`` nodes in *fp_text*, see :func:`model_reference`.
 
     Uses the S-expression parser for correct handling of nested parentheses
     (the previous regex-based approach couldn't handle the ``(xyz ...)`` nesting
     inside model blocks).
     """
-    # Build model reference strings
-    model_refs: List[str] = []
-    for mp in model_paths:
-        if fp_lib_dir is not None:
-            try:
-                rel = mp.resolve().relative_to(fp_lib_dir.resolve())
-                model_refs.append("${FOOTPRINTLIB_DIR}/" + rel.as_posix())
-            except ValueError:
-                model_refs.append(mp.as_posix())
-        else:
-            model_refs.append(mp.as_posix())
-
     # Parse → extract existing model transforms → remove old models →
     # add new models with preserved transforms → serialize
     try:
@@ -514,11 +568,6 @@ def _extract_model_transforms_text(fp_text: str) -> list[dict]:
     Returns a list of dicts with offset/scale/rotate arrays and a 'stem' key.
     """
     results = []
-    # Find all (model "path" ...) blocks
-    pattern = re.compile(
-        r'\(model\s+"([^"]*)"(.*?)\)',
-        re.DOTALL,
-    )
     # We need paren-aware matching for the model block
     i = 0
     n = len(fp_text)
@@ -620,71 +669,3 @@ def _remove_model_blocks_text(text: str) -> str:
             result.append(text[i])
             i += 1
     return "".join(result)
-
-
-# ---------------------------------------------------------------------------
-# High-level orchestrator
-# ---------------------------------------------------------------------------
-
-
-def commit_import(
-    component: ImportedComponent,
-    target_sym_lib: Optional[str | Path],
-    target_fp_lib_dir: Optional[str | Path],
-    models_dir: Optional[str | Path] = None,
-    overwrite: bool = False,
-) -> ImportResult:
-    """Write both symbol and footprint to target libraries.
-
-    Parameters
-    ----------
-    component:
-        Populated :class:`ImportedComponent`.
-    target_sym_lib:
-        Path to the target ``.kicad_sym`` file.  *None* skips symbol writing.
-    target_fp_lib_dir:
-        Path to the target ``.pretty`` directory.  *None* skips footprint.
-    models_dir:
-        Directory for 3-D models.  Defaults to ``3dmodels/`` inside *target_fp_lib_dir*.
-    overwrite:
-        Whether to replace existing entries.
-
-    Returns
-    -------
-    ImportResult
-        Updated with final file paths.
-    """
-    warnings: list[str] = []
-
-    if target_sym_lib and component.symbol_sexpr:
-        try:
-            ok, sym_name = write_symbol_to_library(component, target_sym_lib, overwrite=overwrite)
-            if ok:
-                component.symbol_path = Path(target_sym_lib)
-            else:
-                warnings.append(f"Symbol write failed: {sym_name}")
-        except Exception as exc:
-            warnings.append(f"Symbol write error: {exc}")
-
-    if target_fp_lib_dir and component.footprint_sexpr:
-        try:
-            ok, fp_path, copied = write_footprint_to_library(
-                component, target_fp_lib_dir, models_dir=models_dir, overwrite=overwrite
-            )
-            if ok:
-                component.footprint_path = Path(fp_path)
-                component.model_paths = copied
-                # Update the Footprint field to the canonical library:name reference
-                fp_stem = Path(fp_path).stem
-                lib_name = Path(target_fp_lib_dir).stem
-                component.fields.footprint = f"{lib_name}:{fp_stem}"
-            else:
-                warnings.append(f"Footprint write failed: {fp_path}")
-        except Exception as exc:
-            warnings.append(f"Footprint write error: {exc}")
-
-    return ImportResult(
-        success=True,
-        component=component,
-        warnings=warnings,
-    )

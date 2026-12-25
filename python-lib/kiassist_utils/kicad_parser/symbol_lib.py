@@ -14,9 +14,9 @@ Typical usage::
 
 from __future__ import annotations
 
-import re
-
+import copy
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, List, Optional
@@ -360,9 +360,11 @@ class SymbolLibrary:
         Args:
             path: Destination ``.kicad_sym`` file path.
         """
-        tree = self._to_tree()
-        text = serialize(tree, indent=0, number_precision=4)
-        Path(path).write_text(text + "\n", encoding="utf-8")
+        Path(path).write_text(self.to_text(), encoding="utf-8")
+
+    def to_text(self) -> str:
+        """Return the library as KiCad's file has it."""
+        return serialize(self._to_tree(), indent=0, number_precision=4) + "\n"
 
     # ------------------------------------------------------------------
     # CRUD helpers
@@ -414,6 +416,50 @@ class SymbolLibrary:
             if sym.name == name:
                 return sym
         return None
+
+    def standalone(self, name: str) -> Optional[SymbolDef]:
+        """Return a copy of a symbol that needs no other one, or ``None`` if there is no *name*.
+
+        KiCad's libraries keep a symbol like ``LM358`` as a few fields and the
+        name of another symbol that it looks like.  Such a symbol has no pins
+        of its own, and alone in another library KiCad refuses to load it.
+
+        Raises:
+            ValueError: The symbol it is made from is missing.
+        """
+        chain: List[SymbolDef] = []
+        symbol = self.find_by_name(name)
+        if symbol is None:
+            return None
+        while symbol not in chain:
+            chain.append(symbol)
+            if not symbol.extends:
+                break
+            parent = self.find_by_name(symbol.extends)
+            if parent is None:
+                raise ValueError(f"The symbol {name} is made from {symbol.extends}, which is not in the library.")
+            symbol = parent
+        else:
+            raise ValueError(f"The symbol {name} is made from itself.")
+
+        tree = copy.deepcopy(chain[-1]).to_tree()
+        for derived in reversed(chain[:-1]):
+            for node in copy.deepcopy(derived).to_tree()[2:]:
+                if not isinstance(node, list) or not node or node[0] in ("extends", "symbol"):
+                    continue
+                if node[0] != "property":
+                    _put(tree, node[0], *node[1:], at=None if _find(tree, node[0]) else 2)
+                    continue
+                key = _parse_property(node).key
+                properties = _find_all(tree, "property")
+                same = next((old for old in properties if _parse_property(old).key == key), None)
+                if same is not None:
+                    same[:] = node
+                else:
+                    _replace_all(tree, {"property"}, [*properties, node])
+        found = SymbolDef.from_tree(tree)
+        found.name = name
+        return SymbolDef.from_tree(found.to_tree())
 
     # ------------------------------------------------------------------
     # Internal helpers

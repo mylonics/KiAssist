@@ -9,9 +9,9 @@ AI assistance for KiCad: a desktop app that chats about your project, reads and 
 - **From the schematic to a routed board.** Hierarchical sheets, an outline that fits your enclosure, net classes and design rules, capacitors placed next to the pin they serve, track widths and impedances worked out from your stackup, a score for the placement, and automatic routing with [KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools), which KiAssist downloads when you first need it and agree.
 - **Compared with the real thing.** A symbol and its footprint with the pin table of the datasheet, the schematic with the pins your firmware uses, and the board with your enclosure on a print in real size.
 - **Up to the first test.** Supplies and pinouts at a glance, a parts list with stock and prices, a check before you order, the files for the board maker with part rotations as JLCPCB counts them, a plan for the first measurements, and what changed since an earlier version.
-- **Beside your schematic.** The dock sits in KiCad's Schematic Editor and knows what you selected. The same tools also work in Claude Code.
+- **Beside your schematic.** The dock sits in KiCad's Schematic Editor and knows what you selected. Its **Parts** page finds a part, saves its symbol, footprint and 3D model into the project, and puts it on your cursor. The same tools also work in Claude Code.
 - **Find a part.** Say what it has to do. KiAssist looks through your design and libraries first, then lists parts from JLCPCB with their values, stock and price, side by side if you like, and imports the one you pick.
-- **Library tools.** You can import parts (LCSC, ZIP, KiCad libraries), generate symbols with AI, and scan and fix libraries.
+- **Library tools.** You can import parts (LCSC, ZIP, KiCad libraries) into the project or a library of your own, generate symbols with AI, and scan and fix libraries.
 - **Desktop app.** The window is Python + [pywebview](https://pywebview.flowrl.com/) + Vue 3, the dock is React, and it runs on Windows, macOS and Linux.
 
 ## Install (users)
@@ -188,6 +188,7 @@ KiAssist/
 │   ├── tool_catalog.py        Which tools the model gets, and when
 │   ├── tool_policy.py         What each tool may change
 │   ├── design_api.py, design_review.py  Checks, parts, orders and versions for the windows
+│   ├── part_api.py            The dock's page "Parts": fetch a part, save it, place it
 │   ├── datasheets.py          Finds, keeps and searches datasheets
 │   ├── kicad/                 Drafts, checks and pictures through KiCad 11
 │   ├── kicad_parser/          Readers for KiCad files, writers for libraries

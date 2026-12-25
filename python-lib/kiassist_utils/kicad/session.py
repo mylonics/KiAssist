@@ -124,6 +124,19 @@ def connect(socket: str, timeout_ms: int = 5_000) -> Iterator[Any]:
         kicad.close()
 
 
+def in_plain_words(error: Exception) -> str:
+    """Return an error of the connection to KiCad so that a user knows what to do."""
+    from kipy.errors import ApiError
+    from kipy.proto.common import ApiStatusCode
+
+    if isinstance(error, ApiError) and error.code == ApiStatusCode.AS_BUSY:
+        return (
+            "KiCad is busy: a part hangs on its cursor, or a dialog is open. Finish that, or leave it with Esc, "
+            "and try again."
+        )
+    return f"KiCad reported a problem: {getattr(error, 'raw_message', '') or error}"
+
+
 def _document_path(document: Any, suffix: str) -> Path:
     name = getattr(document, "board_filename", "") if suffix == ".kicad_pcb" else ""
     return Path(document.project.path, name or document.project.name + suffix)

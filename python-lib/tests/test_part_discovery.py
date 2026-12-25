@@ -187,7 +187,7 @@ class TestPartImport:
         assert "traversal" in result["message"]
 
     def test_dry_run_returns_lookup_only(self):
-        # No target lib supplied → no commit_import call.
+        # Neither a project nor a library was named, so nothing is saved.
         fake_component = ImportedComponent(
             name="STM32F103C8T6",
             fields=FieldSet(
@@ -208,15 +208,14 @@ class TestPartImport:
             "kiassist_utils.importer.part_lookup.import_by_part",
             return_value=fake_result,
         ), mock.patch(
-            "kiassist_utils.importer.library_writer.commit_import"
-        ) as commit_m:
+            "kiassist_utils.importer.part_library.save_part"
+        ) as save:
             result = _call("part_import", mpn="STM32F103C8T6")
         assert result["status"] == "ok"
         assert result["data"]["success"] is True
         assert result["data"]["mpn"] == "STM32F103C8T6"
         assert "test warning" in result["data"]["warnings"]
-        # Without target paths we must not write anything.
-        commit_m.assert_not_called()
+        save.assert_not_called()
         assert "lib_id" not in result["data"]
 
     def test_warns_when_the_footprint_lacks_pads(self):
@@ -236,52 +235,44 @@ class TestPartImport:
             result = _call("part_import", mpn="X1")
         assert any("no pad for pin 2" in w for w in result["data"]["warnings"]), result
 
-    def test_writes_to_target_libraries(self, tmp_path: Path):
-        sym_lib = tmp_path / "imports.kicad_sym"
-        fp_dir = tmp_path / "imports.pretty"
-
-        fake_component = ImportedComponent(
-            name="STM32F103C8T6",
-            fields=FieldSet(mpn="STM32F103C8T6", manufacturer="ST"),
-            symbol_sexpr="(symbol ...)",
-            footprint_sexpr="(footprint ...)",
-            import_method=ImportMethod.LCSC,
+    @staticmethod
+    def _import(name: str = "STM32F103C8T6", pads: str = '(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu"))', **where):
+        part = ImportedComponent(
+            name=name, fields=FieldSet(mpn=name, manufacturer="ST"), import_method=ImportMethod.LCSC,
+            symbol_sexpr=(
+                f'(symbol "{name}" (property "Reference" "U" (at 0 0 0)) (symbol "{name}_1_1"'
+                ' (pin passive line (at 0 0 0) (length 1) (name "A") (number "1"))))'
+            ),
+            footprint_sexpr=f'(footprint "{name}" (layer "F.Cu") {pads})',
         )
-        fake_lookup = ImportResult(
-            success=True, component=fake_component, warnings=[]
-        )
-
-        def fake_commit(component, *, target_sym_lib, target_fp_lib_dir, **kw):
-            # Simulate the writer's contract — set the result paths.
-            component.symbol_path = Path(target_sym_lib)
-            component.footprint_path = Path(target_fp_lib_dir) / f"{component.name}.kicad_mod"
-            component.model_paths = []
-            return ImportResult(
-                success=True,
-                component=component,
-                warnings=["committed"],
-            )
-
         with mock.patch(
-            "kiassist_utils.importer.part_lookup.import_by_part",
-            return_value=fake_lookup,
-        ), mock.patch(
-            "kiassist_utils.importer.library_writer.commit_import",
-            side_effect=fake_commit,
+            "kiassist_utils.importer.part_lookup.import_by_part", return_value=ImportResult(success=True, component=part),
         ):
-            result = _call(
-                "part_import",
-                mpn="STM32F103C8T6",
-                target_sym_lib=str(sym_lib),
-                target_fp_lib_dir=str(fp_dir),
-            )
-        assert result["status"] == "ok", result
-        d = result["data"]
-        assert d["success"] is True
-        assert d["lib_id"] == "imports:STM32F103C8T6"
-        assert d["symbol_path"].endswith("imports.kicad_sym")
-        assert d["footprint_path"].endswith("STM32F103C8T6.kicad_mod")
-        assert "committed" in d["warnings"]
+            return _call("part_import", mpn=name, **where)
+
+    def test_writes_to_target_libraries(self, tmp_path: Path):
+        targets = {
+            "target_sym_lib": str(tmp_path / "imports.kicad_sym"), "target_fp_lib_dir": str(tmp_path / "imports.pretty"),
+        }
+        data = self._import(**targets)["data"]
+        assert data["success"] is True
+        assert data["lib_id"] == data["footprint"] == "imports:STM32F103C8T6"
+        assert Path(data["symbol_path"]).is_file() and Path(data["footprint_path"]).is_file()
+        # The name to place is the one that it was saved under.
+        assert self._import(**targets)["data"]["lib_id"] == "imports:STM32F103C8T6_2"
+
+    def test_saves_into_the_project(self, tmp_path: Path):
+        project = tmp_path / "psu.kicad_pro"
+        project.write_text("{}")
+        data = self._import(project_path=str(project))["data"]
+        assert data["lib_id"] == "kiassist_parts:STM32F103C8T6" and data["warnings"] == []
+        assert "${KIPRJMOD}/RemoteLibrary/symbols/kiassist_parts.kicad_sym" in (tmp_path / "sym-lib-table").read_text()
+        again = self._import(project_path=str(tmp_path))["data"]
+        assert again["already_there"] is True and again["lib_id"] == data["lib_id"]
+
+    def test_mixed_parts_are_not_saved(self, tmp_path: Path):
+        result = self._import("X2", pads='(pad "7" smd rect (at 0 0) (size 1 1))', project_path=str(tmp_path))
+        assert result["status"] == "error" and "Nothing was saved" in result["message"]
 
     def test_lookup_failure_propagates(self):
         fake_result = ImportResult(

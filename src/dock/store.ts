@@ -1,5 +1,4 @@
 /** Everything the dock shows: the chat, the running reply, and KiCad. */
-import { useSyncExternalStore } from 'react';
 import { backend, onEvent, place, watchKiCad } from '../shared/backend';
 import { clickedName, knownNames, NO_NAMES, type KnownNames } from '../shared/names';
 import { applyEvent } from '../shared/runs';
@@ -7,6 +6,7 @@ import type {
   ApprovalDecision, BackendEvent, DesignReview, KiCadDocument, KiCadSelection, PictureComment, ProviderInfo, RunAnswer,
   RunState, SessionInfo, SessionMessage,
 } from '../types/backend';
+import { Observable, useObservable } from './observable';
 
 /** A message that is written but not sent. */
 export interface Draft {
@@ -28,7 +28,7 @@ export function nameOf(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop()?.replace(/\.kicad_(pro|sch|pcb)$/, '') ?? path;
 }
 
-class DockStore {
+class DockStore extends Observable {
   /** False until the backend was reached, and again when it is gone. */
   connected = false;
   history: SessionMessage[] = [];
@@ -48,7 +48,7 @@ class DockStore {
   draft: Draft = EMPTY;
   /** Messages to send one by one once the reply is finished. */
   queue: Draft[] = [];
-  view: 'chat' | 'check' | 'chats' = 'chat';
+  view: 'chat' | 'parts' | 'check' | 'chats' = 'chat';
   sessions: SessionInfo[] = [];
   sessionId: string | null = null;
   /** The last check of the design. */
@@ -59,27 +59,7 @@ class DockStore {
 
   /** What was added to the running reply from this window, by id. */
   private corrections = new Map<string, Draft>();
-  private version = 0;
-  private listeners = new Set<() => void>();
-  private announced = false;
   private loads = 0;
-
-  subscribe = (listener: () => void) => {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
-  };
-
-  getVersion = () => this.version;
-
-  private changed() {
-    if (this.announced) return;
-    this.announced = true;
-    queueMicrotask(() => {
-      this.announced = false;
-      this.version += 1;
-      this.listeners.forEach(listener => listener());
-    });
-  }
 
   start() {
     watchKiCad();
@@ -420,8 +400,4 @@ class DockStore {
 
 export const dock = new DockStore();
 
-/** Render again whenever the store changes. */
-export function useDock(): DockStore {
-  useSyncExternalStore(dock.subscribe, dock.getVersion);
-  return dock;
-}
+export const useDock = () => useObservable(dock);

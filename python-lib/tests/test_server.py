@@ -140,6 +140,7 @@ class TestPanel:
         about = json.loads(body)
         assert status == 200 and about["allow_insecure_localhost"] is True
         assert about["panel_url"] == f"{server.address}/dock.html#key={KEY}&place=panel"
+        assert about["supported_asset_types"] == ["symbol", "footprint", "3dmodel"]
 
     def test_the_address_needs_the_key(self, server):
         assert _request(server, "/.well-known/kicad-remote-provider")[0] == 404

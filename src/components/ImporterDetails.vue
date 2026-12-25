@@ -5,6 +5,7 @@ import KicadPreview from './KicadPreview.vue';
 import ModelPreview from './ModelPreview.vue';
 import { useAppSettings, FIELD_DESCRIPTIONS } from '../composables/useAppSettings';
 import { getApi } from '../composables/useApi';
+import { onEvent } from '../shared/backend';
 
 const {
   settings: appSettings,
@@ -198,7 +199,12 @@ const saveError = ref('');
 /** Set when the symbol has pins the footprint has no pad for: saves anyway. */
 const saveAnyway = ref<(() => void) | null>(null);
 const saveSuccess = ref('');
+/** What the user should know about a part that was saved. */
+const saveNotes = ref<string[]>([]);
 const saveLibsLoaded = ref(false);
+/** The project that is open, and the library in it that takes its parts. */
+const project = ref({ name: '', library: '' });
+const intoProject = computed(() => !!project.value.name && appSettings.value.newPartsGo === 'project');
 
 // Overwrite confirmation dialog state
 type SaveAction = 'overwrite' | 'append' | 'ignore';
@@ -223,6 +229,7 @@ const hasModel = computed(() => !!props.component.step_data);
 /** Tooltip text explaining why the Save button may be disabled */
 const saveButtonTooltip = computed(() => {
   if (!hasAnythingToSave.value) return 'No assets loaded to save';
+  if (intoProject.value) return 'Save symbol, footprint and 3D model into this project';
   if (hasSym.value && saveSymLib.value === '') return 'Select a symbol library first';
   if (fpSaveEnabled.value && saveFpLib.value === '') return 'Select a footprint library first';
   return 'Save symbol, footprint and 3D model to library';
@@ -444,6 +451,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  stopEvents();
   document.removeEventListener('keydown', handleDetailsKeydown);
 });
 
@@ -596,8 +604,21 @@ function resetSymbol() {
 // Save to Library
 // -----------------------------------------------------------------------
 
+async function loadProject() {
+  try {
+    const r = await getApi()?.importer_get_library_defaults();
+    project.value = { name: r?.project || '', library: r?.project_library || '' };
+  } catch { /* without a project the libraries can be chosen */ }
+}
+
+/** The part goes into the project that is open when it is saved, so the page has to name that one. */
+const stopEvents = onEvent((event) => {
+  if (event.type === 'project') void loadProject();
+});
+
 async function initSaveToLib() {
   if (saveLibsLoaded.value) return;
+  await loadProject();
   await loadSaveLibraries();
   await loadSaveDefaults();
   saveLibsLoaded.value = true;
@@ -808,8 +829,8 @@ function buildComponentData(): Record<string, any> {
   // in the symbol without copying the footprint or 3D model files.
   let fpSexpr: string;
   let stepData: string;
-  if (selectedFpName.value) {
-    // Existing footprint selected — just use the library reference, don't copy
+  if (selectedFpName.value || (isVariant.value && !variantSaveFp.value)) {
+    // A footprint that is in a library — just use the library reference, don't copy
     fpSexpr = '';
     stepData = '';
   } else {
@@ -857,11 +878,11 @@ async function saveToLibrary() {
   const { symNickname, symPath, fpNickname, fpPath } = _getSaveLibPaths();
   saveAnyway.value = null;
 
-  if (_hasSym && !symNickname && !symPath) {
+  if (!intoProject.value && _hasSym && !symNickname && !symPath) {
     saveError.value = 'Please select a symbol library.';
     return;
   }
-  if (_hasFp && !fpNickname && !fpPath && (!isVariant.value || variantSaveFp.value)) {
+  if (!intoProject.value && _hasFp && !fpNickname && !fpPath && (!isVariant.value || variantSaveFp.value)) {
     saveError.value = 'Please select a footprint library.';
     return;
   }
@@ -885,6 +906,7 @@ async function saveToLibrary() {
       checkFpNickname, checkFpPath,
       checkModelsDir,
       _hasSym, checkHasFp, checkHasModel,
+      intoProject.value,
     );
 
     if (checkResult?.success) {
@@ -968,25 +990,25 @@ async function doSaveToLibrary(
       skipModel,
       true,  // save_as_default
       allowPinMismatch,
+      intoProject.value,
     );
 
     if (r?.success) {
       const parts: string[] = [];
-      if (r.symbol_name) parts.push(`Symbol "${r.symbol_name}" saved`);
-      if (r.footprint_path) parts.push(`Footprint saved`);
-      if (r.model_paths?.length) parts.push(`${r.model_paths.length} 3D model(s) saved`);
-      if (r.footprint_ref) parts.push(`Linked as ${r.footprint_ref}`);
-      saveSuccess.value = parts.join(' · ') || 'Saved successfully';
+      if (r.symbol_name) parts.push(`Symbol saved as ${r.symbol_ref}`);
+      if (r.footprint_path) parts.push(r.symbol_name ? 'footprint saved' : `Footprint saved as ${r.footprint_ref}`);
+      else if (r.footprint_ref) parts.push(`uses the footprint ${r.footprint_ref}`);
+      if (r.model_paths?.length) parts.push('3D model saved');
+      saveSuccess.value = parts.join(' · ') || 'Everything was there already';
+      saveNotes.value = r.warnings || [];
 
-      if (r.warnings?.length) {
-        saveSuccess.value += '\n⚠ ' + r.warnings.join('; ');
+      if (!intoProject.value) {
+        recordLastUsedLibraries(
+          symNickname || symPath,
+          effectiveFpNickname || effectiveFpPath,
+          effectiveModelsDir,
+        );
       }
-
-      recordLastUsedLibraries(
-        symNickname || symPath,
-        effectiveFpNickname || effectiveFpPath,
-        effectiveModelsDir,
-      );
     } else {
       saveError.value = r?.error || 'Save failed';
       if (r?.code === 'pin_mismatch') {
@@ -1216,20 +1238,20 @@ async function doSaveToLibrary(
                   </td>
                   <!-- Value -->
                   <td class="field-val">
-                    <template v-if="row.enabled">
+                    <div v-if="row.enabled" class="field-val-row">
+                      <input
+                        v-model="row.value"
+                        class="field-input"
+                        :placeholder="row.key"
+                        :aria-label="row.key"
+                      />
                       <a
                         v-if="row.key === 'Datasheet' && row.value.startsWith('http')"
                         :href="row.value"
                         target="_blank"
                         class="ds-link"
-                      >{{ row.value }}</a>
-                      <input
-                        v-else
-                        v-model="row.value"
-                        class="field-input"
-                        :placeholder="row.key"
-                      />
-                    </template>
+                      >Open</a>
+                    </div>
                     <span v-else class="field-val-disabled">{{ row.value || '—' }}</span>
                   </td>
                   <!-- Remove button (optional only) -->
@@ -1257,13 +1279,26 @@ async function doSaveToLibrary(
           <div class="detail-section">
             <div class="section-label">
               <span class="material-icons section-icon">save</span>
-              Save to Library
+              Save the part
             </div>
 
             <div class="save-panel">
-              <div class="variant-hint">
-                Save the imported symbol, footprint, and 3D model to your libraries with proper linking.
-              </div>
+              <fieldset v-if="project.name" class="save-target">
+                <legend class="variant-label">Goes into</legend>
+                <label class="save-target-choice">
+                  <input v-model="appSettings.newPartsGo" type="radio" value="project" />
+                  This project <span class="variant-hint-inline">{{ project.name }}, library {{ project.library }}</span>
+                </label>
+                <label class="save-target-choice">
+                  <input v-model="appSettings.newPartsGo" type="radio" value="library" />
+                  A library <span class="variant-hint-inline">for all your projects</span>
+                </label>
+              </fieldset>
+              <button v-if="intoProject && isVariant && hasFp && !variantSaveFp" class="link-btn" @click="onVariantFpClick">
+                Uses KiCad's own footprint. Save a copy instead
+              </button>
+
+              <template v-if="!intoProject">
 
               <!-- Symbol library selector (always visible, greyed out when no symbol) -->
               <label :class="['variant-label', { 'label-disabled': !hasSym }]">
@@ -1331,6 +1366,7 @@ async function doSaveToLibrary(
                   <span class="material-icons">folder_open</span>
                 </button>
               </div>
+              </template>
               <!-- Variant footprint save confirmation dialog -->
               <div v-if="showVariantFpConfirm" class="variant-fp-confirm">
                 <span class="material-icons" style="font-size: 16px; color: var(--accent)">info</span>
@@ -1340,6 +1376,7 @@ async function doSaveToLibrary(
                   <button class="action-btn secondary small" @click="cancelVariantSaveFp">No</button>
                 </div>
               </div>
+              <template v-if="!intoProject">
               <div v-if="fpSaveEnabled && saveFpLib === 'custom' && saveFpLibCustom" class="save-custom-path">
                 <span class="material-icons" style="font-size: 14px">folder</span>
                 {{ saveFpLibCustom }}
@@ -1377,6 +1414,7 @@ async function doSaveToLibrary(
                   :disabled="!modelSaveEnabled"
                 />
               </div>
+              </template>
 
               <!-- Action -->
               <div class="variant-actions">
@@ -1387,13 +1425,16 @@ async function doSaveToLibrary(
                   :title="saveButtonTooltip"
                 >
                   <span class="material-icons">{{ saveLoading ? 'sync' : 'save' }}</span>
-                  {{ saveLoading ? 'Saving…' : 'Save to Library' }}
+                  {{ saveLoading ? 'Saving…' : intoProject ? 'Save into the project' : 'Save to the library' }}
                 </button>
               </div>
 
               <div v-if="saveSuccess" class="notice success" style="margin-top: 0.5rem">
                 <span class="material-icons">check_circle</span>
-                <span class="notice-text">{{ saveSuccess }}</span>
+                <div class="notice-text">
+                  {{ saveSuccess }}
+                  <ul v-if="saveNotes.length"><li v-for="note in saveNotes" :key="note">{{ note }}</li></ul>
+                </div>
                 <button class="close-part-btn" @click="emit('close')" title="Close this part and reset the importer">
                   <span class="material-icons">close</span> Close Part
                 </button>
@@ -1471,19 +1512,19 @@ async function doSaveToLibrary(
       <div class="overwrite-modal">
         <div class="overwrite-modal-header">
           <span class="material-icons overwrite-modal-warn">warning</span>
-          <span>Files Already Exist</span>
+          <span>There is a part of this name already</span>
         </div>
         <div class="overwrite-modal-body">
-          <p class="overwrite-hint">Choose an action for each existing file:</p>
+          <p class="overwrite-hint">Say what to do with each of them:</p>
 
           <!-- Symbol row -->
           <div v-if="overwriteChecks.symbolExists" class="overwrite-item">
             <span class="material-icons overwrite-item-icon">memory</span>
             <span class="overwrite-item-name">Symbol: <strong>{{ overwriteChecks.symbolName }}</strong></span>
             <div class="overwrite-radios">
-              <label class="overwrite-radio"><input type="radio" v-model="symbolAction" value="overwrite" /> Overwrite</label>
-              <label class="overwrite-radio"><input type="radio" v-model="symbolAction" value="append" /> Append</label>
-              <label class="overwrite-radio"><input type="radio" v-model="symbolAction" value="ignore" /> Ignore</label>
+              <label class="overwrite-radio"><input type="radio" v-model="symbolAction" value="overwrite" /> Replace it</label>
+              <label class="overwrite-radio"><input type="radio" v-model="symbolAction" value="append" /> Save as a second one</label>
+              <label class="overwrite-radio"><input type="radio" v-model="symbolAction" value="ignore" /> Use the one there</label>
             </div>
           </div>
 
@@ -1492,9 +1533,9 @@ async function doSaveToLibrary(
             <span class="material-icons overwrite-item-icon">crop_square</span>
             <span class="overwrite-item-name">Footprint: <strong>{{ overwriteChecks.footprintName }}</strong></span>
             <div class="overwrite-radios">
-              <label class="overwrite-radio"><input type="radio" v-model="footprintAction" value="overwrite" /> Overwrite</label>
-              <label class="overwrite-radio"><input type="radio" v-model="footprintAction" value="append" /> Append</label>
-              <label class="overwrite-radio"><input type="radio" v-model="footprintAction" value="ignore" /> Ignore</label>
+              <label class="overwrite-radio"><input type="radio" v-model="footprintAction" value="overwrite" /> Replace it</label>
+              <label class="overwrite-radio"><input type="radio" v-model="footprintAction" value="append" /> Save as a second one</label>
+              <label class="overwrite-radio"><input type="radio" v-model="footprintAction" value="ignore" /> Use the one there</label>
             </div>
           </div>
 
@@ -1503,9 +1544,9 @@ async function doSaveToLibrary(
             <span class="material-icons overwrite-item-icon">view_in_ar</span>
             <span class="overwrite-item-name">3D Model: <strong>{{ overwriteChecks.modelName }}</strong></span>
             <div class="overwrite-radios">
-              <label class="overwrite-radio"><input type="radio" v-model="modelAction" value="overwrite" /> Overwrite</label>
-              <label class="overwrite-radio"><input type="radio" v-model="modelAction" value="append" /> Append</label>
-              <label class="overwrite-radio"><input type="radio" v-model="modelAction" value="ignore" /> Ignore</label>
+              <label class="overwrite-radio"><input type="radio" v-model="modelAction" value="overwrite" /> Replace it</label>
+              <label class="overwrite-radio"><input type="radio" v-model="modelAction" value="append" /> Save as a second one</label>
+              <label class="overwrite-radio"><input type="radio" v-model="modelAction" value="ignore" /> Use the one there</label>
             </div>
           </div>
         </div>
@@ -2676,6 +2717,55 @@ async function doSaveToLibrary(
 }
 
 /* Save to Library panel (always open) */
+.field-val-row {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.field-val-row .field-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.save-target {
+  margin: 0 0 0.6rem;
+  padding: 0;
+  border: 0;
+}
+
+.save-target-choice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem;
+  padding: 0.2rem 0;
+  font-size: 0.82rem;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.save-target-choice input {
+  margin: 0;
+  align-self: center;
+  accent-color: var(--accent-color);
+}
+
+.link-btn {
+  padding: 0.2rem 0;
+  border: 0;
+  background: none;
+  color: var(--accent-color);
+  font: inherit;
+  font-size: 0.78rem;
+  text-align: left;
+  cursor: pointer;
+}
+
+.link-btn:hover {
+  text-decoration: underline;
+}
+
 .save-panel {
   padding: 0.5rem 0.75rem;
 }

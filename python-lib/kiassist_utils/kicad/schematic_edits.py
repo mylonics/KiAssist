@@ -296,6 +296,8 @@ class SchematicEditor:
             position = snap(x * MM), snap(y * MM)
         elif anchor is not None:
             position = self._free_place(sheet_name, anchor, _turned_box(drawing_box(definition, unit), turns))
+        elif x is None and y is None:
+            position = self._free_area(sheet_name, _turned_box(drawing_box(definition, unit), turns), None)
         else:
             raise EditError("Say where: give x and y, or near a part.")
 

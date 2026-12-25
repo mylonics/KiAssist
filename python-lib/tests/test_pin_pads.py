@@ -84,8 +84,10 @@ class TestCommit:
 
     def test_matching_part_is_saved_and_linked(self, save, tmp_path):
         result = save(_symbol("1", "2"), _footprint("1", "2"))
-        assert result["success"] is True and result["warnings"] == []
-        assert result["footprint_ref"] == "my:Part"
+        assert result["success"] is True
+        # Neither library is in KiCad's lists here, and these are not there to add to.
+        assert [("does not know" in w) for w in result["warnings"]] == [True, True]
+        assert result["footprint_ref"] == result["symbol_ref"] == "my:Part"
         assert "my:Part" in (tmp_path / "my.kicad_sym").read_text()
 
     def test_failed_footprint_does_not_leave_an_unlinked_symbol(self, save, tmp_path):

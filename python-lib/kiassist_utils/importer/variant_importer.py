@@ -666,12 +666,11 @@ def lookup_variant_preview(
 def _resolve_footprint_3d_model(
     footprint_sexpr: str,
     project_dir: Optional[str] = None,
+    library: Optional[Path] = None,
 ) -> Tuple[Optional[bytes], List[Path]]:
-    """Extract 3D model paths from a footprint S-expression and read STEP data.
+    """Find the 3D models of a footprint from the folder *library* and read STEP data.
 
-    Parses ``(model "…")`` nodes in the footprint, resolves KiCad path
-    variables (``${KICAD8_3DMODEL_DIR}`` etc.), and reads the first
-    ``.step`` / ``.stp`` file found as binary data.
+    Reads the first ``.step`` / ``.stp`` file found as binary data.
 
     Returns
     -------
@@ -680,9 +679,8 @@ def _resolve_footprint_3d_model(
         ``None`` if no ``.step`` file was found.  *model_paths* contains all
         resolved model :class:`Path` objects.
     """
-    from pathlib import Path
+    from ..kicad_parser.library import find_model
     from ..kicad_parser.sexpr import parse
-    from ..kicad_parser.library import _default_env
 
     step_data: Optional[bytes] = None
     model_paths: List[Path] = []
@@ -696,30 +694,14 @@ def _resolve_footprint_3d_model(
         logger.warning("Could not parse footprint sexpr for 3D model resolution")
         return step_data, model_paths
 
-    # Build env for variable expansion
-    env = dict(_default_env())
-    if project_dir:
-        env["KIPRJMOD"] = str(project_dir)
-
     for node in tree:
         if not (isinstance(node, list) and node and node[0] == "model"):
             continue
         if len(node) < 2:
             continue
 
-        # node[1] is the model path (may be a QStr)
-        raw_path = str(node[1])
-        # Strip surrounding quotes if present
-        if raw_path.startswith('"') and raw_path.endswith('"'):
-            raw_path = raw_path[1:-1]
-
-        # Expand ${VAR} references
-        resolved = raw_path
-        for var, val in env.items():
-            resolved = resolved.replace(f"${{{var}}}", val)
-
-        model_file = Path(resolved)
-        if model_file.is_file():
+        model_file = find_model(str(node[1]), library, project_dir)
+        if model_file:
             model_paths.append(model_file)
             if step_data is None and model_file.suffix.lower() in (".step", ".stp"):
                 try:
@@ -728,7 +710,7 @@ def _resolve_footprint_3d_model(
                 except Exception as exc:
                     logger.warning("Failed to read 3D model %s: %s", model_file, exc)
         else:
-            logger.debug("3D model not found on disk: %s", model_file)
+            logger.debug("3D model not found on disk: %s", node[1])
 
     return step_data, model_paths
 
@@ -809,17 +791,8 @@ def variant_import_by_part(
             on_progress=_progress,
         )
 
-    # Extract fields from the scraping result
-    if part_result.success and part_result.component:
-        fields = part_result.component.fields
-        warnings.extend(part_result.warnings)
-    elif part_result.warnings:
-        # Partial data — try extracting what we can
-        warnings.extend(part_result.warnings)
-        fields = FieldSet(mpn=mpn.strip())
-        if part_result.error:
-            warnings.append(f"Part lookup partial: {part_result.error}")
-    else:
+    # Without the data of the part there is nothing to make a variant of.
+    if not part_result.success or part_result.component is None:
         return ImportResult(
             success=False,
             error=part_result.error or f"MPN '{mpn}' not found.",
@@ -827,6 +800,8 @@ def variant_import_by_part(
             cad_sources=part_result.cad_sources,
             octopart_url=part_result.octopart_url,
         )
+    fields = part_result.component.fields
+    warnings.extend(part_result.warnings)
 
     # --- Step 2: Parse description for variant-specific specs ---
     _progress("Parsing component specifications…")
@@ -870,7 +845,7 @@ def variant_import_by_part(
                 # --- Step 3c: Resolve 3D model from the footprint ---
                 _progress("Resolving 3D model…")
                 step_data, fp_model_paths = _resolve_footprint_3d_model(
-                    footprint_sexpr, project_dir,
+                    footprint_sexpr, project_dir, Path(fp_result.component.footprint_path).parent,
                 )
             else:
                 warnings.append(

@@ -43,6 +43,7 @@ def test_names_that_sound_like_changes_are_not_reads():
         ("part_import", {"lcsc": "C8734", "target_sym_lib": "/p/a.kicad_sym", "overwrite": True},
          Access.DELETE, True, "Import C8734 into your libraries"),
         ("part_import", {"lcsc": "C8734"}, Access.READ, False, "Import C8734 into your libraries"),
+        ("part_import", {"lcsc": "C8734", "project_path": "/p"}, Access.WRITE, False, "Import C8734 into your libraries"),
         ("part_import", {"lcsc": "C8734", "target_sym_lib": "/p/a.kicad_sym"},
          Access.WRITE, False, "Import C8734 into your libraries"),
         ("project_create", {"directory": "/d", "name": "psu"},

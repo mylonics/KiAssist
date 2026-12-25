@@ -11,7 +11,6 @@ Supports three modes:
 
 from __future__ import annotations
 
-import copy
 import logging
 import os
 import re
@@ -20,9 +19,9 @@ from typing import Any, Dict, List, Optional
 
 from ..kicad_parser.symbol_lib import SymbolLibrary, SymbolDef
 from ..kicad.libraries import check_library
-from ..kicad_parser.footprint import bare_footprint
+from ..kicad_parser.footprint import Footprint, bare_footprint
 from ..kicad_parser.library import LibraryDiscovery
-from ..kicad_parser.sexpr import QStr, SExpr
+from ..kicad_parser.sexpr import QStr, SExpr, serialize
 from .models import FieldSet, ImportedComponent, ImportMethod, ImportResult
 from .field_normalizer import normalize_fields, build_raw_field_dict
 
@@ -377,11 +376,10 @@ def import_from_symbol_lib(
         )
 
     try:
-        sym_lib = SymbolLibrary.load(path)
+        sym = SymbolLibrary.load(path).standalone(symbol_name)
     except Exception as exc:
         return ImportResult(success=False, error=f"Failed to load library: {exc}")
 
-    sym = sym_lib.find_by_name(symbol_name)
     if sym is None:
         return ImportResult(
             success=False,
@@ -399,8 +397,6 @@ def import_from_symbol_lib(
     if not fields.value:
         fields.value = symbol_name
 
-    # Serialise just the symbol block for later writing
-    from ..kicad_parser.sexpr import serialize
     sym_text = serialize(sym.to_tree())
 
     component = ImportedComponent(
@@ -589,7 +585,10 @@ def add_variant(
         return {"success": False, "error": f"Failed to load library: {exc}"}
 
     # Find the template symbol
-    template = lib.find_by_name(template_symbol)
+    try:
+        template = lib.standalone(template_symbol)
+    except ValueError as exc:
+        return {"success": False, "error": str(exc)}
     if template is None:
         return {
             "success": False,
@@ -625,13 +624,7 @@ def add_variant(
             "error": f"Symbol '{safe_name}' already exists in '{target_lib}'",
         }
 
-    # Deep-clone the template symbol's raw tree
-    if template.raw_tree is None:
-        # If no raw_tree, serialise and re-parse to get one
-        from ..kicad_parser.sexpr import serialize, parse
-        template.raw_tree = parse(serialize(template.to_tree()))
-
-    new_tree = copy.deepcopy(template.raw_tree)
+    new_tree = template.to_tree()
 
     # Rename the symbol and all sub-symbols
     old_name = template.name

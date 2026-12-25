@@ -26,10 +26,10 @@ from kiassist_utils.importer.zip_importer import (
 from kiassist_utils.importer.library_writer import (
     write_symbol_to_library,
     write_footprint_to_library,
-    commit_import,
     _safe_sym_name,
     _safe_fp_name,
 )
+from kiassist_utils.importer.part_library import commit_import
 
 # Fixtures
 FIXTURE_DIR = Path(__file__).parent / "fixtures"
@@ -377,16 +377,16 @@ class TestLibraryWriter:
         comp = ImportedComponent(name="R_0402", footprint_sexpr=MINIMAL_FP)
         comp.model_paths = [step_file]
 
-        ok, fp_path, _ = write_footprint_to_library(comp, fp_dir, models_dir=models_dir)
+        ok, fp_path, copied = write_footprint_to_library(comp, fp_dir, models_dir=models_dir)
         assert ok
         content = Path(fp_path).read_text()
         assert "(model" in content
         assert "R_0402" in content
-        # Model is copied to models_dir (outside fp_dir), so fallback to posix absolute path
-        assert "${FOOTPRINTLIB_DIR}" not in content
+        # The models are in no folder that KiCad has a name for.
+        assert f'(model "{copied[0].resolve().as_posix()}"' in content
 
-    def test_write_footprint_3d_model_uses_footprintlib_dir(self, tmp_path):
-        """When model is inside fp_dir, path should use ${FOOTPRINTLIB_DIR}."""
+    def test_model_inside_the_library_is_named_from_there(self, tmp_path):
+        """KiCad has no ${FOOTPRINTLIB_DIR}; it looks for a relative path in the folder of the library."""
         fp_dir = tmp_path / "parts.pretty"
         # Store model inside fp_dir (default location)
         step_file = tmp_path / "R_0402.step"
@@ -399,8 +399,7 @@ class TestLibraryWriter:
         ok, fp_path, copied = write_footprint_to_library(comp, fp_dir)
         assert ok
         content = Path(fp_path).read_text()
-        assert "${FOOTPRINTLIB_DIR}" in content
-        assert "3dmodels/R_0402.step" in content
+        assert '(model "3dmodels/R_0402.step"' in content
 
     def test_commit_import_end_to_end(self, tmp_path):
         sym_lib = tmp_path / "parts.kicad_sym"
@@ -681,7 +680,6 @@ class TestWriteSymbolSexpr:
     def test_footprint_field_uses_fp_name_not_sym_name(self, tmp_path):
         """After commit_import, footprint field should be lib:fp_name (not lib:sym_name)."""
         from kiassist_utils.importer.models import ImportedComponent, ImportMethod
-        from kiassist_utils.importer.library_writer import commit_import
         sym_lib = tmp_path / "parts.kicad_sym"
         fp_dir = tmp_path / "parts.pretty"
         comp = ImportedComponent(
