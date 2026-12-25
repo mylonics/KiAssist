@@ -5,6 +5,7 @@ AI assistance for KiCad: a desktop app that chats about your project, reads and 
 - **Choose your model.** You can use your Claude or ChatGPT subscription through Claude Code or Codex. You can use Google Gemini, Anthropic Claude or OpenAI with your own API key. You can use Ollama or LM Studio. Or you can run Gemma models entirely on your computer through the built-in llama.cpp engine.
 - **Project-aware chat.** KiAssist uses the open KiCad project as context. Conversations are saved per project, and the model can call KiCad tools, for example to list symbols, add parts, wire nets or search libraries.
 - **Changes you see first.** Every edit is worked out on a copy and checked with ERC or DRC. You see a picture and the list of changes before it goes into your design, where one Undo takes it back. You can comment on the picture, leave parts of a change out, or say what should be different.
+- **What is drawn already stays.** The assistant can swap two lines, put a resistor into one, exchange a regulator for another type, rename a net, or move a circuit to its own sheet. Everything else keeps its place, its reference and its connections, on the board too.
 - **Checks with evidence.** Electrical rules, your own requirements and, if you like, a model that compares the design with the datasheets. Each finding says how it is known, and what nobody looked at is listed too.
 - **From the schematic to a routed board.** Hierarchical sheets, an outline that fits your enclosure, net classes and design rules, capacitors placed next to the pin they serve, track widths and impedances worked out from your stackup, a score for the placement, and automatic routing with [KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools), which KiAssist downloads when you first need it and agree.
 - **Compared with the real thing.** A symbol and its footprint with the pin table of the datasheet, the schematic with the pins your firmware uses, and the board with your enclosure on a print in real size.
@@ -101,7 +102,7 @@ cd python-lib
 npm run typecheck                        # frontend (from the repository root)
 ```
 
-How well the assistant works with a model is measured with 24 small tasks: `python -m evals run` in `python-lib/`. This uses a real model and its tokens; see [evals/README.md](python-lib/evals/README.md).
+How well the assistant works with a model is measured with 32 small tasks: `python -m evals run` in `python-lib/`. This uses a real model and its tokens; see [evals/README.md](python-lib/evals/README.md).
 
 Tests never touch your real settings: `tests/conftest.py` points `KIASSIST_HOME` at a temporary directory. Tests that run the real KiCad 11 are skipped when it is not installed; `-m "not kicad"` leaves them out.
 

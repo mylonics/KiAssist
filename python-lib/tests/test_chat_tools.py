@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 import time
@@ -10,7 +11,7 @@ from typing import Any, Callable, Dict, List
 
 import pytest
 
-from kiassist_utils import tool_texts
+from kiassist_utils import main as _main, tool_texts
 from kiassist_utils.ai.base import AIChunk, AIMessage, AIToolCall, WebAnswer
 from kiassist_utils.tool_policy import RULES, side_by_side
 from tests.test_chat_streaming import _Provider, _store, _use, _wait_done, api  # noqa: F401
@@ -265,6 +266,27 @@ class TestToolLoop:
             f"{name} {what}" for name in ("schematic_open", "symbol_lib_create_symbol", "pcb_open")
             for what in ("starts", "ends")
         ]
+
+    def test_kicad_starts_while_the_model_still_writes_a_draft(self, api, monkeypatch, ran):  # noqa: F811
+        started, go_on = [], threading.Event()
+        monkeypatch.setattr(_main.spare, "prepare", lambda: started.append(True))
+
+        class Writing(_Scripted):
+            async def chat_stream(self, messages, tools=None, system_prompt=None):
+                if self.rounds:
+                    yield AIChunk(calling="kicad_draft")
+                    while not go_on.is_set():
+                        await asyncio.sleep(0.01)
+                async for chunk in super().chat_stream(messages, tools, system_prompt):
+                    yield chunk
+
+        _use(api, monkeypatch, Writing([_call("kicad_draft", path="/a.kicad_sch", changes=[])]))
+        stream = api.start_stream_message("go")["stream_id"]
+        _wait_for(lambda: _shown(api, stream)["activity"])
+        assert started == [True] and ran == []
+        go_on.set()
+        assert _wait_done(api, stream)["activity"] is None
+        assert ran == ["kicad_draft"]
 
     def test_only_reads_run_side_by_side(self):
         together = {name for name in RULES if side_by_side(name)}

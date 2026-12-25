@@ -658,6 +658,7 @@ class ClaudeProvider(AIProvider):
                                 current_call = block.id
                                 names[block.id] = block.name
                                 raw_inputs[block.id] = ""
+                                yield AIChunk(calling=block.name)
                             elif _block_type(block) == "thinking":
                                 if seen_thinking:
                                     yield AIChunk(thinking="\n\n")

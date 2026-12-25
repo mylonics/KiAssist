@@ -252,6 +252,7 @@ class ClaudeCodeSession(AgentSession):
                     if block.get("type") == "tool_use":
                         current = block["id"]
                         names[current], inputs[current] = str(block["name"]).removeprefix(_PREFIX), ""
+                        yield AIChunk(calling=names[current])
                     elif block.get("type") == "thinking":
                         if thought:
                             yield AIChunk(thinking="\n\n")

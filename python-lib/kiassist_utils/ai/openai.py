@@ -249,6 +249,8 @@ class OpenAIProvider(AIProvider):
                         yield AIChunk(text=event.delta)
                     elif event.type in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
                         yield AIChunk(thinking=event.delta)
+                    elif event.type == "response.output_item.added" and event.item.type == "function_call":
+                        yield AIChunk(calling=event.item.name)
                     elif event.type in ("response.completed", "response.incomplete", "response.failed"):
                         response = event.response
                     elif event.type == "error":

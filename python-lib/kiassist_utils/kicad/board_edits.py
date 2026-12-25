@@ -15,6 +15,7 @@ from ..kicad_parser.sexpr import parse
 from .board_making import add_keepout, add_mounting_holes, add_outline, add_zone, fit_enclosure
 from .board_rules import RULE_EDITS, RuleEditor
 from .board_space import free_space
+from .changeset import sheet_key
 from .circuit import reference_key
 from .geometry import MM, mm
 from .repeat_layout import repeat_layout
@@ -27,6 +28,7 @@ EDITS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
     "move_footprint": (("reference",), ("x", "y", "near", "rotation", "side")),
     "add_footprint": (("lib_id",), ("x", "y", "near", "rotation", "side", "reference")),
     "add_track": (("points",), ("layer", "net", "width")),
+    "set_track_width": (("width",), ("nets", "ids")),
     "add_via": (("net", "x", "y"), ("diameter", "drill")),
     "add_outline": ((), ("width", "height", "x", "y", "corner_radius", "replace", "points")),
     "fit_enclosure": (("width", "height"), ("corner_radius", "x", "y", "cutouts", "screws", "keepouts", "replace")),
@@ -35,7 +37,7 @@ EDITS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
     "add_keepout": ((), ("points", "x", "y", "width", "height", "layers", "no", "name")),
     "repeat_layout": (("source",), ("targets", "dx", "dy")),
     "route": ((), ("nets",)),
-    "remove": ((), ("references", "ids")),
+    "remove": ((), ("references", "ids", "tracks_of")),
     **RULE_EDITS,
 }
 
@@ -282,6 +284,36 @@ class BoardEditor:
             raise EditError(f"A point must be [x, y] in millimetres, not {point!r}.") from None
         return x, y
 
+    def _tracks_of(self, nets: Any) -> List[Any]:
+        """Return the tracks of the named nets."""
+        if isinstance(nets, str) or not nets:
+            raise EditError('Give the nets as a list, for example ["+5V"].')
+        names = {self._net(net).name for net in nets}
+        return [track for track in self._board.get_tracks() if track.net.name in names]
+
+    def _set_track_width(self, width: float, nets: Sequence[str] = (), ids: Sequence[str] = ()) -> str:
+        if isinstance(width, bool) or not isinstance(width, (int, float)) or not 0 < width <= 50:
+            raise EditError("width must be a number of millimetres.")
+        if bool(nets) == bool(ids) or isinstance(ids, str):
+            raise EditError('Say which tracks: give nets, for example ["+5V"], or the ids of single ones.')
+        tracks = self._tracks_of(nets) if nets else [t for t in self._board.get_tracks() if t.id.value in set(ids)]
+        if missing := set(ids) - {track.id.value for track in tracks}:
+            raise EditError(f"There is no track with id {sorted(missing)[0]}.")
+        if not tracks:
+            raise EditError(f"There are no tracks of {', '.join(nets)} yet. Set the width for new ones with set_net_class.")
+        wanted = round(width * MM)
+        changed = [track for track in tracks if track.width != wanted]
+        if not changed:
+            raise EditError(f"All of these tracks are {width:g} mm wide already.")
+        _check_locked(changed)
+        was = sorted({track.width for track in changed})
+        for track in changed:
+            track.width = wanted
+        self._board.update_items(changed)
+        before = f"{mm(was[0]):g}" if len(was) == 1 else f"{mm(was[0]):g} to {mm(was[-1]):g}"
+        about = f" of {', '.join(dict.fromkeys(track.net.name or 'no net' for track in changed))}"
+        return f"Make {len(changed)} track{'s' if len(changed) > 1 else ''}{about} {width:g} mm wide instead of {before} mm"
+
     def _add_via(
         self, net: str, x: float, y: float, diameter: Optional[float] = None, drill: Optional[float] = None,
     ) -> str:
@@ -329,24 +361,31 @@ class BoardEditor:
             nets = [nets]
         return route(self._board, self._layer, list(dict.fromkeys(self._net(net).name for net in nets)), self.notes)
 
-    def _remove(self, references: Sequence[str] = (), ids: Sequence[str] = ()) -> str:
+    def _remove(self, references: Sequence[str] = (), ids: Sequence[str] = (), tracks_of: Sequence[str] = ()) -> str:
         if isinstance(references, str) or isinstance(ids, str):
             raise EditError("references and ids must be lists.")
-        if not references and not ids:
-            raise EditError("Give the references of parts to remove, or the ids of other items.")
+        if not references and not ids and not tracks_of:
+            raise EditError("Give the references of parts to remove, the ids of other items, or tracks_of with nets.")
         items = [self._footprint(reference) for reference in references]
         found = {item.id.value: item for item in self._board.get_items()} if ids else {}
         if missing := [i for i in ids if i not in found]:
             raise EditError(f"There is no item with id {missing[0]}.")
         items += [found[i] for i in dict.fromkeys(ids)]
-        if locked := next((item for item in items if getattr(item, "locked", False)), None):
-            name = _reference(locked) if hasattr(locked, "reference_field") else locked.id.value
-            raise EditError(f"{name} is locked. The user has to unlock it in KiCad first.")
+        routed: List[Any] = []
+        if tracks_of:
+            tracks = self._tracks_of(tracks_of)
+            names = {self._net(net).name for net in tracks_of}
+            routed = [*tracks, *(via for via in self._board.get_vias() if via.net.name in names)]
+            if not routed:
+                raise EditError(f"There are no tracks or vias of {', '.join(tracks_of)}.")
+            items += [item for item in routed if item.id.value not in ids]
+        _check_locked(items)
         self._board.remove_items(items)
         if references:
             self.notes.append("A part that is still in the schematic comes back when the board is updated from it.")
         count = f"{len(ids)} item{'s' if len(ids) != 1 else ''}" if ids else ""
-        return "Remove " + " and ".join(filter(None, [", ".join(references), count]))
+        tracks = f"the {len(routed)} tracks and vias of {', '.join(tracks_of)}" if routed else ""
+        return "Remove " + " and ".join(filter(None, [", ".join(references), count, tracks]))
 
 
 def sync_settings(edit: Dict[str, Any]) -> Any:
@@ -358,6 +397,35 @@ def sync_settings(edit: Dict[str, Any]) -> Any:
     settings.update_fields = True
     settings.delete_extra_footprints = bool(check_edit(edit, _SYNC_EDIT).get("delete_extra"))
     return settings
+
+
+def match_by_reference(board: Any, schematic: Any) -> bool:
+    """True when parts of the board can only be found in the schematic by their references.
+
+    A symbol that was exchanged or moved to another sheet has a new id.  KiCad
+    would take its part off the board and put a new one into the corner.  Parts
+    that got another reference are still found by their ids, so both cannot be
+    had in one update.
+    """
+    # A board names the sheets below the first one only.
+    symbols = {
+        "/".join((*sheet_key(symbol.path).split("/")[1:], symbol.id.value)): symbol.reference
+        for symbol in schematic.get_symbols()
+    }
+    references = set(symbols.values())
+    exchanged = False
+    for footprint in board.get_footprints():
+        path = sheet_key(footprint.sheet_path)
+        if path in symbols and symbols[path] != _reference(footprint):
+            return False
+        exchanged |= bool(path) and path not in symbols and _reference(footprint) in references
+    return exchanged
+
+
+def _check_locked(items: Sequence[Any]) -> None:
+    if locked := next((item for item in items if getattr(item, "locked", False)), None):
+        name = _reference(locked) if hasattr(locked, "reference_field") else locked.id.value
+        raise EditError(f"{name} is locked. The user has to unlock it in KiCad first.")
 
 
 def _reference(footprint: Any) -> str:

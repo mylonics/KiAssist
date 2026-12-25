@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from kiassist_utils import mcp_server
 from kiassist_utils.ai.base import AIMessage, AIToolResult
 from kiassist_utils.context import skills
 from kiassist_utils.context.history import _entry_to_message, _message_to_entry
@@ -125,10 +126,24 @@ class TestInstructionsAreUpToDate:
     @pytest.mark.parametrize("name", sorted(TEXTS))
     def test_names_in_code_marks_exist(self, name):
         known = {*RULES, *CHAT_TOOLS, *GROUPS, "lib_id", "new_issues", "fixed_issues", "not_checked", "hard_to_read", "power_in", "power_out",
-                 "open_collector", "no_connect", "near", "name", "kind", "footprint", "between_copper", "coplanar_gap"}
+                 "open_collector", "no_connect", "near", "name", "kind", "footprint", "tracks_of", "between_copper", "coplanar_gap"}
         known |= {*schematic_edits.EDITS, *board_edits.EDITS, board_edits.SYNC}
         used = set(re.findall(r"`([a-z]+(?:_[a-z]+)+)`", self.TEXTS[name]))
         assert used <= known
+
+    @pytest.mark.parametrize("module, title", [(schematic_edits, "Schematic actions"), (board_edits, "Board actions")])
+    def test_the_draft_tool_describes_every_change(self, module, title):
+        text = mcp_server.kicad_draft.__doc__.partition(title)[2].partition("Example:" if module is board_edits else "Board actions")[0]
+        described = {}
+        for entry in re.split(r"\n    \* ", text)[1:]:
+            names, _, keys = entry.partition(":")
+            for name in names.split(", "):
+                described[name] = keys
+        described.pop(board_edits.SYNC, None)
+        assert set(described) == set(module.EDITS)
+        for name, (needed, optional) in module.EDITS.items():
+            missing = [key for key in (*needed, *optional) if not re.search(rf"\b{key}\b", described[name])]
+            assert not missing, name
 
     @pytest.mark.parametrize("skill", BUNDLED, ids=lambda skill: skill.name)
     def test_skill_says_how_to_get_its_tools(self, skill):

@@ -1088,8 +1088,14 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
       they get its power symbol or label; without, the pins are only wired together.
       Places, rotations and wires are chosen for you.  x and y are the upper left corner.
     * edit_symbol: reference, [value, footprint, fields, dnp, new_reference]
-    * move_symbol: reference, [x, y, rotation, mirror, unit].  Wires do not follow.
-    * connect: pins, [net].  With net, each pin gets that net's power symbol or label. Without, the pins are wired together.
+    * replace_symbol: reference, lib_id, [value, footprint, fields, pins].  Another part in its place, with the same
+      reference and connections.  Pins are matched by name; ``pins`` says it where that is not clear: ``{"old": "new"}``.
+    * move_symbol: reference, [x, y, rotation, mirror, unit].  Its connections stay.
+    * move_to_sheet: references, sheet.  Moves parts to another sheet with their connections; labels and sheet pins are made.
+    * connect: pins, [net].  With net, each pin gets that net's power symbol or label. Without, the pins are wired
+      together, or named where no simple wire fits.  It adds to what is there: a pin that is on a net joins the two.
+    * disconnect: pins.  Takes them off their nets, and only them.  To move a pin to another net, use connect after it.
+    * rename_net: net, to.  Changes all of its labels or power symbols.
     * add_no_connect: pins
     * add_wire: points (each [x, y] or a pin), [sheet]
     * add_label: text, pin or x and y, [kind (local, global, hierarchical), shape, direction, sheet]
@@ -1098,15 +1104,18 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
       hierarchical label on it and a pin.
     * add_sheet_pins: sheet, [names, side (left, right)].  Pins for its hierarchical labels, all of them without names.
       Connect one as ``"NAME.LABEL"``, with a net.
-    * remove: references and/or ids (of wires, labels and so on)
+    * remove: references and/or ids (of wires, labels and so on).  With a part goes what only it was wired to: wires,
+      labels, power symbols.
 
     Board actions:
 
-    * update_from_schematic: [delete_extra].  Brings in new parts and nets. Must be the only change of its draft.
+    * update_from_schematic: [delete_extra].  Brings in new parts and nets; parts that are there keep their places.
+      Must be the only change of its draft.
     * move_footprint: reference, near or x and y, [rotation, side (front, back)].  ``near`` is a pad (``"U3.7"``), a part
       or a point ``"x,y"``: it goes to the closest free place, turned so that its pad on the net of that pad is closest.
       Parts placed one after the other in a draft keep clear of each other.  Tracks do not follow.
     * add_track: points (each [x, y] or a pad), [layer, net, width]
+    * set_track_width: width, nets or ids.  For tracks that are there.
     * add_via: net, x, y, [diameter, drill]
     * add_footprint: lib_id, near or x and y, [rotation, side, reference].  For things like test points; parts come from the schematic.
     * add_outline: width, height, [x, y] or points; [corner_radius, replace]
@@ -1127,7 +1136,7 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
     * set_rule: name, limits, [condition, layer, severity].  A custom rule for DRC, for example with limits
       ``{"clearance": 6}`` and condition ``"A.NetClass == 'Mains' && B.NetClass != 'Mains'"``.
     * remove_net_class, remove_rule: name
-    * remove: references and/or ids
+    * remove: references, ids and/or tracks_of (nets that lose all their tracks and vias)
 
     Example: a bypass capacitor next to U3::
 
@@ -1135,6 +1144,13 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
           "footprint": "Capacitor_SMD:C_0402_1005Metric"},
          {"action": "connect", "pins": ["cap.1"], "net": "+3V3"},
          {"action": "connect", "pins": ["cap.2"], "net": "GND"}]
+
+    Example: a series resistor between U2.5 and the net it is on, CLK::
+
+        [{"action": "disconnect", "pins": ["U2.5"]},
+         {"action": "add_symbol", "lib_id": "Device:R", "name": "r", "near": "U2", "value": "33"},
+         {"action": "connect", "pins": ["r.1", "U2.5"]},
+         {"action": "connect", "pins": ["r.2"], "net": "CLK"}]
 
     Example: an LED with its resistor on a net LED1::
 

@@ -154,6 +154,8 @@ class AIChunk:
                     answer (e.g. ``reasoning_content`` from llama-server).
         stop_reason: Provider-reported reason the turn ended (final chunk).
         provider_content: See :attr:`AIMessage.provider_content` (final chunk).
+        calling:    Name of a tool that the model begins to call.  What it
+                    calls it with is still being written.
     """
 
     text: str = ""
@@ -163,6 +165,7 @@ class AIChunk:
     thinking: str = ""
     stop_reason: str = ""
     provider_content: Any = field(default=None, repr=False, compare=False)
+    calling: str = ""
 
 
 @dataclass

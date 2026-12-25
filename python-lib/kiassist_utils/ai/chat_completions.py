@@ -337,6 +337,7 @@ class ChatCompletionsProvider(AIProvider):
                             tool_call_accum[idx]["id"] = tc_delta.id
                         if tc_delta.function and tc_delta.function.name:
                             tool_call_accum[idx]["name"] = tc_delta.function.name
+                            yield AIChunk(calling=tc_delta.function.name)
                         if tc_delta.function and tc_delta.function.arguments:
                             tool_call_accum[idx]["arguments"] += tc_delta.function.arguments
 

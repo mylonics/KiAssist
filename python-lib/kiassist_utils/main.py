@@ -36,6 +36,7 @@ from .kicad.design import fingerprint
 from .kicad import router_install, selection as kicad_selection, setup as kicad_setup
 from .kicad.drafts import drafts
 from .kicad.session import KiCadError, running_editors
+from .kicad.spare import spare
 from .part_api import PartCalls
 from .recent_projects import RecentProjectsStore, validate_kicad_project_path, find_file_in_dir
 from .requirements_wizard import (
@@ -309,6 +310,10 @@ _STOP_HERE = (
 )
 
 
+#: Tools that work out a change on a copy, in a KiCad of their own.
+DRAFT_TOOLS = ("kicad_draft", "block_draft")
+
+
 def _as_messages(corrections: List[Dict[str, Any]]) -> List[AIMessage]:
     return [
         AIMessage(role="user", content=entry["text"], images=entry.get("images") or []) for entry in corrections
@@ -331,7 +336,7 @@ def _pictures_of(tool: str, content: str, sees: bool) -> tuple[str, List[AIImage
     A draft always comes with one: a model that sees its own drawing notices
     texts on top of each other, which no check reports.
     """
-    if tool in ("kicad_draft", "block_draft"):
+    if tool in DRAFT_TOOLS:
         try:
             draft = drafts.get(json.loads(content)["data"]["draft_id"])
             return content, [AIImage(draft.pictures[0].for_model())] if sees and draft.pictures else []
@@ -2460,6 +2465,10 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
                 if chunk.text:
                     text_this_round += chunk.text
                     run.add_text(chunk.text)
+                if chunk.calling in DRAFT_TOOLS:
+                    # Writing the changes down takes the model a while, enough for KiCad to start.
+                    run.set_activity(tool_texts.running(chunk.calling))
+                    spare.prepare()
                 if chunk.tool_calls:
                     accumulated_tool_calls = chunk.tool_calls
                 stop_reason = chunk.stop_reason or stop_reason
@@ -2468,6 +2477,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
                     last_usage = chunk.usage
                     run.set_usage(last_usage)
 
+            run.set_activity(None)
             if run.cancel.is_set():
                 break
 
@@ -4748,6 +4758,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
                 run.thread.join(timeout=5)
         if self.server is not None:
             self.server.stop()
+        spare.close()
         # A thread that waits for one of these would keep the app from closing.
         JsonProcess.stop_all()
         # Stop the local model server so it doesn't outlive the app.
