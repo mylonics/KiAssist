@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /** The chat about the project, as a page of KiAssist's window. */
-import { computed, ref, watch } from 'vue';
+import { ref, watch } from 'vue';
 import { useChat } from '../../composables/useChat';
 import { useObserved } from '../../composables/useObserved';
 import { useWindow } from '../../composables/useWindow';
@@ -17,18 +17,18 @@ const earlier = ref(false);
 /** The message whose context is shown. */
 const sentWith = ref<string | null>(null);
 const pane = ref<InstanceType<typeof ChatPane> | null>(null);
-watch(asked, () => { earlier.value = false; });
-
-const title = computed(() => {
-  const first = chat.value.history.find(message => message.role === 'user' && !message.ui_only)?.content ?? chat.value.run?.user_text;
-  return first?.trim() || 'New chat';
+watch(asked, () => {
+  earlier.value = false;
+  void pane.value?.focus();
 });
 const EXAMPLES = ['Explain this schematic', 'Check the design before I order it', 'Find an LDO for 3.3 V and 500 mA that JLCPCB has in stock', 'What is not connected on the board yet?'];
 
 const copied = ref(false);
 async function copyAll() {
   const text = chat.value.history.filter(message => message.content)
-    .map(message => `${message.role === 'user' ? 'You' : 'Assistant'}:\n${message.content}`).join('\n\n');
+    .map(({ role, content, meta }) => (
+      meta?.beside ? `You, beside the reply:\n${meta.beside}\n\nAssistant:\n${content}` : `${role === 'user' ? 'You' : 'Assistant'}:\n${content}`
+    )).join('\n\n');
   await navigator.clipboard.writeText(text);
   copied.value = true;
   setTimeout(() => { copied.value = false; }, 2_000);
@@ -42,13 +42,14 @@ function use(example: string) {
 <template>
   <div class="chat-page">
     <header class="row">
-      <h2>{{ earlier ? 'Earlier chats' : title }}</h2>
+      <h2 :title="earlier ? undefined : chat.title">{{ earlier ? 'Earlier chats' : chat.title || 'New chat' }}</h2>
       <span v-if="copied" class="quiet" role="status">Copied</span>
       <MenuButton v-if="!earlier && chat.history.length" label="More">
         <button type="button" @click="copyAll">Copy the whole chat</button>
       </MenuButton>
-      <button type="button" :aria-pressed="earlier" @click="earlier = !earlier">{{ earlier ? 'Back to the chat' : 'Earlier chats' }}</button>
-      <button type="button" :disabled="chat.busy || pane?.nothingSaid" @click="pane?.newChat()">New chat</button>
+      <!-- In a larger window they stand on the left. -->
+      <button type="button" :class="{ narrow: !earlier }" :aria-pressed="earlier" @click="earlier = !earlier">{{ earlier ? 'Back to the chat' : 'Earlier chats' }}</button>
+      <button type="button" class="narrow" @click="pane?.newChat()">New chat</button>
     </header>
     <BesideChat><ChatPane ref="pane" v-model:earlier="earlier" @sent="sentWith = $event">
       <template #empty>
@@ -83,6 +84,11 @@ header h2 {
 }
 header > * {
   flex: none;
+}
+@media (min-width: 901px) {
+  .narrow {
+    display: none;
+  }
 }
 .examples {
   display: flex;

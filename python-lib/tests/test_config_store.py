@@ -136,7 +136,7 @@ def _pair(cid: str):
 
 class TestSanitizeToolPairs:
     def test_drops_orphans_keeps_text(self):
-        from kiassist_utils.main import _sanitize_tool_pairs
+        from kiassist_utils.context.history import whole_tool_calls
 
         msgs = [
             AIMessage(role="user", content="hi"),
@@ -147,7 +147,7 @@ class TestSanitizeToolPairs:
             AIMessage(role="tool", tool_results=[AIToolResult(tool_call_id="zz", content="x")]),
             *_pair("ok"),
         ]
-        out = _sanitize_tool_pairs(msgs)
+        out = whole_tool_calls(msgs)
         roles = [(m.role, bool(m.tool_calls), bool(m.tool_results)) for m in out]
         assert roles == [
             ("user", False, False),
@@ -159,7 +159,7 @@ class TestSanitizeToolPairs:
         assert out[1].content == "checking"
 
     def test_partial_results_keep_only_matched_calls(self):
-        from kiassist_utils.main import _sanitize_tool_pairs
+        from kiassist_utils.context.history import whole_tool_calls
 
         msgs = [
             AIMessage(role="assistant", tool_calls=[
@@ -168,7 +168,7 @@ class TestSanitizeToolPairs:
             ]),
             AIMessage(role="tool", tool_results=[AIToolResult(tool_call_id="b", content="r")]),
         ]
-        out = _sanitize_tool_pairs(msgs)
+        out = whole_tool_calls(msgs)
         assert [tc.id for tc in out[0].tool_calls] == ["b"]
         assert [tr.tool_call_id for tr in out[1].tool_results] == ["b"]
 

@@ -28,6 +28,10 @@ provideAround({
   chatShown: computed(() => view.value === 'chat'), forDevelopers: ref(false), ask, draftBoard,
   openSettings: (provider = '') => openMainWindow(provider),
   review: () => void chat.value.review(),
+  openChat() {
+    earlier.value = false;
+    view.value = 'chat';
+  },
   showDrawn(name) {
     view.value = 'parts';
     void parts.openDrawn(name);
@@ -45,10 +49,11 @@ function newChat() {
 const VIEWS: [DockView, string][] = [['chat', 'Chat'], ['parts', 'Parts'], ['board', 'Board'], ['check', 'Check']];
 /** What each page has to say while another one is shown. */
 const hints = computed<Record<DockView, string>>(() => {
-  const { busy, run } = chat.value;
+  const { occupied, busy } = chat.value;
+  const run = busy ? chat.value.run : chat.value.elsewhere;
   const errors = errorsOf(review.value?.findings ?? []).length;
   return {
-    chat: view.value === 'chat' || !busy ? '' : run?.approval || run?.question ? 'waits for you' : '…',
+    chat: view.value === 'chat' || !occupied ? '' : run?.approval || run?.question ? 'waits for you' : '…',
     parts: '',
     board: board.value.count ? String(board.value.count) : '',
     check: review.value?.running ? '…' : errors ? String(errors) : '',
@@ -62,12 +67,12 @@ const tabs = computed(() => VIEWS.filter(([name]) => name !== 'board' || hasBoar
     <header>
       <div class="row">
         <span class="project" :title="chat.project ?? ''">{{ projectName || 'No project' }}</span>
-        <button type="button" :disabled="chat.busy" @click="newChat">New chat</button>
+        <button type="button" @click="newChat">New chat</button>
         <button type="button" @click="openMainWindow()">Open KiAssist</button>
       </div>
       <div v-if="otherProject" class="row other">
         <span>KiCad shows {{ otherProject.project_name || nameOf(otherProject.file) }}.</span>
-        <button type="button" :disabled="chat.busy" @click="useProject(otherProject)">Work on it</button>
+        <button type="button" :disabled="chat.occupied" @click="useProject(otherProject)">Work on it</button>
       </div>
       <nav class="tabs" aria-label="Pages">
         <button v-for="[name, title] in tabs" :key="name" type="button" :aria-pressed="view === name" @click="view = name">

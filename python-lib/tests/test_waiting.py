@@ -254,6 +254,22 @@ class TestAttention:
         time.sleep(0.1)
         assert calls.made == []
 
+    def test_a_question_beside_the_reply_changes_nothing(self, calls, monkeypatch):
+        monkeypatch.setattr(attention, "_LONG_MS", 0)
+        calls.run.ask({"id": "a"})
+        side = Run(calls.events, "p", "m", user_text="What is R1 for?")
+        side.side = True
+        side.started()
+        side.finish()
+        _until(lambda: calls.made)
+        time.sleep(0.1)
+        assert calls.made == [("A change waits for your answer", "sensor-board: Add a buck converter")]
+
+    def test_another_chat_can_be_opened(self, calls):
+        calls.run.ask({"id": "a"})
+        calls.attention._follow({"type": "session", "session_id": "other", "run": None, "elsewhere": calls.run.snapshot(), "side": None})
+        _until(lambda: calls.made)
+
     def test_it_can_be_turned_off(self, calls):
         assert calls.attention.wanted
         update_config({ConfigKeys.CALL_BACK: False})

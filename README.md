@@ -4,9 +4,11 @@ AI assistance for KiCad: a desktop app that chats about your project, reads and 
 
 - **Choose your model.** You can use your Claude or ChatGPT subscription through Claude Code or Codex. You can use Google Gemini, Anthropic Claude or OpenAI with your own API key. You can use Ollama or LM Studio. Or you can run Gemma models entirely on your computer through the built-in llama.cpp engine.
 - **Project-aware chat.** KiAssist uses the open KiCad project as context. Conversations are saved per project, and the model can call KiCad tools, for example to list symbols, add parts, wire nets or search libraries.
+- **Say exactly what you mean.** `@` picks a part or net while you type, and `/` starts a skill, also one of your own. PDFs, parts lists, firmware files and pictures go with a message. Findings of the check can be collected and solved in one draft.
 - **Changes you see first.** Every edit is worked out on a copy and checked with ERC or DRC. You see a picture and the list of changes before it goes into your design, where one Undo takes it back. You can comment on the picture, leave parts of a change out, or say what should be different.
 - **What is drawn already stays.** The assistant can swap two lines, put a resistor into one, exchange a regulator for another type, rename a net, or move a circuit to its own sheet. Everything else keeps its place, its reference and its connections, on the board too.
 - **Checks with evidence.** Electrical rules, your own requirements and, if you like, a model that compares the design with the datasheets. Each finding says how it is known, and what nobody looked at is listed too.
+- **Several chats, easy to find.** Each chat gets a short title, and the list says which one works, waits for you, has a new answer or failed. You can search what was said, and rename, save or delete a chat. While a reply runs, you can read another chat, or ask a question beside the reply: it is answered at once and changes nothing.
 - **What it talks about stands beside the chat.** A change with its picture, the page of a datasheet that an answer names, with what was read there marked, and the curves of a simulation.
 - **From the schematic to a routed board.** Hierarchical sheets, an outline that fits your enclosure, net classes and design rules, capacitors placed next to the pin they serve, track widths and impedances worked out from your stackup, a score for the placement, and automatic routing with [KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools), which KiAssist downloads when you first need it and agree.
 - **Compared with the real thing.** A symbol and its footprint with the pin table of the datasheet, the schematic with the pins your firmware uses, and the board with your enclosure on a print in real size.
@@ -132,7 +134,7 @@ CI builds all three platforms on every push. The version comes from `python-lib/
 
 API keys are stored in the OS credential store (Windows Credential Manager, macOS Keychain, Secret Service). If no credential store is available, they fall back to `~/.kiassist/config.json`. Environment variables override stored keys: `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `LOCAL_BASE_URL` for the Ollama/LM Studio URL.
 
-**Settings → Assistant** has two choices: who answers in the chat, and who does small tasks such as describing the project. A quick and cheap model is enough for those. The system also tells you when the assistant needs an answer or has finished something long while you look at something else; the same page turns that off. On Linux this needs `notify-send`.
+**Settings → Assistant** has two choices: who answers in the chat, and who does small tasks such as describing the project and naming chats. A quick and cheap model is enough for those. If the chat is answered on your computer, its title is the start of your first message, so that nothing leaves it. The system also tells you when the assistant needs an answer or has finished something long while you look at something else; the same page turns that off. On Linux this needs `notify-send`.
 
 ### Claude Code and Codex
 
@@ -161,9 +163,9 @@ KiAssist runs GGUF models with the official [llama.cpp](https://github.com/ggml-
 | `~/.kiassist/llama.cpp/` | The llama-server engine (override: `KIASSIST_ENGINE_DIR`) |
 | `~/.kiassist/router/` | KiCadRoutingTools with its own Python, once you installed it |
 | `~/.kiassist/logs/` | `kiassist.log` (rotating) and `llama-server.log` |
-| `~/.kiassist/history.jsonl` | Chats held while no project is selected |
+| `~/.kiassist/history.jsonl`, `titles.json` | Chats held while no project is selected, and their titles |
 | `~/.kiassist/simulations/` | The curves of the last 100 simulations |
-| `<project>/.kiassist/` | That project's chat history, datasheets and caches, which git ignores, and your requirements, dismissed findings, parts compared with their datasheet, blocks and skills, which it keeps |
+| `<project>/.kiassist/` | That project's chats and their titles, files added to messages, datasheets and caches, which git ignores, and your requirements, dismissed findings, parts compared with their datasheet, blocks and skills, which it keeps |
 | `%APPDATA%\KiAssist` or `~/.config/kiassist` | Recent projects, library index cache |
 
 Set `KIASSIST_HOME` to relocate everything under `~/.kiassist` (useful for portable installs and tests).
@@ -203,6 +205,8 @@ KiAssist/
 │   ├── board_api.py, library_api.py  The board beside its schematic; what is wrong in a library
 │   ├── datasheets.py          Finds, keeps and searches datasheets
 │   ├── beside_api.py          What stands beside the chat: pages of datasheets and curves
+│   ├── message_api.py         Files, picked names and skills in a message
+│   ├── chats_api.py           The list of chats, their titles, and questions beside a running reply
 │   ├── kicad/                 Drafts, checks and pictures through KiCad 11
 │   ├── importer/              Parts from JLCPCB, EasyEDA, files and datasheets, and the libraries they go into
 │   ├── kicad_parser/          Readers for KiCad files, writers for libraries

@@ -49,12 +49,16 @@ class WaitingCalls:
     def _is_busy(self) -> bool:
         return self._run is not None and not self._run.done
 
-    def _let_wait(self, session_id: Optional[str], draft: Dict[str, Any], at: Optional[float] = None) -> str:
+    def _let_wait(
+        self, session_id: Optional[str], draft: Dict[str, Any], at: Optional[float] = None, queued: bool = False,
+    ) -> str:
+        """Keep a message.  One that is *queued* only waits for its turn, also behind a reply in another chat."""
         entry = {
             "id": uuid.uuid4().hex, "project": self._project_dir, "session_id": session_id,
-            "text": str(draft.get("text") or ""), "images": list(draft.get("images") or []),
+            "text": str(draft.get("text") or ""), "images": list(draft.get("images") or []), "added": list(draft.get("added") or []),
             "selection": draft.get("selection"), "shown": str(draft.get("shown") or ""),
             "replaces": draft.get("replaces"), "apart": bool(draft.get("apart")), "at": at, "problem": "",
+            "queued": queued,
         }
         self._waiting.append(entry)
         self._tell_waiting()
@@ -64,8 +68,9 @@ class WaitingCalls:
         """Send a message once the running reply is finished, or at a time.  With neither, it is sent now.
 
         Args:
-            draft: ``text``, and what there is of ``images``, ``selection``,
-                   ``shown`` and ``replaces``, as for ``start_stream_message``.
+            draft: ``text``, and what there is of ``images``, ``added``,
+                   ``selection``, ``shown`` and ``replaces``, as for
+                   ``start_stream_message``.
                    With ``apart`` it gets a chat of its own.
             at:    Seconds since 1970.  KiAssist has to run then.
         """
@@ -74,7 +79,7 @@ class WaitingCalls:
             # A button that is pressed twice asks once.
             same = next((entry for entry in self._waiting_here() if draft.get("apart") and entry["text"] == draft.get("text")), None)
             waiting_id = same["id"] if same else self._let_wait(
-                self._run.session_id if busy else self.current_session_id, draft, at,
+                self.current_session_id, draft, at, queued=busy and at is None,
             )
         if at is not None:
             self._look_at_clock()
@@ -93,7 +98,10 @@ class WaitingCalls:
         return {"success": True}
 
     def send_waiting(self, waiting_id: str) -> Dict[str, Any]:
-        """Send a message that waits now.  If that fails, it goes on waiting and says why."""
+        """Send a message that waits now, and show its chat.  If that fails, it goes on waiting and says why."""
+        return self._send_waiting(waiting_id, show=True)
+
+    def _send_waiting(self, waiting_id: str, show: bool) -> Dict[str, Any]:
         with self.events.lock:
             if self._is_busy:
                 return {"success": False, "code": "busy", "error": "A response is already being generated. Stop it first."}
@@ -102,13 +110,12 @@ class WaitingCalls:
                 return {"success": False, "error": "This message does not wait any more."}
             place = self._waiting.index(entry)
             self._waiting.remove(entry)
-        if entry["apart"]:
-            self.new_chat_session()
-        elif entry["session_id"]:
-            self._show_session(entry["session_id"])
+        session_id = self._get_session_store().new_session() if entry["apart"] else entry["session_id"]
+        if show and session_id:
+            self._show_session(session_id)
         result = self.start_stream_message(
             entry["text"], replace_from_id=entry["replaces"], selection=entry["selection"], images=entry["images"],
-            shown=entry["shown"],
+            shown=entry["shown"], added=entry["added"], session_id=session_id,
         )
         with self.events.lock:
             if not result["success"]:
@@ -126,10 +133,15 @@ class WaitingCalls:
             # After an error the next one would most likely fail as well.  After a stop
             # the user may see it differently, so what was meant for this chat waits for them.
             if run.followed or run.error or (run.cancelled and same_chat):
+                if not run.followed:
+                    for entry in same_chat:
+                        entry["queued"] = False
                 return
-            following = same_chat or [entry for entry in waiting if entry["apart"]]
+            following = same_chat or [entry for entry in waiting if entry["apart"] or entry["queued"]]
+            # Who reads or writes in another chat stays there.
+            show = run.session_id == self.current_session_id
         if following:
-            self.send_waiting(following[0]["id"])
+            self._send_waiting(following[0]["id"], show)
 
     def _look_at_clock(self) -> None:
         """Send what is due, and look again as long as something waits for its time."""
@@ -147,4 +159,4 @@ class WaitingCalls:
             self._clock.start()
             due = [entry for entry in timed if entry["at"] <= now and entry["project"] == self._project_dir]
         if due:
-            self.send_waiting(due[0]["id"])
+            self._send_waiting(due[0]["id"], show=False)

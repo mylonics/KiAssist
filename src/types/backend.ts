@@ -215,15 +215,19 @@ export type RunAnswer = { answers: string[] | null } | { decision: ApprovalDecis
 export interface Correction {
   id: string;
   text: string;
+  /** The labels of files and findings that go with it. */
+  added: string[];
 }
 
 /** A reply in the order it came.  `user` is what the user added, `note` is from KiAssist itself. */
-export type RunPart = { type: 'text' | 'user' | 'note'; text: string } | { type: 'tool'; index: number };
+export type RunPart = { type: 'text' | 'user' | 'note'; text: string; added?: string[] } | { type: 'tool'; index: number };
 
 /** One reply of the model, as `Run.snapshot()` in runs.py. */
 export interface RunState {
   stream_id: string;
   session_id: string;
+  /** It answers a question beside another reply, and only reads. */
+  side: boolean;
   provider: string;
   model: string;
   user_text: string;
@@ -231,6 +235,8 @@ export interface RunState {
   selection: string;
   /** Pictures sent with the message, as `data:` URLs. */
   images: string[];
+  /** What else was sent with it, by its label. */
+  added: string[];
   /** History entry from which on this run replaced everything. */
   replaces: string | null;
   user_message_id: string | null;
@@ -257,10 +263,21 @@ export interface RunState {
   done: boolean;
 }
 
+/** What goes with a message besides pictures. */
+export interface Added {
+  kind: 'file' | 'findings';
+  label: string;
+  /** What the assistant gets. */
+  text: string;
+  /** The findings that it is made of. */
+  findings?: Finding[];
+}
+
 /** A message to send later. */
 export interface MessageDraft {
   text: string;
   images: string[];
+  added?: Added[];
   selection?: KiCadSelection | null;
   /** The earlier message that this one takes the place of. */
   replaces?: string | null;
@@ -340,21 +357,39 @@ export interface DesignReview {
 
 /** Parts and nets of the open project. */
 export interface DesignNames extends ApiResult {
-  references: string[];
-  nets: string[];
+  parts: { reference: string; value: string; sheet: string; pins: number }[];
+  nets: { name: string; pins: number }[];
+}
+
+/** A recipe that the assistant follows when the user picks it. */
+export interface Skill {
+  name: string;
+  /** When to use it. */
+  description: string;
+  source: 'KiAssist' | 'user' | 'project';
 }
 
 /** The pages of the dock that can be asked for. */
 export type DockView = 'chat' | 'parts' | 'board' | 'check';
 
+/** The replies as the open chat shows them. */
+export interface OpenRuns {
+  run: RunState | null;
+  /** The running reply of another chat. */
+  elsewhere: RunState | null;
+  /** The answer beside the reply, while it is written. */
+  side: RunState | null;
+}
+
 /** What happens in KiAssist, for every window. */
 export type BackendEvent =
-  | { type: 'state'; project_path: string | null; session_id: string | null; edits_allowed: boolean; run: RunState | null; review: DesignReview; waiting: WaitingMessage[] }
+  | { type: 'state'; project_path: string | null; session_id: string | null; edits_allowed: boolean; review: DesignReview; waiting: WaitingMessage[] } & OpenRuns
   | { type: 'waiting'; waiting: WaitingMessage[] }
   | { type: 'disconnected' }
   | { type: 'project'; path: string }
   | { type: 'providers' }
-  | { type: 'session'; session_id: string | null }
+  | { type: 'session'; session_id: string | null } & OpenRuns
+  | { type: 'chats' }
   | { type: 'edits_allowed'; session_id: string; allowed: boolean }
   | { type: 'draft'; draft_id: string }
   | { type: 'dock_view'; view: DockView }
@@ -1051,8 +1086,13 @@ export interface SessionInfo {
   message_count: number;
   /** How many of them the user wrote. */
   question_count: number;
-  /** First user message (truncated). */
+  /** The name of the chat, or else its first message, cut off.  Missing if that has no text. */
   title?: string;
+  named: boolean;
+  /** How the last reply ended, if that was not its end. */
+  ended: '' | 'failed' | 'stopped';
+  /** After a search, the text around what was found; empty if that is the title. */
+  found?: string;
 }
 
 export interface SessionsResult extends ApiResult {
@@ -1062,6 +1102,8 @@ export interface SessionsResult extends ApiResult {
 
 /** Display metadata persisted with an assistant turn. */
 export interface SessionMessageMeta {
+  /** The question that this answers, if it was asked beside a running reply. */
+  beside?: string;
   provider?: string;
   model?: string;
   log_id?: string | null;
@@ -1072,6 +1114,8 @@ export interface SessionMessageMeta {
   parts?: RunPart[];
   /** What was selected in KiCad. */
   selection?: string;
+  /** Files and findings that were sent with it. */
+  added?: Added[];
   /** The plan as it was after this reply. */
   plan?: Plan;
   display_text?: string;
@@ -1215,12 +1259,15 @@ export interface BackendApi {
   // Chat API
   send_message: (message: string, model?: string) => Promise<SendMessageResult>;
   // Streaming API
-  start_stream_message: (message: string, model?: string | null, raw_mode?: boolean, replaceFromId?: string | null, selection?: KiCadSelection | null, images?: string[], shown?: string) => Promise<StartStreamResult>;
+  start_stream_message: (message: string, model?: string | null, raw_mode?: boolean, replaceFromId?: string | null, selection?: KiCadSelection | null, images?: string[], shown?: string, added?: Added[]) => Promise<StartStreamResult>;
   /** Add to the running reply; `code` is "finished" when there is none any more. */
-  correct_stream: (message: string, selection?: KiCadSelection | null, images?: string[]) => Promise<ApiResult & { correction_id?: string; code?: string }>;
+  correct_stream: (message: string, selection?: KiCadSelection | null, images?: string[], added?: Added[]) => Promise<ApiResult & { correction_id?: string; code?: string }>;
   withdraw_correction: (correctionId: string) => Promise<ApiResult>;
   answer_question: (streamId: string, questionId: string, answer: RunAnswer) => Promise<ApiResult>;
-  steer_stream: (message: string, model?: string | null, selection?: KiCadSelection | null) => Promise<StartStreamResult>;
+  steer_stream: (message: string, model?: string | null, selection?: KiCadSelection | null, added?: Added[]) => Promise<StartStreamResult>;
+  /** Keep a file that goes with a message.  *data* is a `data:` URL. */
+  add_file: (name: string, data: string) => Promise<ApiResult & { added?: Added }>;
+  get_skills: () => Promise<ApiResult & { skills?: Skill[] }>;
   cancel_stream: (streamId?: string | null) => Promise<ApiResult>;
   /** Send it at a time, after the running reply, or now if there is none.  Without success it waits and says why. */
   send_later: (draft: MessageDraft, at?: number | null) => Promise<ApiResult>;
@@ -1351,7 +1398,11 @@ export interface BackendApi {
   /** While a reply runs the project stays, unless the reply may be stopped. */
   set_project_path: (path: string, stop?: boolean) => Promise<ApiResult & { changed?: boolean; code?: 'busy' }>;
   // Session management
-  get_sessions: (projectPath?: string) => Promise<SessionsResult>;
+  get_sessions: (projectPath?: string | null, words?: string) => Promise<SessionsResult>;
+  rename_chat: (sessionId: string, title: string) => Promise<ApiResult>;
+  delete_chat: (sessionId: string) => Promise<ApiResult & { code?: 'busy' }>;
+  ask_side: (message: string, selection?: KiCadSelection | null, images?: string[], added?: Added[]) => Promise<ApiResult & { stream_id?: string; code?: 'finished' | 'busy' }>;
+  stop_side: () => Promise<ApiResult>;
   resume_session: (sessionId: string, projectPath?: string) => Promise<ResumeSessionResult>;
   get_active_session: () => Promise<ResumeSessionResult>;
   rewind_session: (messageId: string) => Promise<ApiResult & { removed?: number }>;

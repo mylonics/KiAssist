@@ -2,7 +2,6 @@
 
 import asyncio
 import atexit
-import base64
 import contextlib
 import functools
 import json
@@ -29,12 +28,14 @@ from .beside_api import BesideCalls
 from .board_api import BoardCalls
 from .call_guard import CallGuard
 from .cancellation import Cancelled
+from .chats_api import ENOUGH, ONLY_READS, SIDE_STEPS, ChatCalls, may_run_beside, told_beside
 from .chat_tools import (
     ASK_USER_NAME, PROPOSE_PLAN_NAME, UPDATE_PLAN_NAME, ChatToolError, describe_answers, describe_plan_answer,
     make_plan, make_question, open_steps, update_plan,
 )
 from .library_api import LibraryCalls
 from .local_llm import LocalModelManager
+from .message_api import MessageCalls, for_model, read_images
 from .kicad.board_button import SHOW_DOCK
 from .kicad.design import fingerprint
 from .kicad import router_install, selection as kicad_selection, setup as kicad_setup
@@ -54,7 +55,7 @@ from .requirements_wizard import (
     parse_synthesized_docs,
     INITIAL_QUESTIONS_COUNT,
 )
-from .context.history import ConversationStore
+from .context.history import ConversationStore, whole_tool_calls
 from .context.prompts import SystemPromptBuilder
 from .context.requirements import RequirementsManager, ContextState
 from .context.sent import SentChats, last_note
@@ -238,31 +239,6 @@ _TOOLS_ARE_LOADED = "All tools are loaded from the start. There is no `load_tool
 #: About what a picture of a sheet costs with any provider.
 _TOKENS_PER_IMAGE = 1_500
 
-_IMAGE_TYPES = ("image/png", "image/jpeg", "image/webp", "image/gif")
-_MAX_IMAGES = 6
-_MAX_IMAGE_BYTES = 5 * 1024 * 1024
-_BLIND = "This model cannot see pictures. Choose another model or leave them out."
-
-
-def _read_images(urls: Optional[List[str]]) -> List[AIImage]:
-    """Return the pictures in ``data:`` URLs that a window sent."""
-    images = []
-    for url in urls or []:
-        head, _, content = str(url).partition(",")
-        media_type = head.removeprefix("data:").removesuffix(";base64")
-        if media_type not in _IMAGE_TYPES or not head.endswith(";base64"):
-            raise ValueError("Only PNG, JPEG, WebP and GIF pictures can be added.")
-        try:
-            data = base64.b64decode(content, validate=True)
-        except ValueError:
-            raise ValueError("A picture could not be read.") from None
-        if len(data) > _MAX_IMAGE_BYTES:
-            raise ValueError("A picture is too large. 5 MB is the limit.")
-        images.append(AIImage(data, media_type))
-    if len(images) > _MAX_IMAGES:
-        raise ValueError(f"At most {_MAX_IMAGES} pictures fit into a message.")
-    return images
-
 
 def _estimate_tokens(msg: AIMessage) -> int:
     """Rough token estimate (~4 chars/token) for history trimming."""
@@ -273,47 +249,6 @@ def _estimate_tokens(msg: AIMessage) -> int:
         size += len(tr.content or "")
     images = len(msg.images) + sum(len(tr.images) for tr in msg.tool_results)
     return size // 4 + 4 + images * _TOKENS_PER_IMAGE
-
-
-def _sanitize_tool_pairs(msgs: List[AIMessage]) -> List[AIMessage]:
-    """Make every assistant tool call be answered by exactly its results.
-
-    OpenAI and Anthropic reject a request (HTTP 400) when an assistant
-    ``tool_calls`` turn is not immediately followed by results for each call
-    id, or when a tool result has no matching call.  History trimming,
-    cancellations and crashes can all produce such orphans; this drops the
-    unmatched halves while keeping any assistant text.
-    """
-    result: List[AIMessage] = []
-    i = 0
-    while i < len(msgs):
-        m = msgs[i]
-        if m.role == "assistant" and m.tool_calls:
-            nxt = msgs[i + 1] if i + 1 < len(msgs) else None
-            if nxt is not None and nxt.role == "tool":
-                result_ids = {tr.tool_call_id for tr in nxt.tool_results}
-                call_ids = {tc.id for tc in m.tool_calls}
-                calls = [tc for tc in m.tool_calls if tc.id in result_ids]
-                results = [tr for tr in nxt.tool_results if tr.tool_call_id in call_ids]
-                if calls and len(calls) == len(m.tool_calls) and len(results) == len(nxt.tool_results):
-                    result.extend((m, nxt))
-                elif calls:
-                    result.append(AIMessage(role="assistant", content=m.content, tool_calls=calls))
-                    result.append(AIMessage(role="tool", tool_results=results))
-                elif m.content:
-                    result.append(AIMessage(role="assistant", content=m.content))
-                i += 2
-                continue
-            if m.content:
-                result.append(AIMessage(role="assistant", content=m.content))
-            i += 1
-            continue
-        if m.role == "tool":
-            i += 1  # orphaned results
-            continue
-        result.append(m)
-        i += 1
-    return result
 
 
 #: Marks history entries that are shown as part of the reply they belong to.
@@ -363,7 +298,7 @@ def _pictures_of(tool: str, content: str, sees: bool) -> tuple[str, List[AIImage
     try:
         answer = json.loads(content)
         urls = answer["data"].pop("images")
-        images = _read_images(urls)
+        images = read_images(urls)
     except (ValueError, KeyError, TypeError, AttributeError):
         return content, []
     if not sees:
@@ -402,7 +337,7 @@ async def _iterate_with_cancel(agen: Any, cancel: threading.Event, poll: float =
             await it.aclose()
 
 
-class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls):
+class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls, MessageCalls, ChatCalls):
     """The backend.  Windows call its public methods through :mod:`.server`."""
 
     #: Set by :func:`main`.  Without it there is no dock.
@@ -484,6 +419,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
         self._start_part_calls()
         self._start_library_calls()
         self._start_waiting_calls()
+        self._start_chat_calls()
         self._attention = Attention(self.events, self._name_of_project, lambda: self.server is not None and self.server.looking)
         # Chat sessions in which the user allowed edits without asking.
         self._edits_allowed: set[str] = set()
@@ -1533,7 +1469,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
 
         * ``ui_only`` entries (error cards, notes) are skipped.
         * Tool calls and their results are kept or dropped as a unit and
-          any orphans are removed (see :func:`_sanitize_tool_pairs`).
+          any orphans are removed (see :func:`.whole_tool_calls`).
         * With *ctx_mgr*, the oldest tool exchanges — then the oldest turns
           — are dropped until the history fits the context budget, which is
           the provider window times ``summarize_threshold`` minus
@@ -1559,7 +1495,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
         # it says nothing about the size of the message itself.
         _cost = _estimate_tokens
 
-        history = _sanitize_tool_pairs(history)
+        history = whole_tool_calls(history)
         if not history:
             return history
 
@@ -1593,7 +1529,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
         # come from the user.
         while history and history[0].role != "user":
             history = history[1:]
-        return _sanitize_tool_pairs(history)
+        return whole_tool_calls(history)
 
     # ------------------------------------------------------------------
     # Secondary (lightweight) model management
@@ -2232,6 +2168,8 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
         selection: Optional[Dict[str, Any]] = None,
         images: Optional[List[str]] = None,
         shown: str = "",
+        added: Optional[List[Dict[str, Any]]] = None,
+        session_id: Optional[str] = None,
     ) -> dict:
         """Start streaming a response in the background.
 
@@ -2257,6 +2195,9 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
             images: Pictures as ``data:`` URLs, for models that can see.
             shown: What the chat shows in place of *message*, when KiAssist
                 wrote the message for a button that the user pressed.
+            added: Files and findings that go with it: ``label`` for the chat
+                and ``text`` for the model, as :meth:`add_file` returns them.
+            session_id: The chat it goes to, in place of the one that is shown.
 
         Returns:
             ``{"success", "stream_id", "session_id", "user_message_id",
@@ -2281,9 +2222,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
                         "error": "No AI provider configured. Please add an API key via Settings.",
                         **base,
                     }
-            pictures = _read_images(images)
-            if pictures and not (provider and provider.supports_images()):
-                return {"success": False, "error": _BLIND, **base}
+            pictures = read_images(images, bool(provider and provider.supports_images()))
         except ValueError as exc:
             return {"success": False, "error": str(exc), **base}
         except Exception as exc:
@@ -2293,11 +2232,18 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
         run.replaces = replace_from_id
         run.images = list(images or [])
         run.sees = bool(provider and provider.supports_images())
-        meta: Dict[str, Any] = {"display_text": shown, "asked": message} if shown else {}
+        run.added = [one["label"] for one in added or []]
+        written = message
+        meta: Dict[str, Any] = {"asked": message} if shown else {}
+        if not raw_mode:
+            message = for_model(message, added or [], self._project_dir)
+        if added:
+            meta["added"] = added
         if selection and selection.get("items"):
-            run.selection = kicad_selection.label(selection)
-            meta = {"display_text": message, **meta, "selection": run.selection}
+            run.selection = meta["selection"] = kicad_selection.label(selection)
             message = f"{message}\n\n{kicad_selection.note(selection)}"
+        if added or message != run.user_text:
+            meta["display_text"] = shown or written
         with self.events.lock:
             if self._run is not None and not self._run.done:
                 return {
@@ -2310,9 +2256,9 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
 
         try:
             store = self._get_session_store()
-            if not self.current_session_id:
+            if not (session_id or self.current_session_id):
                 self.current_session_id = store.new_session()
-            run.session_id = self.current_session_id
+            run.session_id = session_id or self.current_session_id
             if replace_from_id:
                 store.truncate_from(run.session_id, replace_from_id)
             plan = store.last_plan(run.session_id)
@@ -2418,6 +2364,9 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
                         run.finish_tool(step, reason, reason, is_error=True)
 
                 self._note_changed_design(run, store)
+                before = [entry for entry in store.load_session_entries(run.session_id) if entry["id"] != run.user_entry_id]
+                if beside := told_beside(before):
+                    store.add_to_message(run.session_id, run.user_entry_id or "", beside)
                 history = functools.partial(
                     self._build_conversation_messages, store, run.session_id,
                     ctx_mgr=self._get_context_window_manager(provider), reserve_tokens=overhead_sys + overhead_tools,
@@ -2439,6 +2388,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
                 is_stream=True,
             )
             run.set_log_id(log_id)
+            run.instructions, run.tools = system_prompt, tool_schemas
 
             # Cache what the model actually saw for the "context sent" view.
             self._last_system_prompt = system_prompt or ""
@@ -2474,25 +2424,30 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
         system_prompt: Optional[str],
         tool_schemas: Optional[List[Dict[str, Any]]],
         use_tools: bool,
-        store: "ConversationStore",
+        store: Optional["ConversationStore"],
     ) -> tuple:
         """Stream model output, running tools, until the model is done.
 
         After every step the model also gets what the user added meanwhile.
+        With *store*, the steps are saved.
 
         Returns ``(final_round_text, last_usage)``.
         """
         ctx_mgr = self._get_context_window_manager(provider)
-        if ctx_mgr is not None:
+        if ctx_mgr is not None and run.side:
+            ctx_mgr = ctx_mgr.beside()
+        elif ctx_mgr is not None:
             ctx_mgr.reset()  # sizes from another chat do not apply
         guard = CallGuard()
         last_usage: Dict[str, int] = {}
-        steps, limit = 0, self._step_limit()
+        steps, limit = 0, SIDE_STEPS if run.side else self._step_limit()
         closing = False  # the next reply is the last one
         text_this_round = ""
 
         def add(message: AIMessage, meta: Optional[Dict[str, Any]] = None) -> None:
             msgs.append(message)
+            if store is None:
+                return
             try:
                 store.append(run.session_id, message, meta=meta)
             except Exception as persist_exc:  # noqa: BLE001 - the reply goes on without it
@@ -2502,6 +2457,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
             tool_schemas = visible_tools(tool_schemas, fixed=True)
 
         while True:
+            run.sent = msgs
             accumulated_tool_calls: List[Any] = []
             text_this_round = ""
             saw_thinking = False
@@ -2521,7 +2477,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
                 if chunk.text:
                     text_this_round += chunk.text
                     run.add_text(chunk.text)
-                if chunk.calling in DRAFT_TOOLS:
+                if chunk.calling in DRAFT_TOOLS and not run.side:
                     # Writing the changes down takes the model a while, enough for KiCad to start.
                     run.set_activity(tool_texts.running(chunk.calling))
                     spare.prepare()
@@ -2575,7 +2531,10 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
             if run.cancel.is_set():
                 break
 
-            if steps >= limit:
+            if steps >= limit and run.side:
+                closing = True
+                add(AIMessage(role="user", content=ENOUGH))
+            elif steps >= limit:
                 answer = await self._wait_for_user(
                     run, run.ask_question, {"id": uuid.uuid4().hex, "kind": "budget", "steps": steps},
                 )
@@ -2597,7 +2556,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
                         run.set_activity("Summarising earlier messages")
                         note = last_note(msgs)
                         # Waits for the model, so it must not hold up the loop.
-                        msgs = _sanitize_tool_pairs(
+                        msgs = whole_tool_calls(
                             await asyncio.to_thread(ctx_mgr.maybe_summarize, msgs, provider)
                         )
                         if note and last_note(msgs) != note:
@@ -2886,8 +2845,14 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
         """
         refused: Dict[str, str] = {}
         to_ask: List[tuple[AIToolCall, CallReview]] = []
-        roots = self._write_roots()
         project = project_folder(self._current_project_path) if self._current_project_path else None
+        if run.side:
+            # Nobody is asked: the user has the running reply to answer.
+            return {
+                tc.id: tc.parse_error or ONLY_READS for tc in calls
+                if tc.parse_error or not may_run_beside(tc, self._reads_allowed, project)
+            }
+        roots = self._write_roots()
         for tc in calls:
             if tc.parse_error:
                 refused[tc.id] = tc.parse_error
@@ -3115,6 +3080,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
             with self.events.lock:
                 self._let_wait(run.session_id, {
                     "text": left["shown"], "images": [image.data_url for image in left["images"]], "selection": left["selection"],
+                    "added": left["added"],
                 })
         run.finish(entry_id)
 
@@ -3123,6 +3089,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
                 log_id, response_text=display_text, usage=last_usage, error=error or "",
             )
         self._go_on(run)
+        self._name_chat(run, store)
 
     def _diagnose_empty_stream(self, provider_name: str) -> str:
         """Explain a stream that ended without text, reasoning or tool calls.
@@ -3239,6 +3206,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
         except Exception as exc:
             system_prompt = f"<error building system prompt: {exc}>"
 
+        message = for_model(message, project=self._project_dir)
         # Build the conversation history from the active session, then
         # append the hypothetical user message.
         msgs: List[Dict[str, Any]] = []
@@ -3407,6 +3375,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
 
     def correct_stream(
         self, message: str, selection: Optional[Dict[str, Any]] = None, images: Optional[List[str]] = None,
+        added: Optional[List[Dict[str, Any]]] = None,
     ) -> dict:
         """Give the model a message while it works, without stopping it.
 
@@ -3418,16 +3387,14 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
             Then the message has to be sent as one of its own.
         """
         run = self._run
-        text = message
+        text = for_model(message, added or [], self._project_dir)
         if selection and selection.get("items"):
-            text = f"{message}\n\n{kicad_selection.note(selection)}"
+            text = f"{text}\n\n{kicad_selection.note(selection)}"
         try:
-            pictures = _read_images(images)
+            pictures = read_images(images, run is None or run.sees)
         except ValueError as exc:
             return {"success": False, "error": str(exc)}
-        if pictures and run is not None and not run.sees:
-            return {"success": False, "error": _BLIND}
-        correction = run.add_correction(text, message, images=pictures, selection=selection) if run is not None else None
+        correction = run.add_correction(text, message, images=pictures, selection=selection, added=added) if run is not None else None
         if correction is None:
             return {"success": False, "code": "finished", "error": "The reply is finished already."}
         return {"success": True, "correction_id": correction}
@@ -3439,6 +3406,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
 
     def steer_stream(
         self, message: str, model: Optional[str] = None, selection: Optional[Dict[str, Any]] = None,
+        added: Optional[List[Dict[str, Any]]] = None,
     ) -> dict:
         """Interrupt the active stream and continue with an extra user message.
 
@@ -3454,7 +3422,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
                     "success": False,
                     "error": "The current response is still stopping; try again in a moment.",
                 }
-            return self.start_stream_message(message, model, selection=selection)
+            return self.start_stream_message(message, model, selection=selection, added=added)
         except Exception as exc:
             return {"success": False, "error": f"Steer error: {exc}"}
 
@@ -3522,6 +3490,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
             }
             if stop and not self._stop_and_wait():
                 return busy
+            self.stop_side()
             with self.events.lock:
                 if self._is_busy:
                     return busy
@@ -4563,7 +4532,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
             return None
         if role == "assistant" and entry.get("tool_calls") and not meta:
             return None
-        text = meta.get("display_text") or entry.get("content") or ""
+        text = meta.get("display_text") or ("" if meta.get("added") else entry.get("content")) or ""
         if role == "assistant" and not text and not meta:
             return None
         return {
@@ -4575,31 +4544,6 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
             "ui_only": bool(entry.get("ui_only")),
             "images": [url for image in entry.get("images") or [] if (url := store.image_url(image["file"]))],
         }
-
-    def get_sessions(self, project_path: Optional[str] = None) -> Dict[str, Any]:
-        """Return a list of conversation sessions, most recent first.
-
-        Args:
-            project_path: Path to the project directory or ``.kicad_pro`` file.
-                          Defaults to the current project (or the global store).
-
-        Returns:
-            Dictionary with ``sessions`` list (each session has ``session_id``,
-            ``started_at``, ``last_at``, ``message_count`` and ``title``) and
-            the ``current_session_id``.
-        """
-        try:
-            store = self._get_session_store(project_path)
-            sessions = sorted(
-                store.list_sessions(), key=lambda x: x.get("last_at") or "", reverse=True,
-            )
-            return {
-                "success": True,
-                "sessions": sessions,
-                "current_session_id": self.current_session_id,
-            }
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "sessions": []}
 
     def resume_session(
         self, session_id: str, project_path: Optional[str] = None
@@ -4636,18 +4580,26 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
         with self.events.lock:
             if session_id != self.current_session_id:
                 self.current_session_id = session_id
-                self.events.publish("session", session_id=session_id)
+                self.events.publish("session", session_id=session_id, **self._runs_here())
+
+    def _runs_here(self) -> Dict[str, Any]:
+        """Return the replies as the open chat shows them: its own, that of another chat, and the one beside it."""
+        run, side, here = self._run, self._side, self.current_session_id
+        return {
+            "run": run.snapshot() if run is not None and run.session_id == here else None,
+            "elsewhere": run.snapshot() if run is not None and run.session_id != here and not run.done else None,
+            "side": side.snapshot() if side is not None and side.session_id == here and not side.done else None,
+        }
 
     def window_state(self) -> Dict[str, Any]:
         """What a window needs to know before it follows :attr:`events`."""
         with self.events.lock:
-            run = self._run
             return {
                 "type": "state",
                 "project_path": self._current_project_path,
                 "session_id": self.current_session_id,
                 "edits_allowed": self.current_session_id in self._edits_allowed,
-                "run": run.snapshot() if run is not None and run.session_id == self.current_session_id else None,
+                **self._runs_here(),
                 "review": self._design_review.snapshot(),
                 "waiting": self._waiting_here(),
             }
@@ -4687,7 +4639,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
             if entry.get("ui_only"):
                 continue
             meta = entry.get("meta") or {}
-            text = meta.get("display_text") or entry.get("content") or ""
+            text = meta.get("display_text") or ", ".join(one["label"] for one in meta.get("added") or []) or entry.get("content") or ""
             if entry.get("role") == "user" and text:
                 lines.append(f"User: {text}\n")
             elif entry.get("role") == "assistant" and text:
@@ -4848,6 +4800,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
         self._shutdown_done = True
         self._index_timer.cancel()
         self._look_at_clock()  # not any more
+        self.stop_side()
         # Stop any running reply first so it can be saved.
         run = self._run
         if run is not None and not run.done:

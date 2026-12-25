@@ -22,6 +22,10 @@ MAX_THINKING_CHARS = 64 * 1024
 SUMMARY_CHARS = 200
 
 
+def _labels(correction: Mapping[str, Any]) -> List[str]:
+    return [one["label"] for one in correction.get("added") or []]
+
+
 class Run:
     """The state of one reply.  Safe to use from several threads."""
 
@@ -67,10 +71,17 @@ class Run:
         self.done = False
         #: Pictures the user sent, as ``data:`` URLs.
         self.images: List[str] = []
+        #: What else was sent with the message, by its label.
+        self.added: List[str] = []
         #: The model can look at pictures.
         self.sees = False
-        #: The chat as the model has it, once it is done with the reply.
+        #: The chat as the model has it.  It grows with every step.
         self.sent: List[Any] = []
+        #: What the model got besides the chat: its instructions and its tools.
+        self.instructions: Optional[str] = None
+        self.tools: Optional[List[Any]] = None
+        #: It answers a question beside another reply, and only reads.
+        self.side = False
         #: The search that the model's provider has for the web.
         self.search_web: Optional[Callable[[str], Any]] = None
         #: Drafts that were placed, by their ids.
@@ -96,11 +107,13 @@ class Run:
             return {
                 "stream_id": self.stream_id,
                 "session_id": self.session_id,
+                "side": self.side,
                 "provider": self.provider,
                 "model": self.model,
                 "user_text": self.user_text,
                 "selection": self.selection,
                 "images": self.images,
+                "added": self.added,
                 "replaces": self.replaces,
                 "user_message_id": self.user_entry_id,
                 "assistant_message_id": self.assistant_entry_id,
@@ -228,8 +241,10 @@ class Run:
 
     # --------------------------------------------------------- corrections
 
-    def _shown_corrections(self) -> List[Dict[str, str]]:
-        return [{"id": entry["id"], "text": entry["shown"]} for entry in self._corrections]
+    def _shown_corrections(self) -> List[Dict[str, Any]]:
+        return [
+            {"id": entry["id"], "text": entry["shown"], "added": _labels(entry)} for entry in self._corrections
+        ]
 
     def add_correction(self, text: str, shown: str, **more: Any) -> Optional[str]:
         """Take a message for the model's next step; returns its id.
@@ -265,7 +280,7 @@ class Run:
             if last_chance and not taken:
                 self._closed = True
             for entry in taken:
-                self.parts.append({"type": "user", "text": entry["shown"]})
+                self.parts.append({"type": "user", "text": entry["shown"], "added": _labels(entry)})
                 self._publish("part", part=dict(self.parts[-1]))
             if taken:
                 self._publish("corrections", corrections=[])

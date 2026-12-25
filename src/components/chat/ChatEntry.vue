@@ -8,6 +8,7 @@ import { useProviders } from '../../composables/useProviders';
 import type { KnownNames } from '../../shared/names';
 import { savedPieces, workOf } from '../../shared/runs';
 import type { Reading } from '../../shared/sheets';
+import AskedBeside from './AskedBeside.vue';
 import ChatFailure from './ChatFailure.vue';
 import ChatQuestion from './ChatQuestion.vue';
 import ChatReply from './ChatReply.vue';
@@ -47,13 +48,14 @@ async function copy() {
 </script>
 
 <template>
-  <ChatQuestion v-if="message.role === 'user'" class="entry" :text="message.content" :selection="meta.selection" :images="message.images">
+  <ChatQuestion v-if="message.role === 'user'" class="entry" :text="message.content" :selection="meta.selection" :images="message.images" :added="meta.added?.map(({ label }) => label)">
     <span v-if="!message.ui_only" class="tools">
       <button type="button" class="link" @click="copy">{{ copied ? 'Copied' : 'Copy' }}</button>
       <button type="button" class="link" :disabled="busy" @click="chat.edit(message)">Edit</button>
       <button v-if="forDevelopers" type="button" class="link" @click="emit('sent', message.content)">What is sent</button>
     </span>
   </ChatQuestion>
+  <AskedBeside v-else-if="meta.beside !== undefined" :message="message" />
   <div v-else class="reply entry">
     <ChatReply :pieces="pieces" :names="names" :readings="readings" :thoughts="meta.thinking" :work="work" :unfolded="chat.unfolded === message.id" />
     <PlanProgress v-if="meta.plan && !planGoesOn" :plan="meta.plan" />

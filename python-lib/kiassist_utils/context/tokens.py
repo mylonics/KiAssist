@@ -161,6 +161,14 @@ class ContextWindowManager:
             protected_tail=protected_tail,
         )
 
+    def beside(self) -> "ContextWindowManager":
+        """Return one for a second conversation with the same model, which can page through the same results."""
+        other = ContextWindowManager(
+            self._context_window, self._summarize_threshold, self.pager.max_chars, self._protected_tail,
+        )
+        other.pager = self.pager
+        return other
+
     @property
     def current_tokens(self) -> int:
         """Size of the conversation as of the latest request."""
