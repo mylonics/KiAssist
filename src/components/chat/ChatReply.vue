@@ -41,7 +41,7 @@ const { showDrawn } = useAround();
   <details v-if="thoughts?.trim() && !folded" class="more thoughts"><summary>Thoughts</summary><MessageText :text="thoughts" /></details>
   <template v-for="{ piece, key } in shown" :key="key">
     <MessageText v-if="piece.type === 'text'" :text="piece.text" :names="names" :readings="own" :earlier="readings" />
-    <ChatQuestion v-else-if="piece.type === 'user'" :text="piece.text" />
+    <ChatQuestion v-else-if="piece.type === 'user'" :text="piece.text" :added="piece.added" />
     <p v-else-if="piece.type === 'note'" class="quiet">{{ piece.text }}</p>
     <div v-else-if="piece.type === 'steps'" class="steps"><ToolStep v-for="(step, at) in piece.steps" :key="at" :step="step" :since="since ?? 0" /></div>
     <PlacedDraft v-else-if="piece.type === 'draft'" :draft-id="piece.id" />

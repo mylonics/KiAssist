@@ -176,17 +176,24 @@ class DesignCalls:
         return {"success": False, "error": error}
 
     def get_design_names(self) -> Dict[str, Any]:
-        """Return the references and nets of the open project, to make them clickable in the chat."""
+        """Return the parts and nets of the open project, for the chat: to click on, and to pick from."""
         path = self._design_path()
         if not path.endswith(".kicad_sch"):
-            return {"success": True, "references": [], "nets": []}
+            return {"success": True, "parts": [], "nets": []}
         try:
             circuit = read_circuit(path)
         except KiCadError as exc:
-            return {"success": False, "error": str(exc), "references": [], "nets": []}
+            return {"success": False, "error": str(exc), "parts": [], "nets": []}
         return {
-            "success": True, "references": list(circuit.parts),
-            "nets": [net for net in circuit.nets if not net.startswith("Net-(")],
+            "success": True,
+            "parts": [
+                {"reference": part.reference, "value": part.value, "sheet": part.sheet, "pins": len(part.pins)}
+                for part in circuit.parts.values()
+            ],
+            # KiCad makes up the others.
+            "nets": [
+                {"name": net, "pins": len(pins)} for net, pins in circuit.nets.items() if not net.startswith(("Net-(", "unconnected-("))
+            ],
         }
 
     # ------------------------------------------------------------- slow work

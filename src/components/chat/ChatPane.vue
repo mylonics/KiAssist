@@ -100,6 +100,8 @@ watch(earlier, async (now) => {
 });
 
 // ------------------------------------------------------------------ actions
+/** A message that waits, in words. */
+const named = (text: string, added: string[] = []) => [text, ...added].filter(Boolean).join('\n') || 'Picture';
 const focus = () => composer.value?.focus();
 async function newChat() {
   if (await chat.value.newChat()) earlier.value = false;
@@ -132,7 +134,7 @@ defineExpose({ focus, newChat, nothingSaid });
           :plan-goes-on="plans.lastIndexOf(message.meta?.plan?.title) > index" @sent="emit('sent', $event)"
         />
         <template v-if="chat.run">
-          <ChatQuestion :text="chat.run.user_text" :selection="chat.run.selection" :images="chat.run.images" />
+          <ChatQuestion :text="chat.run.user_text" :selection="chat.run.selection" :images="chat.run.images" :added="chat.run.added" />
           <div class="reply">
             <ChatReply :pieces="piecesOf(chat.run.parts, chat.run.tool_history)" :names="chat.names" :readings="readings" :thoughts="chat.run.thinking" :since="chat.activitySince" />
             <p v-if="chat.thinking" class="quiet">
@@ -157,7 +159,7 @@ defineExpose({ focus, newChat, nothingSaid });
       <ul v-if="(chat.busy && chat.run?.corrections.length) || chat.waiting.length" class="waiting">
         <li v-for="correction in chat.busy ? chat.run!.corrections : []" :key="correction.id">
           <div class="row"><span class="quiet">With the next step</span><button type="button" class="link" @click="chat.withdraw(correction.id)">Take back</button></div>
-          <p>{{ correction.text || 'Picture' }}</p>
+          <p>{{ named(correction.text, correction.added) }}</p>
         </li>
         <li v-for="message in chat.waiting" :key="message.id">
           <div class="row">
@@ -166,7 +168,7 @@ defineExpose({ focus, newChat, nothingSaid });
             <button v-if="!message.shown" type="button" class="link" @click="edit(message)">Edit</button>
             <button type="button" class="link" @click="chat.dropWaiting(message)">Remove</button>
           </div>
-          <p>{{ message.shown || message.text || 'Picture' }}</p>
+          <p>{{ named(message.shown || message.text, message.added?.map(({ label }) => label)) }}</p>
           <p v-if="message.problem" class="problem" role="alert">{{ message.problem }}</p>
         </li>
       </ul>

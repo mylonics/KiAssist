@@ -5,14 +5,18 @@ export interface KnownNames {
   parts: Set<string>;
   /** The full name of each net by how people write it: without its sheet, in upper case. */
   nets: Map<string, string>;
+  /** All of them, to pick from. */
+  all: Pick<DesignNames, 'parts' | 'nets'>;
 }
 
-export const NO_NAMES: KnownNames = { parts: new Set(), nets: new Map() };
+export const NO_NAMES: KnownNames = { parts: new Set(), nets: new Map(), all: { parts: [], nets: [] } };
 
-const shortName = (net: string) => (net.startsWith('/') ? net.slice(net.lastIndexOf('/') + 1) : net).toUpperCase();
+/** The name of a net without its sheet. */
+export const withoutSheet = (net: string) => (net.startsWith('/') ? net.slice(net.lastIndexOf('/') + 1) : net);
+const shortName = (net: string) => withoutSheet(net).toUpperCase();
 
-export function knownNames(found: DesignNames): KnownNames {
-  return { parts: new Set(found.references), nets: new Map(found.nets.map(net => [shortName(net), net])) };
+export function knownNames({ parts, nets }: DesignNames): KnownNames {
+  return { parts: new Set(parts.map(part => part.reference)), nets: new Map(nets.map(({ name }) => [shortName(name), name])), all: { parts, nets } };
 }
 
 const PART = /\b[A-Z]{1,5}\d{1,5}[A-Z]?\b/g;

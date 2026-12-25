@@ -1,6 +1,6 @@
 /** The chat: what was said, the reply that is written right now, and what the user wants to send. */
 import type {
-  ApprovalDecision, BackendEvent, KiCadSelection, MessageDraft, PictureComment, RunAnswer, RunState, SessionInfo, SessionMessage,
+  Added, ApprovalDecision, BackendEvent, KiCadSelection, MessageDraft, PictureComment, RunAnswer, RunState, SessionInfo, SessionMessage,
   WaitingMessage,
 } from '../types/backend';
 import { backend, onEvent, place } from './backend';
@@ -15,7 +15,7 @@ const WRITTEN = `kiassist-written-${place || 'main'}`;
 /** Seconds after the end of a limit, as clocks differ a little. */
 const A_MOMENT = 30;
 
-export const isEmpty = (draft: MessageDraft) => !draft.text.trim() && !draft.images.length;
+export const isEmpty = (draft: MessageDraft) => !draft.text.trim() && !draft.images.length && !draft.added?.length;
 
 export class ChatWork extends Observable {
   /** False until the backend was reached, and again when it is gone. */
@@ -46,6 +46,7 @@ export class ChatWork extends Observable {
   unfolded: string | null = null;
 
   private loads = 0;
+  private namesFrom = 0;
 
   start() {
     this.draft = { text: localStorage.getItem(WRITTEN) ?? '', images: [] };
@@ -165,8 +166,14 @@ export class ChatWork extends Observable {
     this.changed();
   }
 
-  /** Read which parts and nets there are, to make them clickable. */
+  /** Read the names again if that is long ago: the user may have changed the design in KiCad. */
+  refreshNames() {
+    if (Date.now() - this.namesFrom > 10_000) void this.loadNames();
+  }
+
+  /** Read which parts and nets there are, to make them clickable and to pick from. */
   private async loadNames() {
+    this.namesFrom = Date.now();
     const found = await backend.get_design_names().catch(() => null);
     if (!found?.success) return;
     this.names = knownNames(found);
@@ -188,6 +195,7 @@ export class ChatWork extends Observable {
     const both = [message, this.draft];
     this.setDraft({
       text: both.map(draft => draft.text).filter(Boolean).join('\n\n'), images: both.flatMap(draft => draft.images),
+      added: both.flatMap(draft => draft.added ?? []),
       replaces: message.replaces ?? this.draft.replaces,
     });
   }
@@ -198,11 +206,12 @@ export class ChatWork extends Observable {
 
   /** Send what the message box holds.  While a reply runs, the assistant gets it with its next step. */
   async send(): Promise<boolean> {
-    const { draft, sentSelection: selection } = this;
+    const { sentSelection: selection } = this;
+    const draft = { ...this.draft, text: this.draft.text.trim() };
     this.setDraft(EMPTY);
     let sent = false;
     if (this.busy && !draft.replaces) {
-      const result = await backend.correct_stream(draft.text, selection, draft.images).catch(() => null);
+      const result = await backend.correct_stream(draft.text, selection, draft.images, draft.added).catch(() => null);
       if (result?.success) return true;
       if (result && result.code !== 'finished') sent = await this.attempt(Promise.resolve(result));
       else sent = await this.begin(draft, selection);
@@ -217,13 +226,15 @@ export class ChatWork extends Observable {
   async redirect(): Promise<boolean> {
     const { draft, sentSelection: selection } = this;
     this.setDraft(EMPTY);
-    const sent = await this.attempt(backend.steer_stream(draft.text, null, selection));
+    const sent = await this.attempt(backend.steer_stream(draft.text, null, selection, draft.added));
     if (!sent) this.giveBack(draft);
     return sent;
   }
 
   private begin(draft: MessageDraft, selection: KiCadSelection | null) {
-    return this.attempt(backend.start_stream_message(draft.text, null, this.raw, draft.replaces ?? null, selection, draft.images, draft.shown ?? ''));
+    return this.attempt(backend.start_stream_message(
+      draft.text, null, this.raw, draft.replaces ?? null, selection, draft.images, draft.shown ?? '', draft.added,
+    ));
   }
 
   /** Keep the message until the reply is finished. */
@@ -286,7 +297,16 @@ export class ChatWork extends Observable {
 
   /** Write an earlier message again; what came after it is replaced. */
   edit(message: SessionMessage) {
-    this.setDraft({ text: message.meta?.asked ?? message.content, images: message.images ?? [], replaces: message.id });
+    this.setDraft({
+      text: message.meta?.asked ?? message.content, images: message.images ?? [], added: message.meta?.added, replaces: message.id,
+    });
+  }
+
+  /** Put a file or findings into the message box.  Findings that are there already stay, and are one with the new ones. */
+  add(what: Added, merge?: (known: Added) => Added) {
+    const { draft } = this;
+    const known = merge && draft.added?.find(({ kind }) => kind === what.kind);
+    this.setDraft({ ...draft, added: known ? draft.added!.map(one => (one === known ? merge(known) : one)) : [...draft.added ?? [], what] });
   }
 
   /** What *reply* answers, to be asked again in its place. */
@@ -295,7 +315,8 @@ export class ChatWork extends Observable {
     const asked = earlier.find(message => message.role === 'user' && !message.ui_only);
     if (!asked) return null;
     const { content, images = [], id: replaces, meta } = asked;
-    return meta?.asked ? { text: meta.asked, shown: content, images, replaces } : { text: content, images, replaces };
+    const draft = { text: content, images, added: meta?.added, replaces };
+    return meta?.asked ? { ...draft, text: meta.asked, shown: content } : draft;
   }
 
   /** Ask again for *reply*, which is replaced. */

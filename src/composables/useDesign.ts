@@ -22,6 +22,8 @@ const error = ref('');
 const outdated = reactive({ check: false, supplies: false, parts: false, order: false });
 
 const review = shallowRef<DesignReview | null>(null);
+/** Ids of findings that the user wants to have solved together. */
+const chosen = ref<string[]>([]);
 const requirements = shallowRef<{ id: string; text: string }[]>([]);
 
 const rails = shallowRef<PowerRail[] | null>(null);
@@ -105,6 +107,7 @@ function handleEvent(event: BackendEvent) {
     case 'project':
       forget();
       review.value = null;
+      chosen.value = [];
       void loadCheck();
       break;
     case 'review':
@@ -202,7 +205,7 @@ async function compareWith(version: string) {
 
 export function useDesign() {
   return {
-    tab, busy, stage, error, outdated, review, requirements, rails, parts, pinoutOf, pins, boards, bom,
+    tab, busy, stage, error, outdated, review, chosen, requirements, rails, parts, pinoutOf, pins, boards, bom,
     savedAs, written, orderCheck, accepted, orderFiles, versions, noVersions, comparison,
     loadCheck, loadSupplies, loadPins, loadBom, useParts, takeBackParts, saveBom, checkOrder, makeOrder, loadVersions, compareWith,
     stop: () => attempt(api => api.cancel_design_job()),

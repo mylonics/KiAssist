@@ -4,11 +4,6 @@
 const LONGEST_SIDE = 1568;
 export const MAX_IMAGES = 6;
 
-/** The pictures in a paste or a drop. */
-export function imageFiles(data: DataTransfer | null): File[] {
-  return [...(data?.files ?? [])].filter(file => file.type.startsWith('image/'));
-}
-
 /** Read a picture as a `data:` URL of a size that models can use. */
 export async function readImage(file: Blob): Promise<string> {
   const picture = await createImageBitmap(file).catch(() => null);

@@ -4,6 +4,7 @@ AI assistance for KiCad: a desktop app that chats about your project, reads and 
 
 - **Choose your model.** You can use your Claude or ChatGPT subscription through Claude Code or Codex. You can use Google Gemini, Anthropic Claude or OpenAI with your own API key. You can use Ollama or LM Studio. Or you can run Gemma models entirely on your computer through the built-in llama.cpp engine.
 - **Project-aware chat.** KiAssist uses the open KiCad project as context. Conversations are saved per project, and the model can call KiCad tools, for example to list symbols, add parts, wire nets or search libraries.
+- **Say exactly what you mean.** `@` picks a part or net while you type, and `/` starts a skill, also one of your own. PDFs, parts lists, firmware files and pictures go with a message. Findings of the check can be collected and solved in one draft.
 - **Changes you see first.** Every edit is worked out on a copy and checked with ERC or DRC. You see a picture and the list of changes before it goes into your design, where one Undo takes it back. You can comment on the picture, leave parts of a change out, or say what should be different.
 - **What is drawn already stays.** The assistant can swap two lines, put a resistor into one, exchange a regulator for another type, rename a net, or move a circuit to its own sheet. Everything else keeps its place, its reference and its connections, on the board too.
 - **Checks with evidence.** Electrical rules, your own requirements and, if you like, a model that compares the design with the datasheets. Each finding says how it is known, and what nobody looked at is listed too.
@@ -163,7 +164,7 @@ KiAssist runs GGUF models with the official [llama.cpp](https://github.com/ggml-
 | `~/.kiassist/logs/` | `kiassist.log` (rotating) and `llama-server.log` |
 | `~/.kiassist/history.jsonl` | Chats held while no project is selected |
 | `~/.kiassist/simulations/` | The curves of the last 100 simulations |
-| `<project>/.kiassist/` | That project's chat history, datasheets and caches, which git ignores, and your requirements, dismissed findings, parts compared with their datasheet, blocks and skills, which it keeps |
+| `<project>/.kiassist/` | That project's chat history, files added to messages, datasheets and caches, which git ignores, and your requirements, dismissed findings, parts compared with their datasheet, blocks and skills, which it keeps |
 | `%APPDATA%\KiAssist` or `~/.config/kiassist` | Recent projects, library index cache |
 
 Set `KIASSIST_HOME` to relocate everything under `~/.kiassist` (useful for portable installs and tests).
@@ -203,6 +204,7 @@ KiAssist/
 │   ├── board_api.py, library_api.py  The board beside its schematic; what is wrong in a library
 │   ├── datasheets.py          Finds, keeps and searches datasheets
 │   ├── beside_api.py          What stands beside the chat: pages of datasheets and curves
+│   ├── message_api.py         Files, picked names and skills in a message
 │   ├── kicad/                 Drafts, checks and pictures through KiCad 11
 │   ├── importer/              Parts from JLCPCB, EasyEDA, files and datasheets, and the libraries they go into
 │   ├── kicad_parser/          Readers for KiCad files, writers for libraries

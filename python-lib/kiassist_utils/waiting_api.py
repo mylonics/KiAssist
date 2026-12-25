@@ -52,7 +52,7 @@ class WaitingCalls:
     def _let_wait(self, session_id: Optional[str], draft: Dict[str, Any], at: Optional[float] = None) -> str:
         entry = {
             "id": uuid.uuid4().hex, "project": self._project_dir, "session_id": session_id,
-            "text": str(draft.get("text") or ""), "images": list(draft.get("images") or []),
+            "text": str(draft.get("text") or ""), "images": list(draft.get("images") or []), "added": list(draft.get("added") or []),
             "selection": draft.get("selection"), "shown": str(draft.get("shown") or ""),
             "replaces": draft.get("replaces"), "apart": bool(draft.get("apart")), "at": at, "problem": "",
         }
@@ -64,8 +64,9 @@ class WaitingCalls:
         """Send a message once the running reply is finished, or at a time.  With neither, it is sent now.
 
         Args:
-            draft: ``text``, and what there is of ``images``, ``selection``,
-                   ``shown`` and ``replaces``, as for ``start_stream_message``.
+            draft: ``text``, and what there is of ``images``, ``added``,
+                   ``selection``, ``shown`` and ``replaces``, as for
+                   ``start_stream_message``.
                    With ``apart`` it gets a chat of its own.
             at:    Seconds since 1970.  KiAssist has to run then.
         """
@@ -108,7 +109,7 @@ class WaitingCalls:
             self._show_session(entry["session_id"])
         result = self.start_stream_message(
             entry["text"], replace_from_id=entry["replaces"], selection=entry["selection"], images=entry["images"],
-            shown=entry["shown"],
+            shown=entry["shown"], added=entry["added"],
         )
         with self.events.lock:
             if not result["success"]:
