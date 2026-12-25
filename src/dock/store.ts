@@ -107,9 +107,10 @@ class DockStore extends ChatWork {
     this.changed();
   }
 
-  ask(text: string) {
-    this.show('chat');
-    return super.ask(text);
+  ask(text: string, shown = '') {
+    // While a reply runs it only waits, so the user can go on where they are.
+    if (!this.busy) this.show('chat');
+    return super.ask(text, shown);
   }
 
   async openChat(sessionId: string) {

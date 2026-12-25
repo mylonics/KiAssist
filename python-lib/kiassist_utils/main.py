@@ -15,13 +15,15 @@ import time
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set
 import webview
 
 from .api_key import ApiKeyStore
 from .ai.agent_cli import AgentStatus, JsonProcess
 from .ai.agents import AGENTS, AgentStatuses, describe_agent
-from .ai.base import EFFORT_LEVELS, AIImage, AIMessage, AIProvider, AIToolCall, AIToolResult, WebAnswer
+from .ai.base import (
+    EFFORT_LEVELS, AIImage, AIMessage, AIProvider, AIToolCall, AIToolResult, WebAnswer, key_was_rejected,
+)
 from .board_api import BoardCalls
 from .call_guard import CallGuard
 from .cancellation import Cancelled
@@ -187,6 +189,16 @@ _PROVIDER_REGISTRY: List[Dict[str, Any]] = [
         "key_min_length": 0,
     },
 ]
+
+
+#: Providers that answer only with an API key.
+_NEED_A_KEY = {"claude", "openai", "gemini"}
+
+
+def _rejected(provider_id: str) -> str:
+    """Say in words that a provider does not accept the saved API key."""
+    name = next(p["name"] for p in _PROVIDER_REGISTRY if p["id"] == provider_id)
+    return f"{name} does not accept the saved API key. Enter it again."
 
 
 #: Models of providers that tell only later which ones they have.
@@ -434,6 +446,8 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
         # Model lists fetched from provider APIs (fetch_provider_models),
         # accepted by model validation alongside the static registry.
         self._fetched_models: Dict[str, List[Dict[str, str]]] = {}
+        # Providers that answered that they do not accept the saved key.
+        self._rejected_keys: Set[str] = set()
         self._agents = AgentStatuses(changed=lambda: self.events.publish("providers"))
         self._shutdown_done = False
         self.current_session_id: Optional[str] = None
@@ -661,7 +675,18 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
             )
             label = entry["name"] if entry else provider_id
             return f"No API key configured for {label}."
+        if provider_id in self._rejected_keys:
+            return _rejected(provider_id)
         return None
+
+    def _key_was_tried(self, provider_id: str, error: Optional[BaseException] = None) -> None:
+        """Keep if a provider accepts its API key, as far as an answer tells."""
+        if provider_id not in _NEED_A_KEY or (error is not None and not key_was_rejected(error)):
+            return
+        before = provider_id in self._rejected_keys
+        (self._rejected_keys.discard if error is None else self._rejected_keys.add)(provider_id)
+        if before != (error is not None):
+            self.events.publish("providers")
 
     def _validate_model_for_provider(
         self, provider_id: str, model: Optional[str]
@@ -2043,6 +2068,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
             success, warning = self.api_key_store.set_api_key(api_key, target)
             logger.debug("set_api_key result: success=%s, warning=%r", success, warning)
 
+            self._rejected_keys.discard(target)
             # Drop cached providers built with the old key; they are
             # recreated lazily on next use.
             if target == self.current_provider_name:
@@ -2181,6 +2207,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
         replace_from_id: Optional[str] = None,
         selection: Optional[Dict[str, Any]] = None,
         images: Optional[List[str]] = None,
+        shown: str = "",
     ) -> dict:
         """Start streaming a response in the background.
 
@@ -2204,6 +2231,8 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
             selection: What is selected in KiCad, as in the ``kicad`` event.
                 The model gets it with the message.
             images: Pictures as ``data:`` URLs, for models that can see.
+            shown: What the chat shows in place of *message*, when KiAssist
+                wrote the message for a button that the user pressed.
 
         Returns:
             ``{"success", "stream_id", "session_id", "user_message_id",
@@ -2236,14 +2265,14 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
         except Exception as exc:
             return {"success": False, "error": f"Stream error: {exc}", **base}
 
-        run = Run(self.events, provider_name, effective_model, user_text=message)
+        run = Run(self.events, provider_name, effective_model, user_text=shown or message)
         run.replaces = replace_from_id
         run.images = list(images or [])
         run.sees = bool(provider and provider.supports_images())
-        meta: Optional[Dict[str, Any]] = None
+        meta: Dict[str, Any] = {"display_text": shown, "asked": message} if shown else {}
         if selection and selection.get("items"):
             run.selection = kicad_selection.label(selection)
-            meta = {"display_text": message, "selection": run.selection}
+            meta = {"display_text": message, **meta, "selection": run.selection}
             message = f"{message}\n\n{kicad_selection.note(selection)}"
         with self.events.lock:
             if self._run is not None and not self._run.done:
@@ -2404,9 +2433,11 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
                 self._sent_chats.keep(
                     run.session_id, (run.provider, run.model), lasting_prompt, run.sent, usage_to_tokens(last_usage),
                 )
+            self._key_was_tried(run.provider)
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             logger.warning("Stream failed: %s", exc, exc_info=True)
             run.error = str(exc)
+            self._key_was_tried(run.provider, exc)
         finally:
             self._finalize_stream(run, store, final_round_text, last_usage, log_id)
 
@@ -3242,99 +3273,100 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
         valid_ids = {p["id"] for p in _PROVIDER_REGISTRY}
         if provider not in valid_ids:
             return {"success": False, "error": f"Unknown provider: {provider}"}
-
         try:
-            if provider == "local":
-                result = self.get_local_models()
-                self._local_models_cache = (time.monotonic(), result)
-                return result
-            if provider == "gemma4":
-                gemma_models = [
-                    {"id": m["id"], "name": m.get("name", m["id"])}
-                    for m in self._local_model_manager.get_available_models()
-                    if m.get("downloaded")
-                ]
-                return {"success": True, "models": gemma_models}
-            if provider in AGENTS:
-                status = self._agents.now(provider, again=True)
-                if status.problem:
-                    return {"success": False, "error": status.problem}
-                info = next(p for p in _PROVIDER_REGISTRY if p["id"] == provider)
-                return {"success": True, "models": self._agent_models(info, status)}
-            if provider == "gemini":
-                api_key = self.api_key_store.get_api_key("gemini")
-                if not api_key:
-                    return {
-                        "success": False,
-                        "error": "No API key configured for Gemini.",
-                    }
-                try:
-                    from google import genai  # type: ignore
-                except ImportError as exc:
-                    return {
-                        "success": False,
-                        "error": f"google-genai not installed: {exc}",
-                    }
-                client = genai.Client(api_key=api_key)
-                gemini_models: List[Dict[str, str]] = []
-                try:
-                    for m in client.models.list():
-                        # Skip embedding / image / TTS models.
-                        actions = getattr(m, "supported_actions", None) or []
-                        if actions and "generateContent" not in actions:
-                            continue
-                        name = getattr(m, "name", "") or ""
-                        # Strip the "models/" prefix Gemini returns.
-                        mid = name.split("/")[-1] if name else ""
-                        if mid:
-                            gemini_models.append({
-                                "id": mid,
-                                "name": getattr(m, "display_name", "") or mid,
-                            })
-                except Exception as exc:
-                    return {"success": False, "error": str(exc)}
-                self._fetched_models["gemini"] = gemini_models
-                return {"success": True, "models": gemini_models}
-            if provider == "openai":
-                api_key = self.api_key_store.get_api_key("openai")
-                if not api_key:
-                    return {
-                        "success": False,
-                        "error": "No API key configured for OpenAI.",
-                    }
-                import urllib.request
-                import json as _json
-                req = urllib.request.Request(
-                    "https://api.openai.com/v1/models",
-                    headers={"Authorization": f"Bearer {api_key}"},
-                )
-                try:
-                    with urllib.request.urlopen(req, timeout=10) as resp:
-                        data = _json.loads(resp.read().decode("utf-8"))
-                except Exception as exc:
-                    return {"success": False, "error": str(exc)}
-                chat_prefixes = ("gpt-", "o1", "o3", "o4", "chatgpt-")
-                openai_models = [
-                    {"id": m.get("id", ""), "name": m.get("id", "")}
-                    for m in data.get("data", [])
-                    if isinstance(m, dict) and str(m.get("id", "")).startswith(chat_prefixes)
-                    and not any(x in m["id"] for x in ("embedding", "tts", "whisper", "image", "audio", "realtime", "transcribe"))
-                ]
-                self._fetched_models["openai"] = openai_models
-                return {"success": True, "models": openai_models}
-            if provider == "claude":
-                api_key = self.api_key_store.get_api_key("claude")
-                if not api_key:
-                    return {"success": False, "error": "No API key configured for Claude."}
-                from .ai.claude import list_models, resolve_model
-                registry = next(p for p in _PROVIDER_REGISTRY if p["id"] == "claude")
-                shortcuts = {resolve_model(m["id"]) for m in registry["models"]}
-                fetched = [m for m in list_models(api_key) if m["id"] not in shortcuts]
-                self._fetched_models["claude"] = fetched
-                return {"success": True, "models": [*registry["models"], *fetched]}
-            return {"success": False, "error": f"Unsupported provider: {provider}"}
+            result = self._models_of(provider)
         except Exception as exc:
-            return {"success": False, "error": str(exc)}
+            self._key_was_tried(provider, exc)
+            return {"success": False, "error": _rejected(provider) if key_was_rejected(exc) else str(exc)}
+        if result["success"]:
+            self._key_was_tried(provider)
+        return result
+
+    def _models_of(self, provider: str) -> Dict[str, Any]:
+        """Ask *provider* for its models.  Raises what goes wrong on the way."""
+        if provider == "local":
+            result = self.get_local_models()
+            self._local_models_cache = (time.monotonic(), result)
+            return result
+        if provider == "gemma4":
+            gemma_models = [
+                {"id": m["id"], "name": m.get("name", m["id"])}
+                for m in self._local_model_manager.get_available_models()
+                if m.get("downloaded")
+            ]
+            return {"success": True, "models": gemma_models}
+        if provider in AGENTS:
+            status = self._agents.now(provider, again=True)
+            if status.problem:
+                return {"success": False, "error": status.problem}
+            info = next(p for p in _PROVIDER_REGISTRY if p["id"] == provider)
+            return {"success": True, "models": self._agent_models(info, status)}
+        if provider == "gemini":
+            api_key = self.api_key_store.get_api_key("gemini")
+            if not api_key:
+                return {
+                    "success": False,
+                    "error": "No API key configured for Gemini.",
+                }
+            try:
+                from google import genai  # type: ignore
+            except ImportError as exc:
+                return {
+                    "success": False,
+                    "error": f"google-genai not installed: {exc}",
+                }
+            client = genai.Client(api_key=api_key)
+            gemini_models: List[Dict[str, str]] = []
+            for m in client.models.list():
+                # Skip embedding / image / TTS models.
+                actions = getattr(m, "supported_actions", None) or []
+                if actions and "generateContent" not in actions:
+                    continue
+                name = getattr(m, "name", "") or ""
+                # Strip the "models/" prefix Gemini returns.
+                mid = name.split("/")[-1] if name else ""
+                if mid:
+                    gemini_models.append({
+                        "id": mid,
+                        "name": getattr(m, "display_name", "") or mid,
+                    })
+            self._fetched_models["gemini"] = gemini_models
+            return {"success": True, "models": gemini_models}
+        if provider == "openai":
+            api_key = self.api_key_store.get_api_key("openai")
+            if not api_key:
+                return {
+                    "success": False,
+                    "error": "No API key configured for OpenAI.",
+                }
+            import urllib.request
+            import json as _json
+            req = urllib.request.Request(
+                "https://api.openai.com/v1/models",
+                headers={"Authorization": f"Bearer {api_key}"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = _json.loads(resp.read().decode("utf-8"))
+            chat_prefixes = ("gpt-", "o1", "o3", "o4", "chatgpt-")
+            openai_models = [
+                {"id": m.get("id", ""), "name": m.get("id", "")}
+                for m in data.get("data", [])
+                if isinstance(m, dict) and str(m.get("id", "")).startswith(chat_prefixes)
+                and not any(x in m["id"] for x in ("embedding", "tts", "whisper", "image", "audio", "realtime", "transcribe"))
+            ]
+            self._fetched_models["openai"] = openai_models
+            return {"success": True, "models": openai_models}
+        if provider == "claude":
+            api_key = self.api_key_store.get_api_key("claude")
+            if not api_key:
+                return {"success": False, "error": "No API key configured for Claude."}
+            from .ai.claude import list_models, resolve_model
+            registry = next(p for p in _PROVIDER_REGISTRY if p["id"] == "claude")
+            shortcuts = {resolve_model(m["id"]) for m in registry["models"]}
+            fetched = [m for m in list_models(api_key) if m["id"] not in shortcuts]
+            self._fetched_models["claude"] = fetched
+            return {"success": True, "models": [*registry["models"], *fetched]}
+        return {"success": False, "error": f"Unsupported provider: {provider}"}
 
     def correct_stream(
         self, message: str, selection: Optional[Dict[str, Any]] = None, images: Optional[List[str]] = None,

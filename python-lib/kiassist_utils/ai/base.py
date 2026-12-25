@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Tuple
@@ -198,6 +199,18 @@ EFFORT_LEVELS: Tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
 
 class AIProviderError(Exception):
     """A provider request failed; the message is written for the user."""
+
+
+def key_was_rejected(error: Optional[BaseException]) -> bool:
+    """Say if a request failed because the provider does not accept the API key."""
+    while error is not None:
+        # The SDKs call it `status_code`, urllib and Google's client `code`.
+        if 401 in (getattr(error, "status_code", None), getattr(error, "code", None)):
+            return True
+        if re.search(r"API[ _]key[ _](not[ _]valid|invalid)", str(error), re.IGNORECASE):  # Google answers with 400
+            return True
+        error = error.__cause__
+    return False
 
 
 #: Sent back to the model when even the broken text is not available.

@@ -8,7 +8,7 @@ const emit = defineEmits<{ file: [] }>();
 const page = useObserved(partsPage);
 const { ask } = useWindow();
 
-const draw = () => ask(`Draw a symbol for ${page.value.unknown} from its datasheet: find the maker’s datasheet, read the pin table, and use the footprint in KiCad’s libraries that fits its package. I look at it before it is saved.`);
+const draw = () => ask(`Draw a symbol for ${page.value.unknown} from its datasheet: find the maker’s datasheet, read the pin table, and use the footprint in KiCad’s libraries that fits its package. I look at it before it is saved.`, `Draw a symbol for ${page.value.unknown} from its datasheet`);
 const describe = () => ask(`No source has the part ${page.value.unknown}. Ask me what it has to do, then find a part that fits and can be bought.`);
 </script>
 

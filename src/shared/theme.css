@@ -8,7 +8,11 @@
   --raised: #f4f5f8;
   --ink: #1b1d22;
   --muted: #5c6370;
+  /* Between things, and around what can be pressed or filled in. */
   --line: #d9dce3;
+  --edge: #858c9b;
+  /* KiCad's paper, in light and dark, so that a drawing has no border where its page ends. */
+  --sheet: #f5f4ef;
   --accent: #2f49b0;
   --on-accent: #fff;
   --tint: #e8ecfb;
@@ -24,6 +28,7 @@
     --ink: #e8eaef;
     --muted: #a4abb8;
     --line: #3a3e49;
+    --edge: #737a8c;
     --accent: #9db0ff;
     --on-accent: #14182a;
     --tint: #2b335a;
@@ -83,7 +88,7 @@ textarea {
 
 button {
   padding: 4px 10px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--edge);
   border-radius: 6px;
   background: var(--bg);
   cursor: pointer;
@@ -94,6 +99,7 @@ button:hover:not(:disabled) {
 }
 
 button:disabled {
+  border-color: var(--line);
   opacity: 0.55;
   cursor: default;
 }
@@ -167,7 +173,7 @@ pre {
   width: 100%;
   padding: 5px 8px;
   resize: vertical;
-  border: 1px solid var(--line);
+  border: 1px solid var(--edge);
   border-radius: 6px;
   background: var(--bg);
   color: inherit;

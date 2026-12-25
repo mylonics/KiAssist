@@ -53,9 +53,10 @@ const go = (to: Page) => { page.value = to; };
           </div>
         </li>
       </ol>
-      <div class="row">
+      <div class="row end">
         <button type="button" :class="{ primary: providerReady }" @click="go('chat')">Go to the chat</button>
-        <button type="button" :class="{ primary: !providerReady }" @click="go('parts')">Find a part</button>
+        <button type="button" @click="go('parts')">Find a part</button>
+        <span v-if="!connected || !providerReady" class="quiet">You can come back to this from the top left.</span>
       </div>
     </div>
   </div>
@@ -64,11 +65,15 @@ const go = (to: Page) => { page.value = to; };
 <style scoped>
 .start {
   width: min(600px, 100%);
-  margin: 32px auto;
+  margin: 16px auto 0;
   gap: 16px;
 }
-h2 {
-  font-size: 20px;
+/* It stays in view while the list above scrolls. */
+.end {
+  position: sticky;
+  bottom: -16px;
+  padding-block: 12px;
+  background: var(--bg);
 }
 .start > .list > li {
   align-items: start;
@@ -80,7 +85,7 @@ h2 {
   place-items: center;
   width: 22px;
   height: 22px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--edge);
   border-radius: 50%;
   font-size: 12px;
   font-weight: 600;

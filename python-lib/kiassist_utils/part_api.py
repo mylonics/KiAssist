@@ -220,21 +220,40 @@ class PartCalls(LoadingCalls):
         self, references: Sequence[str], mpn: str, manufacturer: str = "", lcsc: str = "", datasheet: str = "",
     ) -> Dict[str, Any]:
         """Write the number of a part into symbols that are in the schematic."""
+        return self.use_parts([{
+            "references": references, "mpn": mpn, "manufacturer": manufacturer, "lcsc": lcsc, "datasheet": datasheet,
+        }])
+
+    def use_parts(self, choices: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+        """Write the numbers of several parts into the schematic, as one change that one Undo takes back.
+
+        Args:
+            choices: For each part its ``mpn``, ``manufacturer``, ``lcsc`` and ``datasheet`` as far as they are known, and
+                     the ``references`` that get them.
+        """
         def work(path: str) -> Dict[str, Any]:
             circuit = read_circuit(path)
             changes = []
-            for reference in dict.fromkeys(references):
-                part = circuit.parts.get(reference)
-                if part is None:
-                    raise KiCadError(f"There is no part {reference} any more.")
-                fields = {field_for(part, "mpn"): mpn, field_for(part, "manufacturer"): manufacturer, field_for(part, "lcsc"): lcsc}
-                if datasheet and not part.datasheet:
-                    fields["Datasheet"] = datasheet
-                changes.append({
-                    "action": "edit_symbol", "reference": reference, "fields": {name: text for name, text in fields.items() if text},
-                })
-            if not changes or not (mpn or lcsc):
-                raise KiCadError("There is no part number to write.")
+            for choice in choices:
+                mpn, lcsc = choice.get("mpn", ""), choice.get("lcsc", "")
+                if not (mpn or lcsc):
+                    raise KiCadError("There is no part number to write.")
+                for reference in dict.fromkeys(choice["references"]):
+                    part = circuit.parts.get(reference)
+                    if part is None:
+                        raise KiCadError(f"There is no part {reference} any more.")
+                    fields = {
+                        field_for(part, "mpn"): mpn, field_for(part, "manufacturer"): choice.get("manufacturer", ""),
+                        field_for(part, "lcsc"): lcsc,
+                    }
+                    if not part.datasheet:
+                        fields["Datasheet"] = choice.get("datasheet", "")
+                    changes.append({
+                        "action": "edit_symbol", "reference": reference,
+                        "fields": {name: text for name, text in fields.items() if text},
+                    })
+            if not changes:
+                raise KiCadError("There is no part to write a number into.")
             return self._draft_and_place(path, changes)
 
         return self._job(work)

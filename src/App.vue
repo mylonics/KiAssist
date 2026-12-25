@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /** The main window: its pages, and the log for developers beside them. */
-import { onMounted, watch } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import AppRail from './components/AppRail.vue';
 import ChatPage from './components/chat/ChatPage.vue';
 import DesignView from './components/DesignView.vue';
@@ -11,13 +11,26 @@ import SettingsPage from './components/settings/SettingsPage.vue';
 import StartPage from './components/StartPage.vue';
 import { moveOldSettings } from './composables/oldSettings';
 import { waitForApi } from './composables/useApi';
+import { useChat } from './composables/useChat';
 import { useKiCadSetup } from './composables/useKiCadSetup';
+import { useObserved } from './composables/useObserved';
 import { useProviders } from './composables/useProviders';
 import { useWindow } from './composables/useWindow';
 
 const { page, forDevelopers } = useWindow();
 const setup = useKiCadSetup();
 const providers = useProviders();
+
+/** Something was asked from another page while a reply runs, so it waits. */
+const chat = useObserved(useChat());
+const waiting = computed(() => chat.value.queue.filter(draft => draft.apart).length);
+const said = ref(false);
+let timer: ReturnType<typeof setTimeout> | undefined;
+watch(waiting, (now, before) => {
+  clearTimeout(timer);
+  said.value = now > before && page.value !== 'chat';
+  if (said.value) timer = setTimeout(() => { said.value = false; }, 6_000);
+});
 
 const STARTED = 'kiassist-started';
 /** The first start shows what there is to set up, unless all of it is there. */
@@ -45,5 +58,26 @@ watch(page, (_now, before) => { if (before === 'start') localStorage.setItem(STA
       <StartPage v-else-if="page === 'start'" />
     </main>
     <DeveloperLog v-if="forDevelopers" />
+    <p v-if="said && page !== 'chat'" class="said" role="status">
+      The assistant does this after the running reply.
+      <button type="button" class="link" @click="page = 'chat'">Go to the chat</button>
+    </p>
   </div>
 </template>
+
+<style scoped>
+.said {
+  position: fixed;
+  z-index: 30;
+  inset-block-end: 20px;
+  inset-inline-start: 50%;
+  display: flex;
+  gap: 12px;
+  padding: 10px 14px;
+  translate: -50%;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--bg);
+  box-shadow: 0 6px 24px rgb(0 0 0 / 0.18);
+}
+</style>

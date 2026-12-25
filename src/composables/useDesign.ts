@@ -4,7 +4,7 @@
  */
 import { reactive, ref, shallowRef } from 'vue';
 import type {
-  ApiResult, BackendApi, BackendEvent, Bom, Comparison, DesignReview, DesignVersion, OrderCheck, OrderPackage,
+  ApiResult, BackendApi, BackendEvent, Bom, Comparison, DesignReview, DesignVersion, OrderCheck, OrderPackage, PartChoice,
   PinoutRow, PowerRail,
 } from '../types/backend';
 import { onEvent } from '../shared/backend';
@@ -32,6 +32,8 @@ const pins = shallowRef<PinoutRow[]>([]);
 const boards = ref(5);
 const bom = shallowRef<Bom | null>(null);
 const savedAs = ref('');
+/** The part numbers that were written last, and the change to take back. */
+const written = shallowRef<{ references: string[]; draftId: string } | null>(null);
 
 const orderCheck = shallowRef<OrderCheck | null>(null);
 /** Why the user accepts what stands in the way, by its id. */
@@ -84,6 +86,7 @@ function forget() {
   pins.value = [];
   bom.value = null;
   savedAs.value = '';
+  written.value = null;
   orderCheck.value = null;
   accepted.value = {};
   orderFiles.value = null;
@@ -145,6 +148,21 @@ async function loadBom(prices: boolean) {
   outdated.parts = false;
 }
 
+/** Write part numbers into the schematic, all of them as one change. */
+async function useParts(choices: PartChoice[]) {
+  const result = await job(api => api.use_parts(choices));
+  if (!result?.draft_id) return;
+  written.value = { references: choices.flatMap(choice => choice.references), draftId: result.draft_id };
+  await loadBom(Boolean(bom.value?.cost));
+}
+
+async function takeBackParts() {
+  const draftId = written.value?.draftId;
+  if (!draftId || !(await job(api => api.undo_draft(draftId)))?.success) return;
+  written.value = null;
+  await loadBom(Boolean(bom.value?.cost));
+}
+
 async function saveBom(style: 'general' | 'jlcpcb') {
   const saved = await job(api => api.save_bom(boards.value, style));
   if (saved?.path) savedAs.value = saved.path;
@@ -185,8 +203,8 @@ async function compareWith(version: string) {
 export function useDesign() {
   return {
     tab, busy, stage, error, outdated, review, requirements, rails, parts, pinoutOf, pins, boards, bom,
-    savedAs, orderCheck, accepted, orderFiles, versions, noVersions, comparison,
-    loadCheck, loadSupplies, loadPins, loadBom, saveBom, checkOrder, makeOrder, loadVersions, compareWith,
+    savedAs, written, orderCheck, accepted, orderFiles, versions, noVersions, comparison,
+    loadCheck, loadSupplies, loadPins, loadBom, useParts, takeBackParts, saveBom, checkOrder, makeOrder, loadVersions, compareWith,
     stop: () => attempt(api => api.cancel_design_job()),
     startCheck: (withModel: boolean) => attempt(api => api.start_review(withModel)),
     stopCheck: () => attempt(api => api.cancel_review()),

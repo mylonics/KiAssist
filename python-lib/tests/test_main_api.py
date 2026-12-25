@@ -13,6 +13,7 @@ import asyncio
 import json
 import sys
 import time
+import urllib.error
 from pathlib import Path
 from typing import Any, Dict, List
 from unittest.mock import MagicMock, patch
@@ -238,6 +239,23 @@ class TestApiKeyManagement:
         assert result["success"] is True
         # Called with current provider
         api.api_key_store.set_api_key.assert_called_once_with("AIzaFakeKey", "gemini")
+
+    def test_a_new_key_is_tried(self, api, monkeypatch):
+        """A provider that says 401 is not ready until another key is saved."""
+        api.set_api_key("sk-wrong", "openai")
+        refused = urllib.error.HTTPError("https://api.openai.com/v1/models", 401, "Unauthorized", {}, None)
+        monkeypatch.setattr("urllib.request.urlopen", MagicMock(side_effect=refused))
+        said = "OpenAI does not accept the saved API key. Enter it again."
+        assert api.fetch_provider_models("openai") == {"success": False, "error": said}
+        assert api._provider_ready_reason("openai") == said
+        api.set_api_key("sk-right", "openai")
+        assert api._provider_ready_reason("openai") is None
+
+    def test_no_answer_is_not_taken_for_a_wrong_key(self, api, monkeypatch):
+        api.set_api_key("sk-right", "openai")
+        monkeypatch.setattr("urllib.request.urlopen", MagicMock(side_effect=urllib.error.URLError("offline")))
+        assert "offline" in api.fetch_provider_models("openai")["error"]
+        assert api._provider_ready_reason("openai") is None
 
     def test_set_api_key_explicit_provider(self, api, monkeypatch):
         result = api.set_api_key("sk-ant-fakekey", "claude")

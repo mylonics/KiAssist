@@ -40,6 +40,8 @@ class PartsPage extends PartWork {
   shown: Shown = '';
   /** What the design says about the parts that are selected in KiCad. */
   selected: SelectedPart | null = null;
+  /** The parts of the parts list that a part is looked for, whatever is selected. */
+  wanted: SelectedPart | null = null;
   /** The found parts are shown side by side. */
   comparing = false;
   /** The library that the user is adding parts to, instead of the one in the settings. */
@@ -55,7 +57,7 @@ class PartsPage extends PartWork {
     super.start();
     onEvent((event) => {
       if (event.type === 'job' && this.searching) this.searchStage = event.stage;
-      else if (event.type === 'draft') void this.look(this.looking);
+      else if (event.type === 'draft') this.lookAgain();
       else return;
       this.changed();
     });
@@ -75,6 +77,7 @@ class PartsPage extends PartWork {
   protected reset() {
     this.forgetSearch();
     this.selected = null;
+    this.wanted = null;
     this.into = '';
     super.reset();
   }
@@ -102,6 +105,35 @@ class PartsPage extends PartWork {
     if (references !== this.looking) return;
     this.selected = result?.part ?? null;
     this.changed();
+  }
+
+  /** Look for a part for these parts of the design. */
+  async findFor(references: string[]) {
+    const result = await backend.describe_parts(references).catch(() => null);
+    this.wanted = result?.part ?? null;
+    await this.search(this.wanted?.search ?? '');
+  }
+
+  forgetWanted() {
+    this.wanted = null;
+    this.changed();
+  }
+
+  /** The design says something else about the parts after it was changed. */
+  private lookAgain() {
+    void this.look(this.looking);
+    const { wanted } = this;
+    if (!wanted) return;
+    void backend.describe_parts(wanted.references).catch(() => null).then((result) => {
+      if (this.wanted !== wanted || !result?.part) return;
+      this.wanted = result.part;
+      this.changed();
+    });
+  }
+
+  async useFor(references: string[]) {
+    await super.useFor(references);
+    if (this.outcome?.kind === 'used') this.lookAgain();
   }
 
   // ------------------------------------------------------------- searching
@@ -158,13 +190,29 @@ class PartsPage extends PartWork {
 
   // --------------------------------------------------------------- opening
 
+  /** A part is being fetched, and nothing of it is there yet.  Another one can be chosen instead. */
+  get opening(): boolean {
+    return this.busy && !this.part && Boolean(this.shown);
+  }
+
+  /** What the part is called that is being fetched. */
+  get openingName(): string {
+    const [kind, name] = [this.shown.slice(0, this.shown.indexOf(':')), this.shown.slice(this.shown.indexOf(':') + 1)];
+    if (kind === 'file') return this.files.find(one => one.id === name)?.name ?? '';
+    return this.offer?.mpn ?? (kind === 'library' || kind === 'simple' ? name : this.searched || this.words);
+  }
+
   private async openWith(shown: Shown, load: () => Promise<{ success: boolean; part?: LoadedPart; error?: string }>, offer: FoundPart | null = null) {
+    const stopped = this.opening ? this.drop() : null;
     this.offer = offer;
     this.shown = shown;
     this.unknown = '';
     this.comparing = false;
     this.show(null);
-    const result = await this.work(load);
+    const result = await this.work(async () => {
+      await stopped;
+      return load();
+    });
     if (result?.part) this.show(result.part);
     return Boolean(result?.part);
   }
@@ -210,6 +258,13 @@ class PartsPage extends PartWork {
     this.shown = '';
     this.offer = null;
     this.show(null);
+  }
+
+  /** Go back to what was found. */
+  closePart() {
+    if (this.opening) void this.drop();
+    this.unknown = '';
+    this.compare(false);
   }
 
   // ----------------------------------------------------------------- files

@@ -84,6 +84,7 @@ class TestCheck:
         health = _health(library(_symbol("AMP", "MyParts:SOT"), SOT=_footprint("SOT")))
         assert (health["symbols"], health["footprints"], health["models"], health["problems"]) == (1, 1, 0, [])
         assert health["no_datasheet"] == [] and health["undo"] == ""
+        assert health["parts"] == [{"name": "AMP", "description": ""}]
 
     def test_a_footprint_that_is_named_without_its_library(self, library):
         health = _health(library(_symbol("AMP", "SOT"), _symbol("LOST", "Other:TQFP"), SOT=_footprint("SOT")))

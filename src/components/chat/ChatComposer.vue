@@ -32,14 +32,20 @@ const file = ref<HTMLInputElement | null>(null);
 const focus = () => nextTick(() => box.value?.focus());
 defineExpose({ focus });
 onMounted(focus);
-watch(page, (now) => { if (now === 'chat') void focus(); });
-watch(() => draft.value.replaces, (replaces) => { if (replaces) void focus(); });
-watch(() => draft.value.text, async () => {
+/** Give the box the height of its text.  It has none to measure while another page is shown. */
+async function fit() {
   await nextTick();
-  if (!box.value) return;
+  if (!box.value || page.value !== 'chat') return;
   box.value.style.height = 'auto';
   box.value.style.height = `${Math.min(box.value.scrollHeight, HIGHEST)}px`;
+}
+watch(page, (now) => {
+  if (now !== 'chat') return;
+  void focus();
+  void fit();
 });
+watch(() => draft.value.replaces, (replaces) => { if (replaces) void focus(); });
+watch(() => draft.value.text, fit);
 
 const change = (what: Partial<typeof draft.value>) => chat.value.setDraft({ ...draft.value, ...what });
 const cancel = () => chat.value.setDraft({ text: '', images: [] });

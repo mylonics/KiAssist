@@ -31,7 +31,7 @@ const solve = (item: Item) => ask([
   `This stands in the way of ordering the board. Solve it as a draft: ${item.message}`,
   item.evidence.length ? `Evidence: ${item.evidence.join('; ')}` : '',
   'If it cannot be solved with a draft, tell me what to do in KiCad.',
-].filter(Boolean).join('\n'));
+].filter(Boolean).join('\n'), `Solve as a draft: ${item.message}`);
 
 const size = (bytes: number) => (bytes < 10_000 ? `${bytes} B` : bytes < 1e6 ? `${Math.round(bytes / 1000)} kB` : `${(bytes / 1e6).toFixed(1)} MB`);
 </script>

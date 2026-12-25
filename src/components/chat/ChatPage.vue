@@ -26,18 +26,16 @@ import WorkingText from './WorkingText.vue';
 const chat = useObserved(useChat());
 useKiCad(); // follows what is selected
 const { notice, setNotice, needsSetup, providerReady, providersLoaded, providerNotReadyReason, currentProviderInfo, selectedProvider, refreshProviderModels } = useProviders();
-const { request, openSettings } = useWindow();
+const { asked, openSettings } = useWindow();
 
 const earlier = ref(false);
 /** The message whose context is shown. */
 const sentWith = ref<string | null>(null);
 const composer = ref<InstanceType<typeof ChatComposer> | null>(null);
 
-watch(request, (wanted) => {
-  if (!wanted) return;
+watch(asked, () => {
   earlier.value = false;
   following = true;
-  void chat.value.ask(wanted.text);
 });
 
 const title = computed(() => {
@@ -47,7 +45,7 @@ const title = computed(() => {
 const nothingSaid = computed(() => !chat.value.before.length && !chat.value.run);
 /** The plan of each message; one that goes on is shown once, where it is now. */
 const plans = computed(() => [...chat.value.before.map(message => message.meta?.plan?.title), chat.value.run?.plan?.title]);
-const EXAMPLES = ['Explain this schematic', 'Check the design before I order it', 'Find a part with a stock at JLCPCB for …', 'What is not connected on the board yet?'];
+const EXAMPLES = ['Explain this schematic', 'Check the design before I order it', 'Find an LDO for 3.3 V and 500 mA that JLCPCB has in stock', 'What is not connected on the board yet?'];
 
 /** What the model of each provider can take in, known from its last reply. */
 const room = ref<Record<string, number>>({});
@@ -184,8 +182,12 @@ function use(example: string) {
           <p>{{ correction.text || 'Picture' }}</p>
         </li>
         <li v-for="(waiting, index) in chat.queue" :key="index">
-          <div class="row"><span class="quiet">After this reply</span><button type="button" class="link" @click="chat.dropQueued(waiting)">Remove</button></div>
-          <p>{{ waiting.text || 'Picture' }}</p>
+          <div class="row">
+            <span class="quiet">{{ chat.busy ? 'After this reply' : 'Waits' }}{{ waiting.apart ? ', in a chat of its own' : '' }}</span>
+            <button v-if="!chat.busy" type="button" class="link" :disabled="!providerReady" @click="chat.sendQueued(waiting)">Start now</button>
+            <button type="button" class="link" @click="chat.dropQueued(waiting)">Remove</button>
+          </div>
+          <p>{{ waiting.shown || waiting.text || 'Picture' }}</p>
         </li>
       </ul>
       <ChatComposer ref="composer" @sent="earlier = false; toEnd()" />
@@ -207,6 +209,7 @@ header {
 }
 header h2 {
   flex: 1;
+  font-size: 16px;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;

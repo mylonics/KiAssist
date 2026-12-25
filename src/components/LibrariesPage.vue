@@ -1,7 +1,6 @@
 <script setup lang="ts">
 /** The user's libraries: what goes wrong with their parts in KiCad, and the repair of it. */
 import { computed, onMounted, ref, watch } from 'vue';
-import type { LibraryProblem } from '../types/backend';
 import { useLibraries } from '../composables/useLibraries';
 import { partsPage } from '../composables/usePartsPage';
 import { useProviders } from '../composables/useProviders';
@@ -9,6 +8,7 @@ import { useWindow } from '../composables/useWindow';
 import { count, listed } from '../shared/partWork';
 
 const SHOWN = 12;
+const PARTS_SHOWN = 100;
 
 const {
   libraries, fromKiCad, loaded, chosen, library, health, failed, checking, repair, copied, busy, error,
@@ -57,10 +57,17 @@ function openKiCads(name = '') {
   if (name && !health.has(name)) void checkAgain();
 }
 
-function openPart(problem: LibraryProblem) {
-  void partsPage.openLibraryPart(`${chosen.value}:${problem.part}`);
+function openPart(name: string) {
+  void partsPage.openLibraryPart(`${chosen.value}:${name}`);
   page.value = 'parts';
 }
+/** What the library has, as far as the words fit. */
+const looked = ref('');
+watch(chosen, () => { looked.value = ''; });
+const parts = computed(() => {
+  const wanted = looked.value.trim().toLowerCase();
+  return (found.value?.parts ?? []).filter(one => `${one.name} ${one.description}`.toLowerCase().includes(wanted));
+});
 function addPart() {
   partsPage.addTo(chosen.value);
   page.value = 'parts';
@@ -68,7 +75,7 @@ function addPart() {
 const lookForDatasheets = () => ask([
   `Look for the datasheet of ${listed(datasheets.value)} at the maker, and enter the link in my symbol library ${chosen.value}.`,
   `The library is ${library.value?.symbols}. Tell me which ones you did not find.`,
-].join(' '));
+].join(' '), `Look for the datasheets of ${listed(datasheets.value)} and enter them in ${chosen.value}`);
 const small = computed(() => found.value?.small.reduce((sum, one) => sum + one.parts.length, 0) ?? 0);
 const names = (parts: string[]) => (parts.length > 6 ? `${parts.slice(0, 6).join(', ')} and ${parts.length - 6} more` : parts.join(', '));
 const when = (time: string) => new Date(time).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
@@ -158,7 +165,7 @@ const when = (time: string) => new Date(time).toLocaleString(undefined, { dateSt
                 <span class="what"><b>{{ problem.message }}</b><br><span class="quiet">{{ problem.why }}</span></span>
                 <template v-if="found.from_kicad" />
                 <button v-else-if="problem.repair" type="button" :class="{ primary: !repair }" :disabled="busy" @click="show([problem.key])">Show the repair</button>
-                <button v-else-if="problem.kind === 'symbol'" type="button" title="Open it on the page Parts, where you can choose another footprint" @click="openPart(problem)">Open the part</button>
+                <button v-else-if="problem.kind === 'symbol'" type="button" title="Open it on the page Parts, where you can choose another footprint" @click="openPart(problem.part)">Open the part</button>
               </li>
               <li v-if="datasheets.length">
                 <span class="what"><b>{{ listed(datasheets) }} {{ datasheets.length > 1 ? 'have' : 'has' }} no datasheet.</b><br><span class="quiet">The assistant can look for {{ datasheets.length > 1 ? 'them at their makers' : 'it at the maker' }}</span></span>
@@ -168,6 +175,21 @@ const when = (time: string) => new Date(time).toLocaleString(undefined, { dateSt
             <p v-if="!all && found.problems.length > SHOWN"><button type="button" class="link" @click="all = true">{{ found.problems.length - SHOWN }} more</button></p>
           </template>
           <p v-else><i class="dot" aria-hidden="true" /> <b>KiCad has no problem with this library.</b></p>
+
+          <section v-if="found.parts.length" class="stack" aria-label="The parts of the library">
+            <div class="row">
+              <h3>Parts in it</h3>
+              <input v-if="found.parts.length > SHOWN" v-model="looked" class="field push" type="search" aria-label="Part to find in this library" placeholder="Name or what it is" autocomplete="off" spellcheck="false">
+            </div>
+            <ul class="list inside">
+              <li v-for="one in parts.slice(0, PARTS_SHOWN)" :key="one.name">
+                <span class="what"><b>{{ one.name }}</b> <span class="quiet">{{ one.description }}</span></span>
+                <button type="button" :aria-label="`Open ${one.name}`" @click="openPart(one.name)">Open</button>
+              </li>
+              <li v-if="!parts.length" class="quiet">No part has this in its name.</li>
+              <li v-else-if="parts.length > PARTS_SHOWN" class="quiet">{{ parts.length - PARTS_SHOWN }} more. Write a part of the name to find them.</li>
+            </ul>
+          </section>
 
           <details v-if="small">
             <summary>Small things ({{ small }})</summary>
@@ -215,6 +237,13 @@ const when = (time: string) => new Date(time).toLocaleString(undefined, { dateSt
 pre {
   max-height: 320px;
   white-space: pre;
+}
+.inside {
+  max-height: 340px;
+  overflow-y: auto;
+}
+.row > .field.push {
+  flex: 0 1 240px;
 }
 .tidy {
   margin-top: 8px;

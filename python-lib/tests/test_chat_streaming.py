@@ -145,6 +145,45 @@ class TestStreamLifecycle:
         shown = api.get_active_session()["messages"][0]
         assert shown["content"] == "add 10 uF next to this" and shown["meta"]["selection"] == "C11"
 
+    def test_a_request_from_a_button_is_shown_in_short(self, api, monkeypatch):
+        _use(api, monkeypatch, _Provider("ok"))
+        selected = {"file": "/p/a.kicad_sch", "sheet": "/", "kind": "schematic", "count": 1, "items": [
+            {"kind": "symbol", "id": "1", "reference": "C11", "value": "100nF"}]}
+        asked = "ERC reports: pin 3 of U1 is not connected. Draft a change that fixes it."
+        start = api.start_stream_message(asked, selection=selected, shown="Fix as a draft: pin not connected")
+        assert _wait_done(api, start["stream_id"])["user_text"] == "Fix as a draft: pin not connected"
+        assert _store(api).load_session(api.current_session_id)[0].content.startswith(asked)
+        message = api.get_active_session()["messages"][0]
+        assert message["content"] == "Fix as a draft: pin not connected"
+        assert (message["meta"]["asked"], message["meta"]["selection"]) == (asked, "C11")
+
+    def test_a_key_that_is_not_accepted_is_remembered(self, api, monkeypatch):
+        class Refused(_Provider):
+            async def chat_stream(self, *a, **k):
+                raise RuntimeError("400 INVALID_ARGUMENT. API key not valid. Please pass a valid API key.")
+                yield  # pragma: no cover
+
+        events = []
+        api.events.subscribe(events.append, api.window_state)
+        _use(api, monkeypatch, Refused("x"))
+        _wait_done(api, api.start_stream_message("hi")["stream_id"])
+        assert "does not accept the saved API key" in api._provider_ready_reason("gemini")
+        assert [event["type"] for event in events].count("providers") == 1
+        # Another try with the same key can work, and then the key is fine.
+        _use(api, monkeypatch, _Provider("ok"))
+        _wait_done(api, api.start_stream_message("hi")["stream_id"])
+        assert api._provider_ready_reason("gemini") is None
+
+    def test_another_error_says_nothing_about_the_key(self, api, monkeypatch):
+        class Busy(_Provider):
+            async def chat_stream(self, *a, **k):
+                raise RuntimeError("quota exceeded")
+                yield  # pragma: no cover
+
+        _use(api, monkeypatch, Busy("x"))
+        _wait_done(api, api.start_stream_message("hi")["stream_id"])
+        assert api._provider_ready_reason("gemini") is None
+
     def test_second_start_while_streaming_is_rejected(self, api, monkeypatch):
         gate = threading.Event()
         _use(api, monkeypatch, _Provider("slow", gate=gate))

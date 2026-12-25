@@ -2,6 +2,7 @@
 import { useState } from 'react';
 import { backend } from '../shared/backend';
 import { checkResult } from '../shared/drafts';
+import { count } from '../shared/partWork';
 import type { ApprovalChange, PictureComment, RunState } from '../types/backend';
 import { Discard, DraftDetails, Placed, usePictures } from './Changes';
 import { Step } from './Message';
@@ -173,10 +174,15 @@ export function Review() {
   const placed = [...new Set(steps.filter(step => step.name === 'kicad_place' && !step.is_error && !step.running)
     .map(step => String(step.arguments.draft_id)))];
   const waiting = run?.approval?.changes.some(change => change.draft);
+  /** In a small window it is folded, so that the drawing has the room. */
+  const [open, setOpen] = useState(false);
   return (
     <div className={`review${waiting ? '' : ' done'}`}>
-      <nav aria-label="This run">
-        <h2>This run</h2>
+      <nav aria-label="This run" className={open ? 'open' : ''}>
+        <h2>
+          <span>This run</span>
+          <button type="button" className="link" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? 'Hide' : `Show, ${count(steps.length, 'step')}`}</button>
+        </h2>
         {run && <p className="asked">{run.user_text}</p>}
         <div className="steps">{steps.map((step, index) => <Step key={index} step={step} since={dock.activitySince} />)}</div>
         {placed.map(id => <Placed key={id} draftId={id} />)}

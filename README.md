@@ -119,7 +119,7 @@ CI builds all three platforms on every push. The version comes from `python-lib/
 
 | Provider | Setup | Notes |
 |---|---|---|
-| Google Gemini | API key from <https://aistudio.google.com/apikey> | **Load the models it can use** lists every model of your key |
+| Google Gemini | API key from <https://aistudio.google.com/apikey> | **Try the key** also lists every model of your key |
 | Anthropic Claude | API key from <https://console.anthropic.com/> | |
 | OpenAI | API key from <https://platform.openai.com/api-keys> | |
 | Claude Code | Claude Code, signed in to your Claude account | Uses your Claude subscription |

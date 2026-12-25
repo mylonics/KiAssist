@@ -112,8 +112,8 @@
 }
 
 .tabs button[aria-pressed='true'] {
-  border-color: var(--line);
-  background: var(--raised);
+  background: var(--tint);
+  color: var(--accent);
   font-weight: 600;
 }
 
@@ -156,6 +156,16 @@
   border-inline-end: 1px solid var(--line);
 }
 
+.review nav h2 {
+  display: flex;
+  justify-content: space-between;
+}
+
+.review nav h2 button {
+  display: none;
+  font-weight: 400;
+}
+
 .proposal {
   grid-area: proposal;
   border-inline-start: 1px solid var(--line);
@@ -190,7 +200,7 @@
   grid-area: canvas;
   min-width: 0;
   min-height: 0;
-  background: #fff;
+  background: var(--sheet);
 }
 
 .viewer.loading {
@@ -273,7 +283,7 @@
   display: inline-flex;
   width: fit-content;
   overflow: hidden;
-  border: 1px solid var(--line);
+  border: 1px solid var(--edge);
   border-radius: 6px;
   pointer-events: auto;
 }
@@ -343,6 +353,32 @@
 .review footer .reason {
   flex: 1;
   flex-wrap: nowrap;
+}
+
+/* In a small window the run is one line above the drawing. */
+@media (max-width: 1100px) {
+  .review {
+    grid-template: 'run run' auto 'canvas proposal' minmax(0, 1fr) 'footer footer' auto / minmax(0, 1fr) 280px;
+  }
+
+  .review.done {
+    grid-template: 'run' auto 'canvas' minmax(0, 1fr) / minmax(0, 1fr);
+  }
+
+  .review nav {
+    max-height: 40vh;
+    padding-block: 8px;
+    border: 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .review nav h2 button {
+    display: block;
+  }
+
+  .review nav:not(.open) > :not(h2) {
+    display: none;
+  }
 }
 
 /* ------------------------------------------------------------ the parts */

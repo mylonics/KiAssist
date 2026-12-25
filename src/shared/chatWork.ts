@@ -13,6 +13,10 @@ export interface Draft {
   images: string[];
   /** The earlier message that this one takes the place of. */
   replaces?: string;
+  /** What the chat shows for it, when a button wrote the text. */
+  shown?: string;
+  /** It has nothing to do with the chat, and gets one of its own. */
+  apart?: boolean;
 }
 
 const EMPTY: Draft = { text: '', images: [] };
@@ -84,6 +88,7 @@ export class ChatWork extends Observable {
         this.project = event.path;
         this.names = NO_NAMES;
         void this.loadNames();
+        this.queue = this.queue.filter(draft => !draft.apart); // a button asked it about the other project
         this.leaveChat();
         break;
       case 'session':
@@ -123,8 +128,8 @@ export class ChatWork extends Observable {
 
   /** Another chat is shown from now on. */
   private leaveChat() {
-    this.giveBack(this.queue);
-    this.queue = [];
+    this.giveBack(this.queue.filter(draft => !draft.apart));
+    this.queue = this.queue.filter(draft => draft.apart);
     this.setRun(null);
     void this.loadHistory();
   }
@@ -189,10 +194,15 @@ export class ChatWork extends Observable {
   private goOn(run: RunState) {
     const left = run.corrections.map(correction => this.corrections.get(correction.id)).filter(draft => draft !== undefined);
     this.corrections.clear();
-    const stopped = run.cancelled || run.error;
-    this.giveBack(stopped ? [...left, ...this.queue] : left);
-    if (stopped) this.queue = [];
-    else void this.sendNext();
+    if (run.cancelled || run.error) {
+      this.giveBack([...left, ...this.queue.filter(draft => !draft.apart)]);
+      this.queue = this.queue.filter(draft => draft.apart);
+    } else {
+      this.giveBack(left);
+    }
+    // After an error the next one would most likely fail as well.
+    const next = this.queue.find(draft => !draft.apart) ?? this.queue[0];
+    if (next && !run.error) void this.sendQueued(next);
   }
 
   private get sentSelection() {
@@ -229,7 +239,7 @@ export class ChatWork extends Observable {
   }
 
   private begin(draft: Draft, selection: KiCadSelection | null) {
-    return this.attempt(backend.start_stream_message(draft.text, null, this.raw, draft.replaces ?? null, selection, draft.images));
+    return this.attempt(backend.start_stream_message(draft.text, null, this.raw, draft.replaces ?? null, selection, draft.images, draft.shown ?? ''));
   }
 
   /** Keep the message until the reply is finished. */
@@ -243,14 +253,16 @@ export class ChatWork extends Observable {
     this.changed();
   }
 
-  private async sendNext() {
-    const [next, ...rest] = this.queue;
-    if (!next) return;
-    this.queue = rest;
-    if (!await this.begin(next, null)) {
-      this.queue = [next, ...rest];
+  /** Send a message that waited.  It goes on waiting if that fails. */
+  async sendQueued(draft: Draft): Promise<boolean> {
+    this.dropQueued(draft);
+    const nothingSaid = !this.history.length && !this.run;
+    const sent = (!draft.apart || nothingSaid || await this.attempt(backend.new_chat_session())) && await this.begin(draft, null);
+    if (!sent) {
+      this.queue = [draft, ...this.queue];
       this.changed();
     }
+    return sent;
   }
 
   withdraw(correctionId: string) {
@@ -259,15 +271,26 @@ export class ChatWork extends Observable {
     })));
   }
 
-  /** Ask for something from another place, such as the check of the design. */
-  ask(text: string): Promise<boolean> {
-    if (this.busy) return this.attempt(backend.correct_stream(text, null, []));
-    return this.begin({ text, images: [] }, null);
+  /**
+   * Ask for something from another place, such as the check of the design.  It gets a chat of its own, once the running
+   * reply is finished; until then it is in the queue.  The chat shows *shown* in place of a long *text*.
+   */
+  ask(text: string, shown = ''): Promise<boolean> {
+    if (this.waits(text)) return Promise.resolve(true);
+    const draft: Draft = { text, shown, images: [], apart: true };
+    this.queue = [...this.queue, draft];
+    this.changed();
+    return this.busy ? Promise.resolve(true) : this.sendQueued(draft);
+  }
+
+  /** It was asked for, and waits for the end of the running reply. */
+  waits(text: string): boolean {
+    return this.queue.some(draft => draft.text === text);
   }
 
   /** Write an earlier message again; what came after it is replaced. */
   edit(message: SessionMessage) {
-    this.setDraft({ text: message.content, images: message.images ?? [], replaces: message.id });
+    this.setDraft({ text: message.meta?.asked ?? message.content, images: message.images ?? [], replaces: message.id });
   }
 
   /** Ask again for *reply*, which is replaced. */
@@ -275,7 +298,8 @@ export class ChatWork extends Observable {
     const earlier = this.history.slice(0, this.history.indexOf(reply)).reverse();
     const asked = earlier.find(message => message.role === 'user' && !message.ui_only);
     if (!asked) return Promise.resolve(false);
-    return this.begin({ text: asked.content, images: asked.images ?? [], replaces: asked.id }, null);
+    const { content, images = [], id: replaces, meta } = asked;
+    return this.begin(meta?.asked ? { text: meta.asked, shown: content, images, replaces } : { text: content, images, replaces }, null);
   }
 
   stop() {

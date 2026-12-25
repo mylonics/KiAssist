@@ -203,13 +203,16 @@ class TestSelected:
         circuit = _circuit(
             self._resistor("R1"), self._resistor("R2"), self._resistor("R3", fields={"MPN": "RC0603"}),
             Part("J1", "Conn_01x04", footprint="Connector:X"), Part("U1", "LM358"),
+            Part("D1", "green", "Device:LED", "LED_SMD:LED_0603_1608Metric"),
         )
         monkeypatch.setattr(part_api, "read_circuit", lambda path: circuit)
         both = window.describe_parts(["R2", "R1", "R9"])["part"]
         assert (both["references"], both["size"], both["search"]) == (["R2", "R1"], "0603", "10kΩ 0603")
         assert window.describe_parts(["R1", "R3"])["part"] is None
         assert window.describe_parts([])["part"] is None
-        assert [window.describe_parts([name])["part"]["search"] for name in ("R3", "J1", "U1")] == ["RC0603", "", "LM358"]
+        assert [window.describe_parts([name])["part"]["search"] for name in ("R3", "J1", "U1", "D1")] == [
+            "RC0603", "", "LM358", "LED green 0603",
+        ]
 
     def test_number_goes_into_the_fields_that_are_there(self, window, made, monkeypatch):
         circuit = _circuit(
@@ -226,6 +229,21 @@ class TestSelected:
         assert second["fields"] == {"MPN": "RC0603", "MF": "Yageo", "LCSC": "C98220"}
         assert "no part number" in window.use_part_for(["R1"], "")["error"]
         assert "no part R7" in window.use_part_for(["R7"], "RC0603")["error"]
+
+    def test_numbers_of_several_parts_are_one_change(self, window, made, monkeypatch):
+        circuit = _circuit(self._resistor("R1"), self._resistor("R2"), Part("U1", "LM358"))
+        monkeypatch.setattr(part_api, "read_circuit", lambda path: circuit)
+        resistors = {"references": ["R1", "R2"], "mpn": "RC0603", "lcsc": "C98220"}
+        assert window.use_parts([resistors, {"references": ["U1"], "mpn": "LM358DR"}])["success"]
+        [changes] = made
+        assert [(change["reference"], change["fields"]) for change in changes] == [
+            ("R1", {"MPN": "RC0603", "LCSC": "C98220"}), ("R2", {"MPN": "RC0603", "LCSC": "C98220"}), ("U1", {"MPN": "LM358DR"}),
+        ]
+        # One part that cannot be written stops all of them.
+        assert "no part number" in window.use_parts([resistors, {"references": ["U1"]}])["error"]
+        assert "no part U7" in window.use_parts([resistors, {"references": ["U7"], "mpn": "LM358DR"}])["error"]
+        assert "no part" in window.use_parts([])["error"]
+        assert len(made) == 1
 
 
 class TestPlacing:

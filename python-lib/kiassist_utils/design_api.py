@@ -37,6 +37,16 @@ logger = logging.getLogger(__name__)
 _NO_PROJECT = "Open a project with a schematic first."
 
 
+def _for_window(bom: Bom) -> Dict[str, Any]:
+    """Return a parts list with what its page needs to offer part numbers for the lines that have none."""
+    shown = bom.to_dict()
+    shown["missing_besides_numbers"] = bom.missing(numbers=False)
+    for line, entry in zip(bom.lines, shown["lines"]):
+        if line.twin:
+            entry["twin"] = {name: getattr(line.twin, name) for name in ("references", "mpn", "manufacturer", "lcsc")}
+    return shown
+
+
 class DesignCalls:
     """The calls about the design of the open project."""
 
@@ -276,7 +286,7 @@ class DesignCalls:
             bom = read_bom(path, boards, prices=prices, cancel=current_event(), progress=self._say)
             if prices and path == self._design_path():
                 self._priced_bom = bom
-            return {"bom": bom.to_dict()}
+            return {"bom": _for_window(bom)}
 
         return self._job(work)
 

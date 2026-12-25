@@ -1,24 +1,34 @@
 <script setup lang="ts">
 /** The parts to buy, with stock and price when the user asks for them. */
 import { computed, onMounted } from 'vue';
-import type { BomLine } from '../../types/backend';
+import type { BomLine, PartChoice } from '../../types/backend';
 import { useDesign } from '../../composables/useDesign';
+import { partsPage } from '../../composables/usePartsPage';
 import { useWindow } from '../../composables/useWindow';
+import { someOf } from '../../shared/partWork';
 
-const { ask } = useWindow();
+const { page } = useWindow();
 const design = useDesign();
-const { bom, boards, busy, outdated, savedAs } = design;
-onMounted(() => { if (!bom.value && !busy.value) void design.loadBom(false); });
+const { bom, boards, busy, outdated, savedAs, written } = design;
+onMounted(() => { if ((!bom.value || outdated.parts) && !busy.value) void design.loadBom(Boolean(bom.value?.cost)); });
 
 const changed = computed(() => bom.value !== null && bom.value.boards !== boards.value);
 const money = (amount: number) => amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: amount < 0.1 ? 4 : 2 });
-const names = (line: BomLine) => (line.references.length > 6
-  ? `${line.references.slice(0, 5).join(', ')} and ${line.references.length - 5} more` : line.references.join(', '));
 
-/** The user picks a suggested part; the assistant enters it as a draft. */
-function choose(line: BomLine, suggestion: { mpn: string; lcsc: string; manufacturer: string }) {
-  ask(`Enter the part ${suggestion.manufacturer} ${suggestion.mpn} (LCSC ${suggestion.lcsc}) into ${line.references.join(', ')} as a draft. `
-    + 'Use the fields that the other parts of this design use for part numbers. Change nothing else.');
+const isOpen = (line: BomLine) => !line.mpn && !line.lcsc;
+const open = computed(() => bom.value?.lines.filter(isOpen) ?? []);
+/** Parts that a line could get, the one that the design uses already first. */
+const choices = (line: BomLine) => [
+  ...(line.twin ? [{ ...line.twin, about: `as ${someOf(line.twin.references)}` }] : []),
+  ...(line.suggestions ?? []).filter(one => one.mpn !== line.twin?.mpn).map(one => ({ ...one, about: `${one.manufacturer}, ${one.stock.toLocaleString()} in stock` })),
+].map(({ mpn, manufacturer, lcsc, about }) => ({ mpn, manufacturer, lcsc, about }));
+const first = computed<PartChoice[]>(() => open.value.flatMap((line) => {
+  const [best] = choices(line);
+  return best ? [{ references: line.references, mpn: best.mpn, manufacturer: best.manufacturer, lcsc: best.lcsc }] : [];
+}));
+function find(line: BomLine) {
+  page.value = 'parts';
+  void partsPage.findFor(line.references);
 }
 </script>
 
@@ -47,9 +57,20 @@ function choose(line: BomLine, suggestion: { mpn: string; lcsc: string; manufact
             <template v-else>JLCPCB has no price for any of them.</template>
           </template>
         </p>
-        <details v-if="bom.missing.length" class="warning" :open="bom.missing.length < 4">
-          <summary>Missing for an order ({{ bom.missing.length }})</summary>
-          <ul class="lines"><li v-for="line in bom.missing" :key="line">{{ line }}</li></ul>
+        <p v-if="written" class="done" role="status">
+          <b>{{ someOf(written.references) }} {{ written.references.length > 1 ? 'have' : 'has' }} a part number now.</b>
+          <button type="button" class="link" :disabled="busy" @click="design.takeBackParts()">Undo</button>
+        </p>
+        <div v-if="open.length" class="row warning">
+          <span>{{ open.length }} of {{ bom.lines.length }} {{ bom.lines.length === 1 ? 'kind' : 'kinds' }} {{ open.length === 1 ? 'has' : 'have' }} no part number, which an order needs.</span>
+          <button
+            v-if="first.length > 1" type="button" :disabled="busy" title="Writes the part that is listed first in each row into the schematic. One Undo takes all of it back"
+            @click="design.useParts(first)"
+          >Use the first choice for {{ first.length === open.length ? 'all' : '' }} {{ first.length }}</button>
+        </div>
+        <details v-if="bom.missing_besides_numbers.length" class="warning" :open="bom.missing_besides_numbers.length < 4">
+          <summary>Also missing for an order ({{ bom.missing_besides_numbers.length }})</summary>
+          <ul class="lines"><li v-for="line in bom.missing_besides_numbers" :key="line">{{ line }}</li></ul>
         </details>
         <div class="scroll">
           <table>
@@ -61,17 +82,20 @@ function choose(line: BomLine, suggestion: { mpn: string; lcsc: string; manufact
             </thead>
             <tbody>
               <tr v-for="line in bom.lines" :key="line.references[0]">
-                <td><button type="button" class="link names" :title="line.references.join(', ')" @click="design.show(line.references)">{{ names(line) }}</button></td>
+                <td><button type="button" class="link names" :title="line.references.join(', ')" @click="design.show(line.references)">{{ someOf(line.references) }}</button></td>
                 <td>{{ line.value }}<div class="quiet">{{ line.footprint.split(':').pop() }}</div></td>
                 <td>
                   <a v-if="line.offer?.url" :href="line.offer.url" target="_blank" rel="noopener">{{ line.mpn || line.offer.mpn }}</a>
                   <template v-else>{{ line.mpn || line.lcsc || '' }}</template>
                   <div v-if="line.manufacturer" class="quiet">{{ line.manufacturer }}</div>
-                  <div v-if="line.note" class="quiet">{{ line.note }}</div>
-                  <div v-for="suggestion in line.suggestions" :key="suggestion.lcsc" class="row">
-                    <span>{{ suggestion.mpn }} <span class="quiet">{{ suggestion.manufacturer }}, {{ suggestion.stock.toLocaleString() }} in stock</span></span>
-                    <button type="button" @click="choose(line, suggestion)">Use it</button>
-                  </div>
+                  <template v-if="isOpen(line)">
+                    <div v-for="choice in choices(line)" :key="choice.mpn || choice.lcsc" class="row choice">
+                      <span>{{ choice.mpn || choice.lcsc }} <span class="quiet">{{ choice.about }}</span></span>
+                      <button type="button" :disabled="busy" @click="design.useParts([{ ...choice, references: line.references }])">Use it</button>
+                    </div>
+                    <button type="button" class="link" @click="find(line)">Find {{ choices(line).length ? 'another one' : 'a part' }}</button>
+                  </template>
+                  <div v-else-if="line.note" class="quiet">{{ line.note }}</div>
                 </td>
                 <td class="number">{{ line.needed.toLocaleString() }}</td>
                 <template v-if="bom.cost">
@@ -97,11 +121,18 @@ function choose(line: BomLine, suggestion: { mpn: string; lcsc: string; manufact
 </template>
 
 <style scoped>
-td .row {
+.choice {
   justify-content: space-between;
-  margin-top: 4px;
+  margin-bottom: 4px;
 }
-td .row button {
-  flex: none;
+.done {
+  display: flex;
+  gap: 12px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--tint);
+}
+.row.warning > span {
+  flex: 1;
 }
 </style>

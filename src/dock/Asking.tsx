@@ -1,5 +1,6 @@
 /** What the assistant asks: questions with options, a plan to agree to, and whether to go on. */
 import { useState } from 'react';
+import { planState } from '../shared/runs';
 import type { AskedQuestion, Plan, RunQuestion } from '../types/backend';
 import { useDock } from './store';
 
@@ -21,13 +22,11 @@ function Steps({ plan }: { plan: Plan }) {
 
 /** The plan as a checklist.  Folded, it shows the step that is worked on. */
 export function PlanProgress({ plan, open = false }: { plan: Plan; open?: boolean }) {
-  const done = plan.steps.filter(step => step.state === 'done' || step.state === 'skipped').length;
-  const current = plan.steps.find(step => step.state === 'doing');
   return (
     <details className="plan" open={open}>
       <summary>
         <b>{plan.title}</b>
-        <span className="quiet">{done} of {plan.steps.length}{current && `: ${current.text}`}</span>
+        <span className="quiet">{planState(plan)}</span>
       </summary>
       <Steps plan={plan} />
     </details>
