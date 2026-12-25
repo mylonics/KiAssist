@@ -320,6 +320,7 @@ export type BackendEvent =
   | { type: 'edits_allowed'; session_id: string; allowed: boolean }
   | { type: 'draft'; draft_id: string }
   | { type: 'dock_view'; view: DockView }
+  | { type: 'settings'; provider: string }
   | { type: 'kicad'; documents: KiCadDocument[]; selection: KiCadSelection | null; busy: boolean }
   | { type: 'run_started' | 'run_finished'; run: RunState }
   | { type: 'text' | 'thinking'; stream_id: string; text: string }
@@ -1194,7 +1195,8 @@ export interface BackendApi {
   remove_router: () => Promise<RouterStatus>;
   change_board_button: (wanted: boolean) => Promise<KiCadSetup>;
   open_dock: (view?: DockView) => Promise<ApiResult>;
-  open_main_window: () => Promise<ApiResult>;
+  /** With *settings*, a provider or an empty text, the window shows the settings of the assistant. */
+  open_main_window: (settings?: string) => Promise<ApiResult>;
   get_draft: (draftId: string) => Promise<ApiResult & { draft?: DraftSummary }>;
   get_draft_before: (draftId: string) => Promise<ApiResult & { pictures?: DraftPicture[] }>;
   skip_changes: (streamId: string, approvalId: string, draftId: string, skip: number[]) => Promise<ApiResult>;

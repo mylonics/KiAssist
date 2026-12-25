@@ -2,16 +2,16 @@
 /** One finding of the check: what it is, why, and what can be done. */
 import { computed, ref } from 'vue';
 import type { Finding } from '../../types/backend';
+import { useAround } from '../../composables/useAround';
 import { useChat } from '../../composables/useChat';
 import { useDesign } from '../../composables/useDesign';
 import { useObserved } from '../../composables/useObserved';
-import { useWindow } from '../../composables/useWindow';
 import { SEVERITY, fixRequest, fixShown, placeOf } from '../../shared/findings';
 
 const props = defineProps<{ finding: Finding }>();
 
 const design = useDesign();
-const { ask } = useWindow();
+const { ask } = useAround();
 const place = computed(() => placeOf(props.finding));
 const chat = useObserved(useChat());
 const waits = computed(() => chat.value.waits(fixRequest(props.finding)));
@@ -32,7 +32,7 @@ const reason = ref('');
         <button type="button" @click="dismissing = false">Cancel</button>
       </form>
     </div>
-    <span v-if="!dismissing" class="row">
+    <span v-if="!dismissing" class="row todo">
       <button v-if="place" type="button" @click="design.show(...place)">Show in KiCad</button>
       <span v-if="waits" class="quiet" role="status">Starts after the running reply</span>
       <button v-else type="button" @click="ask(fixRequest(finding), fixShown(finding))">Fix as a draft</button>
@@ -56,6 +56,9 @@ form .field {
   flex-wrap: wrap;
 }
 .what {
-  flex: 1 1 380px;
+  flex: 1 1 260px;
+}
+.todo {
+  flex-wrap: wrap;
 }
 </style>

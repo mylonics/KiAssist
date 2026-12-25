@@ -140,12 +140,15 @@ class TestInstall:
             assets[0]: {f"llama-{B}/{binary}": b"exe", f"llama-{B}/ggml-cuda.dll": b"lib"},
             assets[1]: {f"cudart/{lib}": b"runtime"},
         })
-        mgr = EngineManager(root=tmp_path / "engine")
+        heard = []
+        mgr = EngineManager(root=tmp_path / "engine", changed=lambda: heard.append(mgr.find_server_binary()))
         monkeypatch.setattr(mgr, "gpu_info", lambda refresh=False: NVIDIA_13_2)
 
         result = mgr.install_blocking("auto", poll_interval=0.05)
 
         assert result == {"success": True, "backend": "cuda"}
+        mgr._thread.join(10)
+        assert heard == [mgr.find_server_binary()] != [None]  # told once, when it can be used
         found = mgr.find_server_binary()
         assert found is not None and found[1] == "installed"
         bin_path = found[0]

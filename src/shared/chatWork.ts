@@ -147,7 +147,7 @@ export class ChatWork extends Observable {
   }
 
   /** Show why an action failed.  Returns true when it worked. */
-  protected async attempt(action: Promise<{ success: boolean; error?: string }>): Promise<boolean> {
+  async attempt(action: Promise<{ success: boolean; error?: string }>): Promise<boolean> {
     let error = '';
     try {
       const result = await action;
@@ -332,6 +332,13 @@ export class ChatWork extends Observable {
     const { run } = this;
     if (!run?.approval) return Promise.resolve(false);
     return this.attempt(backend.respond_to_approval(run.stream_id, run.approval.id, decision, reason, comments));
+  }
+
+  /** Draft the change that waits for an answer again, without some of its parts. */
+  skip(draftId: string, skip: number[]) {
+    const { run } = this;
+    if (!run?.approval) return Promise.resolve(false);
+    return this.attempt(backend.skip_changes(run.stream_id, run.approval.id, draftId, skip));
   }
 
   answerQuestion(answer: RunAnswer) {

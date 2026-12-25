@@ -229,6 +229,20 @@ class TestDownloadModel:
         assert result["success"] is True
         assert "already" in result.get("message", "").lower()
 
+    def test_tells_when_a_model_came_or_went(self, tmp_path):
+        """A window that did not start the download has to hear of it."""
+        source = tmp_path / "source.gguf"
+        source.write_bytes(b"weights")
+        heard = []
+        manager = LocalModelManager(models_dir=tmp_path / "models", changed=lambda: heard.append(
+            [model["id"] for model in manager.get_downloaded_models()]))
+        manager._resolve_download_url = lambda variant: source.as_uri()
+        assert manager.download_model("gemma4-e2b-q4_k_m")["success"]
+        manager._download_thread.join(10)
+        assert heard == [["gemma4-e2b-q4_k_m"]], manager.get_download_progress()
+        assert manager.delete_model("gemma4-e2b-q4_k_m")["success"]
+        assert heard[1:] == [[]]
+
     def test_cancel_download(self, manager):
         result = manager.cancel_download()
         assert result["success"] is True

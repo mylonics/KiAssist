@@ -1,11 +1,11 @@
 <script setup lang="ts">
 /** Where messages are written: text, pictures, what is selected in KiCad, and who answers. */
 import { computed, nextTick, onMounted, ref, watch } from 'vue';
+import { useAround } from '../../composables/useAround';
 import { useChat } from '../../composables/useChat';
 import { useKiCad } from '../../composables/useKiCad';
 import { useObserved } from '../../composables/useObserved';
 import { useProviders } from '../../composables/useProviders';
-import { useWindow } from '../../composables/useWindow';
 import { isEmpty } from '../../shared/chatWork';
 import { addImages, imageFiles } from '../../shared/images';
 import MenuButton from '../MenuButton.vue';
@@ -16,7 +16,7 @@ const emit = defineEmits<{ sent: [] }>();
 const chat = useObserved(useChat());
 const { documents } = useKiCad();
 const { providerReady } = useProviders();
-const { page, forDevelopers } = useWindow();
+const { chatShown, forDevelopers } = useAround();
 
 const HIGHEST = 200;
 const draft = computed(() => chat.value.draft);
@@ -35,12 +35,12 @@ onMounted(focus);
 /** Give the box the height of its text.  It has none to measure while another page is shown. */
 async function fit() {
   await nextTick();
-  if (!box.value || page.value !== 'chat') return;
+  if (!box.value || !chatShown.value) return;
   box.value.style.height = 'auto';
   box.value.style.height = `${Math.min(box.value.scrollHeight, HIGHEST)}px`;
 }
-watch(page, (now) => {
-  if (now !== 'chat') return;
+watch(chatShown, (now) => {
+  if (!now) return;
   void focus();
   void fit();
 });
@@ -124,13 +124,15 @@ function pick(event: Event) {
           <option value="allow">Edits without asking</option>
         </select>
       </label>
-      <span class="mode"><ModelChoice /></span>
+      <span class="mode model"><ModelChoice /></span>
       <label v-if="forDevelopers" class="option" title="Sends the message alone: without instructions, earlier messages and tools">
         <input type="checkbox" :checked="chat.raw" @change="chat.raw = ($event.target as HTMLInputElement).checked"> Raw
       </label>
       <input ref="file" type="file" accept="image/*" multiple hidden @change="pick">
       <span class="row send">
-        <button type="button" title="You can also paste one" @click="file?.click()">Add a picture</button>
+        <button type="button" class="picture-of" aria-label="Add a picture" title="Add a picture. You can also paste one" @click="file?.click()">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12v10H2zM2 11l4-4 3 3 2-2 3 3M10.5 6h.01" /></svg><span>Add a picture</span>
+        </button>
         <button v-if="chat.busy" type="button" @click="chat.stop()">Stop</button>
         <button v-if="!chat.busy || !empty" class="primary" :disabled="empty || !providerReady || !chat.connected || sending">
           {{ draft.replaces ? 'Send again' : chat.busy ? 'Add now' : 'Send' }}
@@ -143,3 +145,38 @@ function pick(event: Event) {
     </div>
   </form>
 </template>
+
+<style scoped>
+.picture-of svg {
+  display: none;
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+/* In the dock a picture says it, and the name of the model takes what is left. */
+@container pane (max-width: 559px) {
+  .picture-of {
+    padding: 3px 5px;
+    border: 0;
+  }
+  .picture-of svg {
+    display: block;
+  }
+  .picture-of span {
+    display: none;
+  }
+  .model {
+    flex: 1 1 60px;
+    min-width: 0;
+  }
+  .model :deep(select) {
+    width: 100%;
+    color: var(--muted);
+    text-overflow: ellipsis;
+  }
+}
+</style>

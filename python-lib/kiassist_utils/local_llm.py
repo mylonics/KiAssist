@@ -200,7 +200,9 @@ class LocalModelManager:
         server_port: int = _DEFAULT_SERVER_PORT,
         engine: Optional[EngineManager] = None,
         log_dir: Optional[Path] = None,
+        changed: Callable[[], None] = lambda: None,  # a model was downloaded or deleted
     ) -> None:
+        self._changed = changed
         self._models_dir = Path(models_dir) if models_dir else _default_models_dir()
         self._server_port = server_port
         self._engine = engine or EngineManager()
@@ -452,6 +454,7 @@ class LocalModelManager:
                 callback(self._download_progress)
 
             logger.info("Downloaded model %s to %s", variant["id"], local_path)
+            self._changed()
 
         except Exception as exc:
             self._download_progress.status = "error"
@@ -495,6 +498,7 @@ class LocalModelManager:
 
         try:
             local_path.unlink()
+            self._changed()
             return {"success": True}
         except Exception as exc:
             return {"success": False, "error": str(exc)}

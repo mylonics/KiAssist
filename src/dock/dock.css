@@ -6,7 +6,7 @@
 
 .dock {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr) auto auto;
+  grid-template-rows: auto minmax(0, 1fr) auto;
   grid-template-columns: minmax(0, 1fr);
   height: 100%;
 }
@@ -29,14 +29,14 @@
   font-size: 12px;
 }
 
-.note {
+.other {
   margin-top: 8px;
   padding: 6px 8px;
   border-radius: 6px;
   background: var(--tint);
 }
 
-.note span {
+.other span {
   flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
@@ -46,13 +46,12 @@
   overflow: hidden auto;
 }
 
-/* The check of the design */
-
 .check {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 10px;
   padding: 12px 10px;
+}
+
+.check > .problem {
+  margin-bottom: 10px;
 }
 
 .grow {
@@ -60,49 +59,11 @@
   min-width: 0;
 }
 
-.findings {
-  display: grid;
-  gap: 8px;
-}
-
-.finding {
-  display: grid;
-  gap: 6px;
-  padding: 9px 10px;
-  border: 1px solid var(--line);
-  border-inline-start: 3px solid var(--muted);
-  border-radius: 8px;
-  overflow-wrap: anywhere;
-}
-
-.finding.error {
-  border-inline-start-color: var(--bad);
-}
-
-.finding.warning {
-  border-inline-start-color: var(--warn);
-  padding-inline-start: 10px;
-}
-
-.evidence {
-  padding-inline-start: 16px;
-  color: var(--muted);
-  list-style: revert;
-}
-
-.kind > summary {
-  cursor: pointer;
-  overflow-wrap: anywhere;
-}
-
-.kind > .findings {
-  margin-top: 8px;
-}
-
 /* Views */
 
 .tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   margin-top: 8px;
 }
@@ -524,13 +485,9 @@
   gap: 2px 12px;
 }
 
-.facts .good::before {
+.facts .has::before {
   content: '✓ ';
   color: var(--good);
-}
-
-.facts .missing {
-  color: var(--muted);
 }
 
 .do {
