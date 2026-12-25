@@ -1090,7 +1090,8 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
       ``parts``: objects with name, lib_id, [value, footprint, fields, unit, reference, dnp].
       ``connections``: objects with pins (``"name.PIN"``, or ``"U1.5"`` for a part that is there), [net].  With net
       they get its power symbol or label; without, the pins are only wired together.
-      Places, rotations and wires are chosen for you.  x and y are the upper left corner.
+      Places, rotations and wires are chosen for you.  x and y are the upper left corner; without room there it goes
+      to the closest free place.
     * add_ready: block, [parameters, ports, near or x and y, sheet].  A usual circuit from ``block_list``, such as a
       regulator, USB-C, a crystal or a divider, with its values worked out.  ``parameters`` by name, ``ports`` are the nets
       it gets, by port: ``{"VIN": "+5V"}``.  ``about`` in the result says what was assumed.
