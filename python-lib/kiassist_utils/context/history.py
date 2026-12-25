@@ -359,7 +359,8 @@ class ConversationStore:
             if entry.get("role") == "user" and entry.get("content"):
                 sessions[sid]["question_count"] += 1
                 # The content can go on with what only the model gets, such as the selection in KiCad.
-                title = (entry.get("meta") or {}).get("display_text") or entry["content"]
+                meta = entry.get("meta") or {}
+                title = meta.get("display_text") or ", ".join(one["label"] for one in meta.get("added") or []) or entry["content"]
                 sessions[sid].setdefault("title", str(title)[:80])
         return list(sessions.values())
 

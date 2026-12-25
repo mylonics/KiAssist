@@ -1,5 +1,5 @@
 /** How the findings of a design check are shown and passed on. */
-import type { Finding } from '../types/backend';
+import type { Added, Finding } from '../types/backend';
 import { count, listed } from './partWork';
 
 export const SEVERITY = { error: 'Error', warning: 'Warning', note: 'Note' } as const;
@@ -83,14 +83,36 @@ export function placeOf(finding: Finding): [references: string[], nets: string[]
 }
 
 /** What the chat shows for `fixRequest`. */
-export const fixShown = (finding: Finding) => `Fix as a draft: ${finding.message}`;
+export const fixShown = (findings: Finding[]) => (
+  findings.length === 1 ? `Fix as a draft: ${findings[0].message}` : `Fix together, as one draft:\n${findings.map(({ message }) => `• ${message}`).join('\n')}`
+);
 
-/** Ask the assistant to solve a finding. */
-export function fixRequest(finding: Finding): string {
+const about = ({ message, evidence, fix }: Finding, start = '') => [
+  start + message, evidence.length ? `Evidence: ${evidence.join('; ')}` : '', fix ? `Suggested: ${fix}` : '',
+].filter(Boolean);
+
+/** Ask the assistant to solve findings. */
+export function fixRequest(findings: Finding[]): string {
+  const [first] = findings;
+  if (findings.length === 1) {
+    return [
+      ...about(first, 'Fix this finding of the design check as a draft: '),
+      'Read the parts it is about first. If it is right as it is, say why and change nothing.',
+    ].join('\n');
+  }
   return [
-    `Fix this finding of the design check as a draft: ${finding.message}`,
-    finding.evidence.length ? `Evidence: ${finding.evidence.join('; ')}` : '',
-    finding.fix ? `Suggested: ${finding.fix}` : '',
-    'Read the parts it is about first. If it is right as it is, say why and change nothing.',
-  ].filter(Boolean).join('\n');
+    `Fix these ${findings.length} findings of the design check, all of them in one draft for each file:`,
+    ...findings.flatMap((finding, index) => about(finding, `${index + 1}. `)),
+    'Read the parts they are about first. One cause can be behind several. If one is right as it is, say why and leave it.',
+  ].join('\n');
 }
+
+/** Findings to write a message about. */
+export const addedFindings = (findings: Finding[]): Added => ({
+  kind: 'findings', label: `${count(findings.length, 'finding')} of the check`, findings,
+  text: [
+    `The user added ${findings.length === 1 ? 'this finding' : 'these findings'} of the design check:`,
+    ...findings.flatMap((finding, index) => about(finding, `${index + 1}. `)),
+    'If they are to be fixed, read the parts they are about first, and put what belongs together into one draft. If one is right as it is, say why.',
+  ].join('\n'),
+});

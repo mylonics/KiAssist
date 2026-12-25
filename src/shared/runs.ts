@@ -62,7 +62,7 @@ function outcomeOf(step: StreamToolEntry): Outcome | null {
 
 /** A piece of a reply as it is shown: steps in a row stand together, followed by what came of them. */
 export type Piece =
-  | { type: 'text' | 'user' | 'note'; text: string }
+  | { type: 'text' | 'user' | 'note'; text: string; added?: string[] }
   | { type: 'steps'; steps: StreamToolEntry[] }
   | Outcome;
 
@@ -78,9 +78,9 @@ export function piecesOf(parts: RunPart[], steps: StreamToolEntry[]): Piece[] {
   for (const part of parts) {
     if (part.type === 'tool') {
       if (steps[part.index]) group.push(steps[part.index]);
-    } else if (part.text.trim()) {
+    } else if (part.text.trim() || part.added?.length) {
       flush();
-      pieces.push({ type: part.type, text: part.text });
+      pieces.push({ type: part.type, text: part.text, added: part.added });
     }
   }
   flush();

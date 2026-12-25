@@ -1108,11 +1108,14 @@ class TestReviewAndShow:
 
     def test_names_to_click_on(self, api, opened):
         names = opened.get_design_names()
-        assert names["references"] == ["R1", "U1"] and sorted(names["nets"]) == ["+3V3", "/SDA"]
+        assert names["parts"] == [
+            {"reference": "R1", "value": "", "sheet": "/", "pins": 2}, {"reference": "U1", "value": "", "sheet": "/", "pins": 3},
+        ]
+        assert sorted((net["name"], net["pins"]) for net in names["nets"]) == [("+3V3", 1), ("/SDA", 2)]
 
     def test_no_project_is_open(self, api):
         assert not api.start_review()["success"] and not api.show_in_kicad(["R1"])["success"]
-        assert api.get_design_names()["references"] == [] and api.get_review()["review"]["path"] == ""
+        assert api.get_design_names()["parts"] == [] and api.get_review()["review"]["path"] == ""
 
     def test_show_looks_in_the_schematic_first(self, opened, tmp_path, monkeypatch):
         from kiassist_utils.kicad.session import KiCadError

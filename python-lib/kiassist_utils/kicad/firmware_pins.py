@@ -21,7 +21,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequ
 from .circuit import Circuit, Part, Pin, reference_key
 from .session import KiCadError
 
-__all__ = ["Use", "compare_firmware", "find_uses", "firmware_check"]
+__all__ = ["Use", "compare_firmware", "find_uses", "firmware_check", "is_firmware"]
 
 _MAX_FILES, _MAX_BYTES, _SHOWN = 4_000, 2_000_000, 60
 #: Folders with code of others, or with what was built.
@@ -97,6 +97,11 @@ def _controller(circuit: Circuit, reference: str) -> Tuple[Part, Dict[str, Pin]]
 
 
 # ------------------------------------------------------------- reading files
+
+
+def is_firmware(path: Path) -> bool:
+    """Say if this can be a file that says something about pins."""
+    return _reader_for(path) is not None
 
 
 def find_uses(firmware: str | os.PathLike) -> Tuple[List[Use], List[str]]:

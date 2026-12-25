@@ -163,6 +163,12 @@ def test_a_reply_waits_for_its_tools(program, provider):
     assert program.got("tools") == [["schematic_open", "pcb_open"]]
 
 
+def test_the_name_of_a_net_is_no_command(program, provider):
+    ask(provider, [AIMessage("user", "/POWER/EN has no driver")])
+    text = str(program.got("user")[0])
+    assert "/POWER/EN has no driver" in text and ("The user wrote:" in text) == (program.id == "claude-code")
+
+
 def test_the_user_can_write_while_tools_run(program, provider):
     messages = [AIMessage("user", "tools")]
     calls = ask(provider, messages).calls

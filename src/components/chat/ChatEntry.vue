@@ -47,7 +47,7 @@ async function copy() {
 </script>
 
 <template>
-  <ChatQuestion v-if="message.role === 'user'" class="entry" :text="message.content" :selection="meta.selection" :images="message.images">
+  <ChatQuestion v-if="message.role === 'user'" class="entry" :text="message.content" :selection="meta.selection" :images="message.images" :added="meta.added?.map(({ label }) => label)">
     <span v-if="!message.ui_only" class="tools">
       <button type="button" class="link" @click="copy">{{ copied ? 'Copied' : 'Copy' }}</button>
       <button type="button" class="link" :disabled="busy" @click="chat.edit(message)">Edit</button>

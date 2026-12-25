@@ -9,6 +9,9 @@ Each skill is a folder with a `SKILL.md`: a header with `name` and
 and when to use it. Keep a skill under a page, name the tools it needs, and
 leave out what any engineer knows.
 
+The model picks a skill when a task fits its description. You can start one yourself: type `/` in
+the message box and pick it.
+
 ## Your own skills
 
 KiAssist also reads skills from two other places:

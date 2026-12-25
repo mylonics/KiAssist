@@ -28,6 +28,10 @@ provideAround({
   chatShown: computed(() => view.value === 'chat'), forDevelopers: ref(false), ask, draftBoard,
   openSettings: (provider = '') => openMainWindow(provider),
   review: () => void chat.value.review(),
+  openChat() {
+    earlier.value = false;
+    view.value = 'chat';
+  },
   showDrawn(name) {
     view.value = 'parts';
     void parts.openDrawn(name);

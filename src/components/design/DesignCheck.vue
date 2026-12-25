@@ -4,15 +4,40 @@ import { computed } from 'vue';
 import { useAround } from '../../composables/useAround';
 import { useDesign } from '../../composables/useDesign';
 import { useProviders } from '../../composables/useProviders';
-import { ROUTE_REQUEST, SEVERITY, countFindings, groupFindings, inOneLine, leftToDo, mistakesOf, placeOf, type LeftToDo } from '../../shared/findings';
+import { useChat } from '../../composables/useChat';
+import {
+  ROUTE_REQUEST, SEVERITY, addedFindings, countFindings, fixRequest, fixShown, groupFindings, inOneLine, leftToDo, mistakesOf, placeOf,
+  type LeftToDo,
+} from '../../shared/findings';
+import { count } from '../../shared/partWork';
+import type { Finding } from '../../types/backend';
 import DesignFinding from './DesignFinding.vue';
 
 const design = useDesign();
-const { review, outdated } = design;
+const { review, outdated, chosen } = design;
 const { providerReady } = useProviders();
-const { ask, draftBoard } = useAround();
+const { ask, draftBoard, openChat } = useAround();
 const groups = computed(() => groupFindings(mistakesOf(review.value?.findings ?? [])));
 const left = computed(() => leftToDo(review.value?.findings ?? []));
+
+/** What the user chose to have solved together, as far as it is still there. */
+const together = computed(() => mistakesOf(review.value?.findings ?? []).filter(finding => chosen.value.includes(finding.id)));
+const isWhole = (findings: Finding[]) => findings.every(finding => chosen.value.includes(finding.id));
+function chooseAll(findings: Finding[]) {
+  const ids = findings.map(finding => finding.id);
+  chosen.value = isWhole(findings) ? chosen.value.filter(id => !ids.includes(id)) : [...new Set([...chosen.value, ...ids])];
+}
+function fixTogether() {
+  ask(fixRequest(together.value), fixShown(together.value));
+  chosen.value = [];
+}
+/** Put them into the message box, beside those that are there. */
+function writeAbout() {
+  const now = together.value;
+  useChat().add(addedFindings(now), ({ findings = [] }) => addedFindings([...findings, ...now.filter(one => !findings.some(known => known.id === one.id))]));
+  chosen.value = [];
+  openChat();
+}
 
 const start = (work: LeftToDo) => (work.id === 'unrouted' ? ask(ROUTE_REQUEST) : draftBoard());
 </script>
@@ -49,8 +74,18 @@ const start = (work: LeftToDo) => (work.id === 'unrouted' ? ask(ROUTE_REQUEST) :
           <b>{{ SEVERITY[group.findings[0].severity] }}</b> {{ group.findings[0].message }}
           <span class="quiet">and {{ group.findings.length - 1 }} more of this kind</span>
         </summary>
+        <button v-if="group.folded" type="button" class="link all" @click="chooseAll(group.findings)">{{ isWhole(group.findings) ? 'Choose none' : 'Choose all' }}</button>
         <ul class="list"><DesignFinding v-for="finding in group.findings" :key="finding.id" :finding="finding" /></ul>
       </component>
+
+      <div v-if="together.length" class="together" role="status">
+        <b>{{ count(together.length, 'finding') }} chosen</b>
+        <span class="row">
+          <button type="button" class="primary" :disabled="!providerReady" @click="fixTogether">{{ together.length > 1 ? 'Fix together as a draft' : 'Fix as a draft' }}</button>
+          <button type="button" @click="writeAbout">Write about {{ together.length > 1 ? 'them' : 'it' }}</button>
+          <button type="button" class="link" @click="chosen = []">Choose none</button>
+        </span>
+      </div>
 
       <template v-if="left.length">
         <h3>Left to do on the board</h3>
@@ -98,3 +133,28 @@ const start = (work: LeftToDo) => (work.id === 'unrouted' ? ask(ROUTE_REQUEST) :
     </template>
   </section>
 </template>
+
+<style scoped>
+.all {
+  margin-block: 6px;
+}
+/* In sight while the user goes through the findings. */
+.together {
+  position: sticky;
+  z-index: 1;
+  bottom: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  background: var(--bg);
+  box-shadow: 0 0 0 8px var(--bg);
+}
+.together .row {
+  flex-wrap: wrap;
+}
+</style>
