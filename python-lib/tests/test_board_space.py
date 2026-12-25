@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from kiassist_utils.kicad.board_space import free_space, nearby
+from kiassist_utils.kicad.board_space import free_space, nearby, tracks_of
 from kiassist_utils.kicad.drafts import drafts
 from kiassist_utils.kicad.session import KiCadError
 from kiassist_utils.kicad.stackup import stackup_of
@@ -96,6 +96,30 @@ def test_turned_parts_are_measured_as_they_lie():
     board = _board(_part("U1", 0, 0, size=(2, 2)), _part("C1", 5, 0, angle=45, size=(4, 1)))
     # Of a bar that is turned by 45 degrees the lower left end is closest.
     assert nearby(board, "U1", 5)["parts"][0]["gap_mm"] == pytest.approx(5 - 1 - (4 + 1) / 2 / math.sqrt(2), abs=0.01)
+
+
+# ----------------------------------------------------------------- tracks
+
+
+def test_lengths_of_tracks_by_net_and_layer():
+    def track(net: str, end: str, layer: str = "F.Cu", width: float = 0.2) -> str:
+        return f'(segment (start 0 0) (end {end}) (width {width}) (layer "{layer}") (net "{net}"))'
+
+    board = _board(
+        _part("U1", 0, 0, ("/USB_P", "/USB_N", "OUT")),
+        track("/USB_P", "3 4"), track("/USB_P", "10 0", "B.Cu", 0.3), track("/USB_N", "12 0"), track("OUT", "50 0"),
+        '(arc (start 0 0) (mid 1 1) (end 2 0) (width 0.2) (layer "F.Cu") (net "/USB_N"))',
+        '(via (at 1 1) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "/USB_P"))',
+    )
+    assert [row["net"] for row in tracks_of(board)["nets"]] == ["OUT", "/USB_N", "/USB_P"]
+    pair = tracks_of(board, "/USB_*")
+    assert [(row["net"], row["length_mm"], row["vias"]) for row in pair["nets"]] == [
+        ("/USB_N", pytest.approx(12 + math.pi, abs=0.05), 0), ("/USB_P", 15, 1),
+    ]
+    assert pair["nets"][1]["layers"]["B.Cu"] == {"tracks": 1, "length_mm": 10, "widths": [0.3]} and "tracks" not in pair
+    assert len(tracks_of(board, "/USB_P")["tracks"]) == 2
+    with pytest.raises(KiCadError, match="no net '/USB_X'.*Close: /USB"):
+        tracks_of(board, "/USB_X")
 
 
 # ------------------------------------------------------------- free space

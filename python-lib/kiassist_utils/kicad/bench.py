@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from ..kicad_parser.pcb import PCBBoard
+from .boards import read_board
 from .circuit import Circuit, Part, Pin, read_circuit
 from .design import find_design
 from .findings import Finding, Report
@@ -475,7 +475,7 @@ def bench_plan(circuit: Circuit, sides: Mapping[str, str] = {}) -> BenchPlan:
 def sides_of(path: Path) -> Dict[str, str]:
     """Return the side of each part of the board at *path*, or nothing when there is no such board."""
     try:
-        board = PCBBoard.load(path)
+        board = read_board(path)
     except (OSError, ValueError):
         return {}
     return {footprint.reference: "back" if footprint.layer == "B.Cu" else "front" for footprint in board.footprints}

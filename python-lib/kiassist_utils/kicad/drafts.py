@@ -369,7 +369,7 @@ def _what_it_does_to_the_placement(draft: Draft) -> List[str]:
     if not draft.design.is_board or not any(edit.get("action") in _PLACING for edit in draft.edits):
         return []
     name = draft.design.root.name
-    before, after = (score_of(files[name].decode("utf-8")) for files in (draft.before, draft.after))
+    before, after = (score_of(files[name]) for files in (draft.before, draft.after))
     return [said] if (said := compare_placements(before, after)) else []
 
 

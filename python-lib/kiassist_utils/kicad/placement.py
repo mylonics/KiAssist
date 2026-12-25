@@ -18,7 +18,7 @@ from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Sequence, T
 
 from ..kicad_parser.models import Position
 from ..kicad_parser.pcb import PCBBoard, PCBFootprint, PCBPad
-from ..kicad_parser.sexpr import parse
+from .boards import board_of
 from .circuit import reference_key
 from .values import is_ground
 
@@ -105,12 +105,12 @@ def placement_of(path: str | os.PathLike) -> Placement:
     design = find_design(path)
     if not design.is_board:
         design = design.partner()
-    return score_of(read_current(design)[design.root.name].decode("utf-8"))
+    return score_of(read_current(design)[design.root.name])
 
 
-def score_of(text: str) -> Placement:
+def score_of(content: bytes) -> Placement:
     """Score a board given as the text of its file."""
-    return score(PCBBoard._from_tree(parse(text)))
+    return score(board_of(content))
 
 
 def score(board: PCBBoard) -> Placement:

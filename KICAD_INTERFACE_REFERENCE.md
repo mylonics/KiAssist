@@ -46,7 +46,10 @@ touch its files.
 | `board_making.py`, `enclosure.py`, `repeat_layout.py` | outline, mounting holes, zones, keep-outs; an outline for an enclosure; the same layout for copies of a sheet |
 | `board_rules.py` | net classes, minimum sizes and custom rules |
 | `placement.py` | how long the missing connections are, and where they cross |
-| `board_space.py` | what is near a part, a pin or a point, with real distances; where a part fits |
+| `board_space.py` | what is near a part, a pin or a point, with real distances; where a part fits; how long and wide the tracks of a net are |
+| `boards.py` | reads a board and keeps the last ones, so that several questions about one read it once |
+| `decoupling.py` | the closest capacitor to ground for each supply pin |
+| `check_hints.py` | what the findings of ERC and DRC mostly come from |
 | `stackup.py`, `impedance.py` | the layers with thickness and planes; the impedance of a track or pair, from the field around it |
 | `router.py`, `router_install.py` | routes a draft with KiCadRoutingTools; downloads that program |
 | `circuit.py`, `values.py`, `kinds.py` | parts, pins and nets of a design, and what they mean |
@@ -104,8 +107,8 @@ the others with `load_tools`, by group. Skills are read with `load_skill`; see
 
 | | Tools |
 |---|---|
-| Core | `schematic_open` `schematic_search` `schematic_get_symbol` `schematic_get_nets` `schematic_run_erc` `pcb_open` `pcb_get_footprint` `pcb_nearby` `pcb_free_space` `pcb_run_drc` `library_search` `design_check` `datasheet_read` `calculate` `kicad_status` `kicad_draft` `kicad_place` `kicad_undo` `kicad_show` `kicad_picture` |
-| `blocks` | `block_list` `block_draft` `block_save` |
+| Core | `schematic_open` `schematic_search` `schematic_get_symbol` `schematic_get_nets` `schematic_run_erc` `pcb_open` `pcb_get_footprint` `pcb_nearby` `pcb_free_space` `pcb_check_decoupling` `pcb_run_drc` `library_search` `design_check` `datasheet_read` `calculate` `kicad_status` `block_list` `kicad_draft` `kicad_place` `kicad_undo` `kicad_show` `kicad_picture` |
+| `blocks` | `block_save` |
 | `schematic_details` | `design_power_tree` `design_pinout` `schematic_find_pins` `schematic_lint` |
 | `board_details` | `pcb_get_layer_stackup` `pcb_list_nets` `pcb_list_footprints` `pcb_list_tracks` `pcb_list_vias` `pcb_get_rules` `pcb_score_placement` `board_fit_print` `router_install` |
 | `symbol_library` | `symbol_lib_…`: list, open, get, create, modify, add pin, bulk update, delete |
@@ -162,6 +165,15 @@ the system prompt that it began with (`context/sent.py`). When the design change
 message says in a few lines what is different from the summary in that prompt. When there is
 much to say, the chat gets a new prompt. The chat window leaves these lines out; the dry run
 shows them.
+
+### What a large design may take
+
+Answers and the summary of a project stay under a size that the model can read, also for a
+design with thousands of parts. They never end in the middle of a list. What says most comes
+first: ICs and connectors, supplies, errors and rare findings. Equal small parts share a line,
+and the rest is counted with the tool that shows it. This is in `context/design_text.py` for
+parts and nets, and in `ValidationReport.to_dict` for ERC and DRC. A new tool that lists things
+should do the same.
 
 ### Adding a tool
 

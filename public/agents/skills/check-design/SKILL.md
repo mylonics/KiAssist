@@ -1,6 +1,6 @@
 ---
 name: check-design
-description: Review a schematic or board for mistakes, work through ERC, DRC and electrical findings, or get a board ready to order. Use for "check my schematic", "is this ready to order" or "fix the ERC errors".
+description: Review a schematic or board for mistakes, with the electrical rules and the datasheets, or get a board ready to order. Use for "check my schematic", "review this" or "is this ready to order".
 ---
 
 # Check a design
@@ -9,13 +9,12 @@ description: Review a schematic or board for mistakes, work through ERC, DRC and
 2. Look at what the rules cannot see. For each IC, compare its pins and the parts around it with the datasheet (`datasheet_read`): supply voltages, enable and boot pins, values of the typical circuit. `design_power_tree` (group `schematic_details`) shows what makes each supply and what hangs on it.
    - Is the pinout of an IC right? Copy the pin table of its package from the datasheet into `part_check_pins` (group `cross_checks`). Start with parts whose symbol was drawn by hand or imported.
    - Is there firmware? `design_firmware_pins` compares its pins with the schematic. The user decides which side is wrong.
-   - On a board, is each capacitor at its pin? `pcb_nearby` with the supply pin (`"U3.7"`) lists the closest ones on its net with their distance. Look at the skill `fast-signals` for USB, Ethernet and antennas, and at `power-supplies` for heat and the loop of a switching regulator.
+   - On a board, is each capacitor at its pin? `pcb_check_decoupling` measures it for all supply pins in one call. Look at the skill `fast-signals` for USB, Ethernet and antennas, and at `power-supplies` for heat and the loop of a switching regulator.
 3. Group the findings by cause. Ten errors are often one mistake. Start with errors that would make the board fail.
 4. For each group say what is wrong, where (reference and pin), how you know it (the net, or the page of the datasheet), and what you would do. Show the place with `kicad_show` when the design is open.
 5. Ask before you fix findings the user did not ask about. Some are there on purpose. Findings the user dismissed are listed with the reason; leave them alone.
-6. Fix one cause per draft. The draft reports `fixed_issues` and `new_issues`: place it only when it fixes the cause and adds nothing new.
-7. Do not hide findings. Never add a no-connect flag or a power flag only to silence ERC; add one when the pin is really unused or the supply really comes from there.
-8. End with what is left, and what you could not check (`not_checked`).
+6. Fix one cause per draft. For a long list from ERC or DRC, read the skill `clear-findings`.
+7. End with what is left, and what you could not check (`not_checked`).
 
 ## Ready to order?
 

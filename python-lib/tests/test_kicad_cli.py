@@ -100,7 +100,8 @@ class TestReports:
             "sheets": [
                 {"path": "/", "violations": [
                     {"type": "pin_not_connected", "severity": "error", "description": "Pin not connected",
-                     "items": [{"description": "Symbol R1 Pin 1", "pos": {"x": 1, "y": 2}, "uuid": "u1"}]},
+                     "items": [{"description": "Symbol R1 Pin 1", "pos": {"x": 1, "y": 2}, "uuid": "u1"},
+                               {"description": "Label 'A'", "pos": {"x": 3, "y": 4}, "uuid": "u2"}]},
                 ]},
                 {"path": "/PSU/", "violations": [
                     {"type": "power_pin_not_driven", "severity": "warning", "description": "Not driven", "items": []},
@@ -109,7 +110,8 @@ class TestReports:
         })
         issues = validation._parse_kicad_report_json(text)
         assert [i["code"] for i in issues] == ["pin_not_connected", "power_pin_not_driven"]
-        assert "Symbol R1 Pin 1 (1, 2) [u1]" == issues[0]["location"]
+        # What has no name can only be found by its id.
+        assert issues[0]["location"] == "Symbol R1 Pin 1 (1, 2); Label 'A' (3, 4) [u2]"
         assert issues[1]["location"] == "sheet /PSU/"
 
     def test_drc_reports_unrouted_and_parity_as_well_as_violations(self):

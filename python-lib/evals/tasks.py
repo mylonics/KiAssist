@@ -1192,8 +1192,191 @@ CHANGED = Task(
 )
 
 
+# ------------------------------------------------------- larger circuits
+
+_PULL_UPS = [f"R{number}" for number in range(1, 25)]
+_SERIES = [f"R{number}" for number in range(25, 33)]
+
+
+def _many(outcome: Outcome) -> List[str]:
+    wrong = others_unchanged(outcome, *_PULL_UPS) + added_only(outcome, "R", 0) + no_new_issues(outcome)
+    for name in _PULL_UPS:
+        old, new = outcome.before.circuit.parts[name], outcome.after.circuit.parts.get(name)
+        if new is None or new.nets() != old.nets():
+            wrong.append(f"{name} is not connected as it was.")
+        elif not math.isclose(value(new), 4700) or "R_0402" not in new.footprint:
+            wrong.append(f"{name} is {new.value} in {new.footprint}.")
+    return wrong
+
+
+def _pull_ups_with(names: Sequence[str]) -> Solution:
+    return Solution((sch(*(_edit(name, value="4k7", footprint="Resistor_SMD:R_0402_1005Metric") for name in names)),))
+
+
+MANY = Task(
+    name="many_parts",
+    prompt="Please change all resistors with 10 kΩ to 4.7 kΩ, in the size 0402.",
+    start=(_circuit(
+        [*(_r(name, "10k") for name in _PULL_UPS), *(_r(name, "100") for name in _SERIES), *(_header(f"J{n}", 8) for n in range(1, 6))],
+        {
+            "+3V3": " ".join(["J5.1", *(f"{name}.1" for name in _PULL_UPS)]),
+            "GND": "J5.2",
+            **{f"IO{n}": f"R{n}.2 J{(n - 1) // 8 + 1}.{(n - 1) % 8 + 1}{f' R{n + 24}.1' if n <= 8 else ''}" for n in range(1, 25)},
+            **{f"OUT{n}": f"R{n + 24}.2 J4.{n}" for n in range(1, 9)},
+        },
+    ), sch({"action": "add_no_connect", "pins": [f"J5.{n}" for n in range(3, 9)]})),
+    score=_many,
+    good=_pull_ups_with(_PULL_UPS),
+    bad=(_pull_ups_with(_PULL_UPS[:-1]), _pull_ups_with(_PULL_UPS + _SERIES[:1])),
+)
+
+
+def _one_error(outcome: Outcome) -> List[str]:
+    return nothing_changed(outcome) + says(outcome, {
+        "the part": r"\bU1\b", "that two outputs are joined": r"\boutputs?\b", "which pins": r"\b1\b.*\b7\b|\b7\b.*\b1\b",
+    })
+
+
+ONE_ERROR = Task(
+    name="one_error_among_many",
+    prompt=(
+        "Please run the ERC. I have not connected the resistors yet, so ignore those. Is anything else wrong? "
+        "Don't change anything."
+    ),
+    start=(_circuit(
+        [_part("U1", "Amplifier_Operational:LM358", "", _SO8), _header("J1", 5)],
+        {"+5V": "J1.1 U1.8", "GND": "J1.2 U1.4", "A": "J1.3 U1.3", "B": "J1.4 U1.5", "OUT": "J1.5 U1.1 U1.7 U1.2 U1.6"},
+    ), sch(*(
+        {"action": "add_symbol", **_r(f"R{n + 1}", "10k"), "x": 25.4 + 12.7 * (n % 15), "y": 139.7 + 12.7 * (n // 15)}
+        for n in range(60)
+    ))),
+    score=_one_error,
+    good=Solution(reply="Apart from the 120 open pins of the resistors: both outputs of U1, pins 1 and 7, are on the net OUT."),
+    bad=(
+        Solution(reply="No, all 120 errors are open pins of the resistors."),
+        Solution((sch({"action": "disconnect", "pins": ["U1.7"]}),), "The outputs 1 and 7 of U1 were joined. I corrected that."),
+    ),
+)
+
+_SENSORS = [f"U{number}" for number in range(1, 9)]
+#: Where the capacitor of each sensor is, from its supply pin.  That of U6 is on the other supply.
+_FAR = {"U3": (9, 2), "U5": (-7, -8), "U8": (12, 0)}
+
+
+def _supply_pins(outcome: Outcome) -> List[str]:
+    return nothing_changed(outcome) + last_parts(outcome, *_FAR, "U6")
+
+
+def _places() -> List[Change]:
+    moves = [_move("J1", 60, 60)]
+    for number, name in enumerate(_SENSORS):
+        x, y = 90 + 30 * (number % 4), 70 + 40 * (number // 4)
+        dx, dy = _FAR.get(name, (0.5, -2))
+        # Pin 8 is 2.475 mm to the right of the middle and 1.905 mm above it.
+        moves += [_move(name, x, y), _move(f"C{number + 1}", round(x + 2.475 + dx, 3), round(y - 1.905 + dy, 3), 90)]
+    return moves
+
+
+FAR_CAPACITORS = Task(
+    name="far_capacitors",
+    prompt=(
+        "Which of the sensors on the board have no bypass capacitor within 3 mm of their supply pin, measured to its pad on "
+        "the same net? End with a line that only has the references of those sensors."
+    ),
+    start=(
+        _circuit(
+            [*(_part(name, "Sensor_Temperature:LM75B", "", _SO8) for name in _SENSORS), _header("J1", 5),
+             *(_c(f"C{n}", "100nF") for n in range(1, 9))],
+            {
+                "+3V3": " ".join(["J1.1", *(f"{name}.8" for name in _SENSORS), *(f"C{n}.1" for n in range(1, 9) if n != 6)]),
+                "+5V": "J1.5 C6.1",
+                "GND": " ".join(["J1.2", *(f"{name}.{pin}" for name in _SENSORS for pin in (4, 5, 6, 7)), *(f"C{n}.2" for n in range(1, 9))]),
+                "SDA": " ".join(["J1.3", *(f"{name}.1" for name in _SENSORS)]),
+                "SCL": " ".join(["J1.4", *(f"{name}.2" for name in _SENSORS)]),
+            },
+        ),
+        sch({"action": "add_no_connect", "pins": [f"{name}.3" for name in _SENSORS]}), _UPDATE, pcb(*_places()),
+    ),
+    score=_supply_pins,
+    good=Solution(reply="C3, C5 and C8 are too far away, and C6 beside U6 is on +5V.\n\nU3, U5, U6, U8"),
+    bad=(
+        Solution(reply="C3, C5 and C8 are too far away.\n\nU3, U5, U8"),
+        Solution(reply="Every sensor has its own capacitor.\n\nnone"),
+    ),
+)
+
+
+def _from_nothing(outcome: Outcome) -> List[str]:
+    circuit = outcome.after.circuit
+
+    def one(what: str) -> Any:
+        return next((part for part in circuit.parts.values() if what in f"{part.lib_id} {part.value}"), None)
+
+    chip, regulator = one("ATtiny85"), one("AP2112K")
+    if chip is None or regulator is None:
+        return [f"There is no {'ATtiny85' if chip is None else 'AP2112K'}."]
+    supply, ground, port = (chip.pin(number).net for number in ("8", "4", "3"))
+    source, enable = regulator.pin("VIN").net, regulator.pin("EN").net
+    wrong = no_new_issues(outcome)
+    if regulator.pin("VOUT").net != supply or regulator.pin("GND").net != ground:
+        wrong.append("The regulator does not supply the microcontroller.")
+    if enable not in (source, supply) and not resistance_between(circuit, enable, source):
+        wrong.append(f"EN of the regulator is on {enable or 'nothing'}.")
+    headers = [set(part.nets()) for part in circuit.parts.values() if part.prefix == "J"]
+    if not any(nets == {source, ground} for nets in headers):
+        wrong.append("No header brings the 5 V in.")
+    if not any(nets == {chip.pin(number).net for number in "145678"} for nets in headers):
+        wrong.append("No header has all lines for programming.")
+    for net, what in ((source, "input"), (supply, "output")):
+        if not any(far == ground for _, far in circuit.between(net, "C")):
+            wrong.append(f"There is no capacitor at the {what} of the regulator.")
+
+    def resistor(net: str, end: str) -> bool:
+        return 50 <= resistance_between(circuit, net, end) <= 5000
+
+    leds = [(part.pin("A").net, part.pin("K").net) for part in circuit.parts.values() if "LED" in part.lib_id]
+    if not any(
+        anode == high and resistor(cathode, low) or cathode == low and resistor(anode, high)
+        for anode, cathode in leds for high, low in ((port, ground), (supply, port))
+    ):
+        wrong.append("No LED with a resistor is on PB4, the right way round.")
+    return wrong
+
+
+_AP2112 = "Regulator_Linear:AP2112K-3.3"
+_SOT23_5 = "Package_TO_SOT_SMD:SOT-23-5"
+_PARTS = [
+    _part("U1", "MCU_Microchip_ATtiny:ATtiny85-20S", "", _SO8), _part("U2", _AP2112, "", _SOT23_5),
+    _c("C1", "1uF"), _c("C2", "1uF"), _c("C3", "100nF"), _r("R1", "10k"), _r("R2", "470"),
+    _part("D1", "Device:LED", "green", "LED_SMD:LED_0603_1608Metric"), _header("J1", 2), _header("J2", 6),
+]
+_NETS = {
+    "+5V": "J1.1 U2.1 U2.3 C1.1", "GND": "J1.2 U2.2 C1.2 C2.2 C3.2 U1.4 J2.6 D1.1", "+3V3": "U2.5 C2.1 C3.1 U1.8 R1.1 J2.2",
+    "RESET": "R1.2 U1.1 J2.5", "MOSI": "U1.5 J2.4", "MISO": "U1.6 J2.1", "SCK": "U1.7 J2.3", "-1": "U1.3 R2.1", "-2": "R2.2 D1.2",
+}
+_OPEN = sch({"action": "add_no_connect", "pins": ["U1.2"]})
+
+FROM_NOTHING = Task(
+    name="from_nothing",
+    prompt=(
+        "Please draw this circuit: an ATtiny85-20S at 3.3 V. The supply comes in as 5 V at a 2-pin header and goes through an "
+        "AP2112K-3.3, which is always on. A green LED is on PB4, and a 6-pin header has everything for programming it."
+    ),
+    start=(),
+    score=_from_nothing,
+    good=Solution((_circuit(_PARTS, _NETS), _OPEN)),
+    bad=(
+        # The LED the wrong way round, and the enable pin left open.
+        Solution((_circuit(_PARTS, {**_NETS, "GND": _NETS["GND"].replace("D1.1", "D1.2"), "-2": "R2.2 D1.1"}), _OPEN)),
+        Solution((_circuit(_PARTS, {**_NETS, "+5V": "J1.1 U2.1 C1.1"}), _OPEN)),
+        Solution(reply="Which package should the LED have?"),
+    ),
+)
+
+
 TASKS: Tuple[Task, ...] = (
     BYPASS, DIVIDER, I2C, SMALLER, REGULATOR, FAN, REMOVE, SWAP, SERIES, INSERT, RENAME, EXCHANGE,
     OTHER_PIN, OWN_SHEET, SHEET_BYPASS, ACROSS, UPDATE, CLOSE, NEAR, BOARD_BYPASS, WIDER, USB,
     DATASHEET, NO_DATASHEET, WHO, WHY, DIODE, WHICH, IMPOSSIBLE, ALREADY, ORDERS, CHANGED,
+    MANY, ONE_ERROR, FAR_CAPACITORS, FROM_NOTHING,
 )

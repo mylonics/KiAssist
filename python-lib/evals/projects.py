@@ -266,7 +266,7 @@ class Starts:
         """Return the project that *steps* make.  Work on a copy of it."""
         key = tuple(map(id, steps))
         if key not in self._made:
-            if len(steps) == 1:
+            if len(steps) < 2:  # none for an empty project
                 self._made[key] = make_project(self.new_folder(), steps)
             else:
                 self._made[key] = self.copy(self.project(steps[:-1]))

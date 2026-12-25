@@ -42,10 +42,12 @@ from .exceptions import PathValidationError
 from .kicad import editor as kicad_editor
 from .kicad.bench import plan_of
 from .kicad.board_rules import rules_of
-from .kicad.board_space import free_space, nearby
+from .kicad.board_space import free_space, nearby, tracks_of
+from .kicad.boards import read_board
 from .kicad.bom import read_bom
 from .kicad.calculator import calculate as run_calculation
 from .kicad.circuit import Circuit, Part, look_at, read_circuit, rough_circuit, sheets_of
+from .kicad.decoupling import circuit_of_board, supply_pin_capacitors
 from .kicad.design import Design, current_board, current_file, find_design
 from .kicad.drafts import drafts
 from .kicad.fabrication import PackageOptions, make_package
@@ -63,6 +65,7 @@ from .kicad.power_tree import pinout, power_tree
 from .kicad.requirements_check import Requirement, Requirements, check_requirements
 from .kicad.router_install import install_router
 from .kicad.rules import check_circuit
+from .kicad.schematic_edits import EditError
 from .kicad.session import KiCadError, running_editors
 from .kicad.simulation import simulate
 from .kicad.stackup import stackup_of
@@ -72,6 +75,7 @@ from .kicad_parser.library import LibraryDiscovery
 from .kicad_parser.models import Position
 from .kicad_parser.pcb import PCBBoard, PCBFootprint
 from .kicad_parser.symbol_lib import NEW_LIBRARY_FORMAT, Pin, SymbolDef, SymbolLibrary
+from .context.design_text import board_nets, board_parts
 from .context.memory import ProjectMemory
 from .tool_policy import annotations
 from .web_search import WebSearchError
@@ -1087,7 +1091,10 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
       ``connections``: objects with pins (``"name.PIN"``, or ``"U1.5"`` for a part that is there), [net].  With net
       they get its power symbol or label; without, the pins are only wired together.
       Places, rotations and wires are chosen for you.  x and y are the upper left corner.
-    * edit_symbol: reference, [value, footprint, fields, dnp, new_reference]
+    * add_ready: block, [parameters, ports, near or x and y, sheet].  A usual circuit from ``block_list``, such as a
+      regulator, USB-C, a crystal or a divider, with its values worked out.  ``parameters`` by name, ``ports`` are the nets
+      it gets, by port: ``{"VIN": "+5V"}``.  ``about`` in the result says what was assumed.
+    * edit_symbol: reference, or references for the same change to many parts, [value, footprint, fields, dnp, new_reference]
     * replace_symbol: reference, lib_id, [value, footprint, fields, pins].  Another part in its place, with the same
       reference and connections.  Pins are matched by name; ``pins`` says it where that is not clear: ``{"old": "new"}``.
     * move_symbol: reference, [x, y, rotation, mirror, unit].  Its connections stay.
@@ -1163,24 +1170,33 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
         changes: The changes, made in this order.
         nets:    The nets whose connections you mean to change, for example ``["+3V3", "GND"]``, or ``[]`` for none.
                  The draft fails when it would join or leave any other net, so always give it for a schematic.
+                 Those of ``add_ready`` are known.
     """
     if err := _validate_path(path, allowed_extensions=_DESIGN):
         return _err(err)
     try:
-        return _ok(drafts.make(path, changes, nets).to_dict())
+        ready = blocks.with_ready(changes, find_design(path).folder)
+        # Without nets the draft may touch any, but when there is nothing but ready circuits they are all known.
+        if ready.nets and (nets is not None or all(change["action"] == blocks.READY for change in changes)):
+            nets = [*([nets] if isinstance(nets, str) else nets or ()), *ready.nets]
+        try:
+            return _ok(drafts.make(path, ready.changes, nets, ready.about).to_dict())
+        except EditError as exc:
+            # A ready circuit can be several changes.  The numbers are those of the changes that were given.
+            return _err(re.sub(r"^Change (\d+)", lambda found: f"Change {ready.numbers[int(found[1]) - 1]}", str(exc)))
     except KiCadError as exc:
         return _err(str(exc))
 
 
 @_tool
 def block_list(name: str = "", project_path: str = "", whole: bool = False) -> Dict[str, Any]:
-    """List circuits that are ready to be drafted, with their values worked out: regulators, USB-C, crystal and more.
+    """List circuits that ``kicad_draft`` can draw with ``add_ready``, with their values worked out.
 
-    Look here before you draw a usual circuit part by part.  With a name, it
-    returns the parameters and ports of that block.
+    Regulators, USB-C, crystal, decoupling, dividers, filters, pull-ups, LED, reset, ESD and reverse polarity
+    protection, and those the user kept.  Look here before you draw such a circuit part by part.
 
     Args:
-        name:         A block from the list.
+        name:         Only this block, with the limits and choices of its parameters.
         project_path: Absolute path of the project, for blocks of its own.
         whole:        Return the block as it is written, as an example for ``block_save``.
     """
@@ -1190,39 +1206,7 @@ def block_list(name: str = "", project_path: str = "", whole: bool = False) -> D
     try:
         if name:
             return _ok(blocks.written(name, folder) if whole else blocks.get(name, folder).to_dict())
-        return _ok([
-            {"name": block.name, "title": block.title, "description": block.description, "origin": block.origin}
-            for block in blocks.list_blocks(folder)
-        ])
-    except KiCadError as exc:
-        return _err(str(exc))
-
-
-@_tool
-def block_draft(
-    path: str, name: str, parameters: Optional[Dict[str, Any]] = None, ports: Optional[Dict[str, str]] = None,
-    near: str = "", sheet: str = "",
-) -> Dict[str, Any]:
-    """Draft a ready circuit from ``block_list``.  The answer is that of ``kicad_draft``, and it is placed the same way.
-
-    ``about`` says which values were assumed or calculated.  Tell the user
-    about those that matter, and give parameters for what you know.
-
-    Args:
-        path:       Absolute path of the project, the schematic or one of its sheets.
-        name:       The block.
-        parameters: Values by name, for example ``{"vout": "3.3V", "current": "150mA"}``.
-        ports:      Nets of the design by port, for example ``{"VIN": "+5V"}``.
-        near:       Reference of a part to put it next to.  Without, it goes where there is room.
-        sheet:      The sheet, when the schematic has several.
-    """
-    if err := _validate_path(path, allowed_extensions=_DESIGN):
-        return _err(err)
-    try:
-        changes, about = blocks.expand(
-            name, parameters, ports, near=near, sheet=sheet or None, project_dir=find_design(path).folder,
-        )
-        return _ok(drafts.make(path, changes, blocks.nets_of(changes), about).to_dict())
+        return _ok([block.summary() for block in blocks.list_blocks(folder)])
     except KiCadError as exc:
         return _err(str(exc))
 
@@ -1415,38 +1399,42 @@ def schematic_lint(path: str) -> Dict[str, Any]:
 
 
 @_tool
-def schematic_run_erc(path: str) -> Dict[str, Any]:
+def schematic_run_erc(path: str, only: str = "") -> Dict[str, Any]:
     """Run KiCad's electrical rules check on a schematic with all its sheets.
 
-    ``available`` is false when KiCad is not installed.
+    The findings come by kind, each with what it mostly comes from.  Of a kind
+    with many, some are shown.  ``available`` is false when KiCad is not installed.
 
     Args:
         path: Absolute path of the project, its folder, the schematic or any of its sheets.
+        only: Show all findings of one kind, such as ``pin_to_pin``, or about one part, such as ``U3``.
     """
     from .validation import run_sch_erc
 
     try:
-        return _ok(run_sch_erc(current_file(_file_of(path, ".kicad_sch"))).to_dict())
+        return _ok(run_sch_erc(current_file(_file_of(path, ".kicad_sch"))).to_dict(only))
     except Exception as exc:  # noqa: BLE001
         return _err(f"schematic_run_erc failed: {exc}")
 
 
 @_tool
-def pcb_run_drc(path: str) -> Dict[str, Any]:
+def pcb_run_drc(path: str, only: str = "") -> Dict[str, Any]:
     """Run KiCad's DRC on a board and compare it with its schematic.
 
     Reports rule violations, connections still to be routed, and where the
     board differs from the schematic next to it: missing or extra parts, wrong
-    footprints, nets that do not agree.  ``available`` is false when KiCad is
-    not installed.
+    footprints, nets that do not agree.  The findings come by kind, each with
+    what it mostly comes from.  Of a kind with many, some are shown.
+    ``available`` is false when KiCad is not installed.
 
     Args:
         path: Absolute path of the board, its project or the project folder.
+        only: Show all findings of one kind, such as ``clearance``, or about one part, such as ``U3``.
     """
     from .validation import run_pcb_drc
 
     try:
-        return _ok(run_pcb_drc(current_board(_file_of(path, ".kicad_pcb"))).to_dict())
+        return _ok(run_pcb_drc(current_board(_file_of(path, ".kicad_pcb"))).to_dict(only))
     except Exception as exc:  # noqa: BLE001
         return _err(f"pcb_run_drc failed: {exc}")
 
@@ -1459,7 +1447,7 @@ def pcb_run_drc(path: str) -> Dict[str, Any]:
 def _load_board(path: str) -> PCBBoard | Dict[str, Any]:
     """Return the board at *path*, or the error to answer with."""
     try:
-        return PCBBoard.load(current_file(_file_of(path, ".kicad_pcb")))
+        return read_board(current_file(_file_of(path, ".kicad_pcb")))
     except KiCadError as exc:
         return _err(str(exc))
     except Exception as exc:  # noqa: BLE001
@@ -1481,20 +1469,30 @@ def _sized_footprint(footprint: PCBFootprint) -> Dict[str, Any]:
     return {**_footprint_dict(footprint), "size": {"width": width, "height": height}}
 
 
+#: Together less than what the model gets of one answer.
+_BOARD_PARTS_CHARS = 8_500
+_BOARD_NETS_CHARS = 4_000
+
+
 @_tool
 def pcb_open(path: str) -> Dict[str, Any]:
-    """Read a board and return a summary with its nets and parts.
+    """Read a board and return a summary with its size, nets, and where its parts are.
 
     Args:
         path: Path to a ``.kicad_pcb`` file.
 
     Returns:
-        Dict with ``version``, ``net_count``, ``footprint_count``, ``track_count``, ``via_count``,
-        ``layers`` (copper), ``nets`` and ``footprints``.
+        Dict with ``version``, ``net_count``, ``footprint_count``, ``track_count``, ``via_count``, ``layers`` (copper),
+        ``outline`` (the box around it), ``nets`` and ``footprints``, in mm.  On a large board these are the supplies
+        and the ICs and connectors; ``not_shown`` counts the rest.
     """
     board = _load_board(path)
     if isinstance(board, dict):
         return board
+    circuit = circuit_of_board(board)
+    footprints, other_parts = board_parts(board, circuit, _BOARD_PARTS_CHARS)
+    nets, other_nets = board_nets(board, circuit, _BOARD_NETS_CHARS)
+    xs, ys = [point.x for point in board.edge], [point.y for point in board.edge]
     return _ok({
         "path": str(path),
         "version": board.version,
@@ -1503,8 +1501,13 @@ def pcb_open(path: str) -> Dict[str, Any]:
         "track_count": len(board.tracks),
         "via_count": len(board.vias),
         "layers": board.layers,
-        "nets": board.nets,
-        "footprints": [_footprint_dict(footprint) for footprint in board.footprints],
+        **({"outline": {
+            "x": round(min(xs), 2), "y": round(min(ys), 2), "width": round(max(xs) - min(xs), 2),
+            "height": round(max(ys) - min(ys), 2),
+        }} if xs else {}),
+        **({"not_shown": left} if (left := [text for text in (other_parts, other_nets) if text]) else {}),
+        "nets": nets,
+        "footprints": footprints,
     })
 
 
@@ -1582,7 +1585,7 @@ def pcb_get_footprint(path: str, reference: str) -> Dict[str, Any]:
 def pcb_nearby(path: str, place: str, radius: float = 5.0) -> Dict[str, Any]:
     """Find what is close to a part, a pin or a point on a board, with real distances.
 
-    Use it instead of working out distances from positions, for example to see which capacitors serve a supply pin.
+    Use it instead of working out distances from positions.
 
     Args:
         path:   Path to a ``.kicad_pcb`` file.
@@ -1599,6 +1602,29 @@ def pcb_nearby(path: str, place: str, radius: float = 5.0) -> Dict[str, Any]:
         return board
     try:
         return _ok(nearby(board, place, radius))
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def pcb_check_decoupling(path: str, references: Optional[List[str]] = None, limit_mm: float = 3.0) -> Dict[str, Any]:
+    """Say for every supply pin of the ICs on a board which capacitor to ground is the closest, and how far it is.
+
+    One call checks the whole board.  Use it instead of asking ``pcb_nearby`` for one pin after the other.
+
+    Args:
+        path:       Path to a ``.kicad_pcb`` file.
+        references: Only these parts, with all of their pins.  Without, all ICs.
+        limit_mm:   What counts as close, from pad to pad.
+
+    Returns:
+        ``too_far``, the worst first, ``no_capacitor_to_ground`` with nets that have none, and ``close``.
+    """
+    board = _load_board(path)
+    if isinstance(board, dict):
+        return board
+    try:
+        return _ok(supply_pin_capacitors(board, references or (), limit_mm))
     except KiCadError as exc:
         return _err(str(exc))
 
@@ -1637,26 +1663,23 @@ def pcb_free_space(
 
 @_tool
 def pcb_list_tracks(path: str, net: str = "") -> Dict[str, Any]:
-    """List the tracks of a board, or those of one net.
+    """Say how long and how wide the tracks of the nets of a board are on each layer, and list those of one net.
 
     Args:
         path: Path to a ``.kicad_pcb`` file.
-        net:  Name of a net.
+        net:  Name of a net, or a pattern such as ``"/USB_*"`` to compare several.
 
     Returns:
-        List of dicts with ``start``, ``end``, ``layer``, ``width``, ``net`` and ``id``.
+        ``nets``, the longest first: ``length_mm`` of all tracks together, ``vias``, and by layer the number of tracks,
+        their length and widths in mm.  For a single net also ``tracks`` with start, end, layer, width and ``id``.
     """
     board = _load_board(path)
     if isinstance(board, dict):
         return board
-    return _ok([
-        {
-            "start": {"x": track.start.x, "y": track.start.y},
-            "end": {"x": track.end.x, "y": track.end.y},
-            "layer": track.layer, "width": track.width, "net": track.net, "id": track.uuid,
-        }
-        for track in board.tracks if not net or track.net == net
-    ])
+    try:
+        return _ok(tracks_of(board, net))
+    except KiCadError as exc:
+        return _err(str(exc))
 
 
 @_tool
@@ -2048,6 +2071,34 @@ def part_draw(
     })
 
 
+#: How many of the best matches show their pins, and in how many characters.  An exact match may take more.
+_WITH_PINS = 3
+_PINS_CHARS, _EXACT_PINS_CHARS = 1_500, 6_000
+
+
+def _show_pins(parts: List[Dict[str, Any]], discovery: LibraryDiscovery, query: str) -> None:
+    """Add the pins to the best *parts*, so that a draft does not have to guess them."""
+    libraries: Dict[str, Optional[SymbolLibrary]] = {}
+    for part in parts[:_WITH_PINS]:
+        library, _, name = part["lib_id"].partition(":")
+        if library not in libraries:
+            path = discovery.resolve_symbol_library(library)
+            try:
+                libraries[library] = SymbolLibrary.load(path) if path else None
+            except (OSError, ValueError) as exc:
+                logger.debug("The pins of %s could not be read: %s", part["lib_id"], exc)
+                libraries[library] = None
+        symbol = libraries[library] and libraries[library].drawn(name)
+        if not symbol or not (text := symbol.pin_text()):
+            continue
+        exact = len(parts) == 1 or query in (name.lower(), part["lib_id"].lower())
+        if len(text) > (_EXACT_PINS_CHARS if exact else _PINS_CHARS):
+            text = f"{len(symbol.pins())} pins. " + (
+                "schematic_get_symbol lists them once it is placed." if exact else "Search for its whole name to see them."
+            )
+        part["pins"] = text
+
+
 @_tool
 def library_search(
     query: str = "",
@@ -2074,8 +2125,8 @@ def library_search(
 
     Returns:
         ``found`` lists the parts (``lib_id``, and for symbols the description
-        and default footprint).  ``libraries`` lists libraries whose own name
-        or description matches.
+        and default footprint).  The best symbols come with their ``pins``.
+        ``libraries`` lists libraries whose own name or description matches.
     """
     if not isinstance(query, str) or not isinstance(library, str):
         return _err("query and library must be strings.")
@@ -2118,6 +2169,8 @@ def library_search(
         {"library": entry.nickname, "description": entry.description}
         for entry in entries if needle in f"{entry.nickname} {entry.description or ''}".lower()
     ]
+    if needle and kind == "symbol":
+        _show_pins(parts, discovery, needle)
     # Next to the parts themselves, a few libraries are enough.
     return _ok({"found": parts, "libraries": libraries[:5] if parts else libraries})
 

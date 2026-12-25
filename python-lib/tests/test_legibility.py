@@ -64,6 +64,12 @@ class TestAddBlock:
         }
         assert draft.sentences == ["Add U1, C1 (10uF), C2 (22uF), connected as a block"]
 
+    def test_a_block_that_is_cut_in_two_can_have_loose_parts(self, empty):
+        loose = [part(f"r{n}", "Device:R", "10k") for n in range(60)]
+        with opened(drafts.make(str(empty), [block([*LDO["parts"], *loose], *LDO["connections"])])) as schematic:
+            assert len([symbol for symbol in schematic.get_symbols() if symbol.reference.startswith("R")]) == 60
+            assert pin_nets(schematic)["C2", "1"] == "+3V3"
+
     def test_several_blocks_find_their_own_place(self, empty):
         with opened(drafts.make(str(empty), [LDO, AMPLIFIER, CONTROLLER])) as schematic:
             assert not check_legibility(schematic)

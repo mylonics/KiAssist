@@ -1,4 +1,4 @@
-"""What is near a place on a board, and where there is room for a part.
+"""What is near a place on a board, where there is room for a part, and how long the tracks of a net are.
 
 A list of positions does not say this: a part reaches from the point where it is
 counted from to all sides, connectors far to one of them.  Here every part counts
@@ -8,25 +8,29 @@ points down.
 
 from __future__ import annotations
 
+import difflib
 import math
 import os
 import re
+from collections import Counter
+from fnmatch import fnmatchcase
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 from ..kicad_parser.library import LibraryDiscovery
-from ..kicad_parser.pcb import PCBBoard, PCBFootprint, PCBPad, Path2D, read_footprint
+from ..kicad_parser.pcb import PCBBoard, PCBFootprint, PCBPad, PCBTrack, Path2D, read_footprint
 from ..kicad_parser.sexpr import parse
 from .circuit import reference_key
 from .session import KiCadError
 from .values import is_ground
 
-__all__ = ["free_space", "nearby"]
+__all__ = ["free_space", "nearby", "tracks_of"]
 
 Point = Tuple[float, float]
 _Line = Tuple[Point, Point]
 
 _SIDES = {"F": "front", "B": "back"}
 _SHOWN = 40
+_SHOWN_TRACKS = 80
 _ON_THE_NET = 8
 #: This much stays free between a part and the edge of the board.
 _EDGE_MM = 0.5
@@ -51,7 +55,8 @@ def _around(paths: Iterable[Path2D]) -> Tuple[float, float, float, float]:
 
 def _inside(point: Point, lines: Sequence[_Line]) -> bool:
     x, y = point
-    return sum(
+    # A single line, such as a track, has no inside.
+    return len(lines) > 1 and sum(
         (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1) for (x1, y1), (x2, y2) in lines
     ) % 2 == 1
 
@@ -182,6 +187,55 @@ def nearby(board: PCBBoard, place: str, radius: float = 5.0) -> Dict[str, Any]:
     return answer
 
 
+def tracks_of(board: PCBBoard, net: str = "") -> Dict[str, Any]:
+    """Return how long and wide the tracks of each net are, the longest first, and the pieces when it is only one.
+
+    Args:
+        net: A name, or a pattern such as ``/USB_*``.  Empty for all.
+    """
+    names = [name for name in board.nets if not net or name == net or fnmatchcase(name, net)]
+    if not names:
+        close = difflib.get_close_matches(net, board.nets, n=5, cutoff=0.4)
+        raise KiCadError(f"There is no net {net!r} on the board." + (f" Close: {', '.join(close)}." if close else ""))
+    tracks: Dict[str, List[PCBTrack]] = {name: [] for name in names}
+    vias = Counter(via.net for via in board.vias)
+    for track in board.tracks:
+        if track.net in tracks:
+            tracks[track.net].append(track)
+
+    def summary(name: str) -> Dict[str, Any]:
+        layers: Dict[str, List[PCBTrack]] = {}
+        for track in tracks[name]:
+            layers.setdefault(track.layer, []).append(track)
+        return {
+            "net": name, "length_mm": _mm(sum(track.length for track in tracks[name])), "vias": vias[name],
+            "layers": {
+                layer: {
+                    "tracks": len(some), "length_mm": _mm(sum(track.length for track in some)),
+                    "widths": sorted({track.width for track in some}),
+                }
+                for layer, some in layers.items()
+            },
+        }
+
+    rows = sorted((summary(name) for name in names if tracks[name] or vias[name]), key=lambda row: -row["length_mm"])
+    answer: Dict[str, Any] = {"nets": rows[:_SHOWN]}
+    if len(rows) > _SHOWN:
+        answer["not_shown"] = f"{len(rows) - _SHOWN} more nets. Give a name or a pattern such as /USB_*."
+    if len(names) == 1:
+        [pieces] = tracks.values()
+        answer["tracks"] = [
+            {
+                "start": _at((track.start.x, track.start.y)), "end": _at((track.end.x, track.end.y)), "layer": track.layer,
+                "width": track.width, "id": track.uuid,
+            }
+            for track in pieces[:_SHOWN_TRACKS]
+        ]
+        if len(pieces) > _SHOWN_TRACKS:
+            answer["not_shown"] = f"{len(pieces) - _SHOWN_TRACKS} more tracks."
+    return answer
+
+
 def _neighbour(here: _Place, part: PCBFootprint, gap: float) -> Dict[str, Any]:
     middle = part.middle()
     entry: Dict[str, Any] = {
@@ -249,16 +303,21 @@ class _Raster:
         """Block the places where the box comes closer than *gap* to a line."""
         a, b = self.half[0] + gap - 1e-4, self.half[1] + gap - 1e-4
         for (x1, y1), (x2, y2) in lines:
-            for number in self._span(min(y1, y2) - b, max(y1, y2) + b, self.top):
-                low, high = 0.0, 1.0
-                if y1 != y2:
-                    y = self.top + number * self.step
-                    ends = sorted(((y - b - y1) / (y2 - y1), (y + b - y1) / (y2 - y1)))
-                    low, high = max(low, ends[0]), min(high, ends[1])
-                    if low > high:
-                        continue
-                ends = x1 + low * (x2 - x1), x1 + high * (x2 - x1)
-                self._block(self.rows[number], min(ends) - a, max(ends) + a)
+            rows = self._span(min(y1, y2) - b, max(y1, y2) + b, self.top)
+            if x1 == x2 or y1 == y2:
+                # Most lines are straight across or down, and block the same in each row.
+                if rows and (span := self._span(min(x1, x2) - a, max(x1, x2) + a, self.left)):
+                    blocked = b"\1" * len(span)
+                    for number in rows:
+                        self.rows[number][span.start:span.stop] = blocked
+                continue
+            for number in rows:
+                y = self.top + number * self.step
+                ends = sorted(((y - b - y1) / (y2 - y1), (y + b - y1) / (y2 - y1)))
+                low, high = max(0.0, ends[0]), min(1.0, ends[1])
+                if low <= high:
+                    ends = x1 + low * (x2 - x1), x1 + high * (x2 - x1)
+                    self._block(self.rows[number], min(ends) - a, max(ends) + a)
 
     def area(self, lines: Sequence[_Line], gap: float = 0.0) -> None:
         """Block the places where the box touches the area inside *lines*."""
@@ -272,8 +331,9 @@ class _Raster:
         self.lines(lines, gap)
 
     def _fill(self, lines: Sequence[_Line], value: int) -> None:
-        for number, row in enumerate(self.rows):
-            y = self.top + number * self.step
+        ends = [y for line in lines for _, y in line]
+        for number in self._span(min(ends), max(ends), self.top):
+            row, y = self.rows[number], self.top + number * self.step
             crossed = sorted(
                 x1 + (y - y1) * (x2 - x1) / (y2 - y1) for (x1, y1), (x2, y2) in lines if (y1 > y) != (y2 > y)
             )
@@ -286,6 +346,22 @@ class _Raster:
             while column >= 0:
                 yield round(self.left + column * self.step, 4), round(self.top + number * self.step, 4)
                 column = row.find(0, column + 1)
+
+
+class _Obstacle(NamedTuple):
+    """Lines that a part has to keep *gap* away from."""
+
+    lines: List[_Line]
+    gap: float
+    box: Tuple[float, float, float, float]
+    kind: str = ""  #: ``tracks`` or ``vias``
+    net: str = ""
+
+    def near(self, point: Point, across: float, down: float) -> bool:
+        """Say if it reaches into the box around *point* that goes *across* to both sides, and *down* and up."""
+        left, top, right, bottom = self.box
+        x, y = max(left - point[0], point[0] - right), max(top - point[1], point[1] - bottom)
+        return x < across + self.gap and y < down + self.gap
 
 
 class _Body(NamedTuple):
@@ -394,49 +470,67 @@ def _search(
     board: PCBBoard, here: _Place, bodies: Sequence[_Body], side: str, net: str, moved: Optional[PCBFootprint],
 ) -> List[Dict[str, Any]]:
     sides = "FB" if bodies[0].both_sides else side
-    copper = [
-        *((((track.start.x, track.start.y), (track.end.x, track.end.y)), track.width / 2, "tracks", track.net)
-          for track in board.tracks if track.layer[:1] in sides),
-        *((((via.position.x, via.position.y),) * 2, via.size / 2, "vias", via.net) for via in board.vias),
-    ]
+    parts, copper = _parts(board, sides, moved), _copper(board, sides)
+    outline = _lines(board.outline)
+    across, down = (max(size) for size in zip(*(body.half for body in bodies)))
     for reach, step in _WINDOWS:
+        room = reach + 3 * step  # the raster can go one step farther, and starts on a whole one
+        parts_here, copper_here = (
+            [one for one in all_ if one.near(here.middle, room + across, room + down)] for all_ in (parts, copper)
+        )
         # First what no part covers, then of that what has no tracks or vias either.
         places: List[Tuple[float, Point, _Body]] = []
         clear: List[Tuple[float, Point, _Body]] = []
         for body in bodies:
             raster = _Raster(here.middle, reach, step, body.half)
-            _block_parts(raster, board, sides, moved)
-            places += _ranked(raster, body, here, net)
-            if copper:
-                for line, half, _, _ in copper:
-                    raster.lines([line], half)
-                clear += _ranked(raster, body, here, net)
+            if outline:
+                raster.only(outline, _EDGE_MM)
+            for one in parts_here:
+                raster.area(one.lines, one.gap)
+            free = _ranked(raster, body, here, net)
+            places += free
+            if copper_here:
+                for one in copper_here:
+                    raster.lines(one.lines, one.gap)
+                free = _ranked(raster, body, here, net)
+            clear += free
         if places:
-            best = _apart_from_each_other(clear if copper else places)
+            best = _apart_from_each_other(clear)
             chosen = sorted([*_apart_from_each_other(places, best), *best], key=lambda place: place[0])
-            described = [_described(place, copper) for place in chosen]
+            described = [_described(place, copper_here) for place in chosen]
             # A place on top of tracks is only of use when it is closer than the first one without.
             first = next((n for n, place in enumerate(described) if "on_top_of" not in place), len(described))
             return described[:first] + [place for place in described[first:] if "on_top_of" not in place][:_PLACES]
     return []
 
 
-def _block_parts(raster: _Raster, board: PCBBoard, sides: str, moved: Optional[PCBFootprint]) -> None:
-    if board.outline:
-        raster.only(_lines(board.outline), _EDGE_MM)
+def _parts(board: PCBBoard, sides: str, moved: Optional[PCBFootprint]) -> List[_Obstacle]:
+    """Return where no part may be: under other parts, at their pads that go through, and in areas without parts."""
+    found = []
     for part in board.footprints:
         if part is moved:
             continue
-        for side in sides:
-            if side in part.courtyard:
-                raster.area(_lines(part.courtyard[side]))
+        found += [(part.courtyard[side], 0.0) for side in sides if side in part.courtyard]
         for pad in part.pads:
             if "thru_hole" in pad.type:
                 corners = [(point.x, point.y) for point in pad.corners()[:4]]
-                raster.area(_lines([[*corners, corners[0]]]), _PAD_MM)
+                found.append(([[*corners, corners[0]]], _PAD_MM))
     for zone in board.zones:
         if zone.forbids & {"footprints", "pads"} and any(zone.on(f"{side}.Cu") for side in sides):
-            raster.area(_lines(zone.outline))
+            found.append((zone.outline, 0.0))
+    return [_Obstacle(lines, gap, _around(paths)) for paths, gap in found if (lines := _lines(paths))]
+
+
+def _copper(board: PCBBoard, sides: str) -> List[_Obstacle]:
+    """Return the tracks on *sides* and the vias."""
+    lines = [
+        *((((track.start.x, track.start.y), (track.end.x, track.end.y)), track.width / 2, "tracks", track.net)
+          for track in board.tracks if track.layer[:1] in sides),
+        *((((via.position.x, via.position.y),) * 2, via.size / 2, "vias", via.net) for via in board.vias),
+    ]
+    return [
+        _Obstacle([line], half, _around([line]), kind, net) for line, half, kind, net in lines
+    ]
 
 
 def _ranked(raster: _Raster, body: _Body, here: _Place, net: str) -> List[Tuple[float, Point, _Body]]:
@@ -463,7 +557,7 @@ def _apart_from_each_other(
     return chosen
 
 
-def _described(place: Tuple[float, Point, _Body], copper: Sequence[Any]) -> Dict[str, Any]:
+def _described(place: Tuple[float, Point, _Body], copper: Sequence[_Obstacle]) -> Dict[str, Any]:
     far, (x, y), body = place
     (w, h), (mx, my) = body.half, body.middle
     entry: Dict[str, Any] = {**_at((x - mx, y - my)), "mm": _mm(far)}
@@ -473,11 +567,9 @@ def _described(place: Tuple[float, Point, _Body], copper: Sequence[Any]) -> Dict
         entry["size"] = {"width": _mm(2 * w), "height": _mm(2 * h)}
     box = _lines([[(x - w, y - h), (x + w, y - h), (x + w, y + h), (x - w, y + h), (x - w, y - h)]])
     under: Dict[str, List[str]] = {}
-    for line, half, kind, net in copper:
-        if min(line[0][0], line[1][0]) - half < x + w and max(line[0][0], line[1][0]) + half > x - w:
-            if min(line[0][1], line[1][1]) - half < y + h and max(line[0][1], line[1][1]) + half > y - h:
-                if net not in under.get(kind, ()) and _gap(box, [line]) < half:
-                    under.setdefault(kind, []).append(net)
+    for one in copper:
+        if one.near((x, y), w, h) and one.net not in under.get(one.kind, ()) and _gap(box, one.lines) < one.gap - 1e-4:
+            under.setdefault(one.kind, []).append(one.net)
     if under:
         entry["on_top_of"] = under
     return entry

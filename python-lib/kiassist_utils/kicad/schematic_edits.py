@@ -34,7 +34,7 @@ EDITS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
         "sheet",
     )),
     "add_block": (("parts", "connections"), ("near", "x", "y", "sheet")),
-    "edit_symbol": (("reference",), ("new_reference", "value", "footprint", "fields", "dnp")),
+    "edit_symbol": ((), ("reference", "references", "new_reference", "value", "footprint", "fields", "dnp")),
     "move_symbol": (("reference",), ("x", "y", "rotation", "mirror", "unit")),
     "replace_symbol": (("reference", "lib_id"), ("value", "footprint", "fields", "pins")),
     "move_to_sheet": (("references", "sheet"), ()),
@@ -324,6 +324,12 @@ class SchematicEditor(Rewiring):
         x: Optional[float] = None, y: Optional[float] = None, sheet: Optional[str] = None,
     ) -> str:
         check_block(parts, connections)
+        return self._add_parts(parts, connections, near, x, y, sheet)
+
+    def _add_parts(
+        self, parts: Sequence[Dict[str, Any]], connections: Sequence[Dict[str, Any]], near: str,
+        x: Optional[float], y: Optional[float], sheet: Optional[str],
+    ) -> str:
         anchor = self._find(near)[0] if near else None
         sheet_name = self._sheet_of(anchor) if anchor is not None and sheet is None else self._sheet_name(sheet)
         members = self._block_parts(parts)
@@ -342,7 +348,7 @@ class SchematicEditor(Rewiring):
                 halves = self._halves(parts, connections)
                 if not halves:
                     raise
-                return ". ".join(self._add_block(*half, near=near, sheet=sheet_name) for half in halves)
+                return ". ".join(self._add_parts(*half, near, None, None, sheet_name) for half in halves)
         before = pin_nets(self._schematic)
         self._draw_block(sheet_name, members, nets, drawing, shift)
         self._check_block(members, nets, drawing.names, before)
@@ -534,20 +540,28 @@ class SchematicEditor(Rewiring):
         self._symbols = None
 
     def _edit_symbol(
-        self, reference: str, new_reference: str = "", value: Optional[str] = None, footprint: Optional[str] = None,
-        fields: Optional[Dict[str, str]] = None, dnp: Optional[bool] = None,
+        self, reference: str = "", references: Sequence[str] = (), new_reference: str = "", value: Optional[str] = None,
+        footprint: Optional[str] = None, fields: Optional[Dict[str, str]] = None, dnp: Optional[bool] = None,
     ) -> str:
-        units = self._find(reference)
+        if bool(reference) == bool(references) or isinstance(references, str):
+            raise EditError('Say which part with reference, or which parts with references, for example ["C1", "C2"].')
+        names = [reference] if reference else list(dict.fromkeys(references))
+        if new_reference and len(names) > 1:
+            raise EditError("new_reference is for one part.")
+        units = [unit for name in names for unit in self._find(name)]
         if new_reference and any(s.reference == new_reference for s in self.symbols):
             raise EditError(f"{new_reference} is already used.")
         changes = {"value": value, "footprint": footprint, **(fields or {})}
+        changed: Dict[str, List[Any]] = {}
         for symbol in units:
             before = symbol.proto.SerializeToString()
             set_fields(symbol, value=value, footprint=footprint, fields=fields, dnp=dnp)
             if new_reference:
                 set_text(symbol, "reference_field", new_reference)
             if symbol.proto.SerializeToString() != before:
-                self._update(self._sheet_of(symbol), [symbol])
+                changed.setdefault(self._sheet_of(symbol), []).append(symbol)
+        for sheet, symbols in changed.items():
+            self._update(sheet, symbols)
         said = [f"{name} to {text or 'empty'}" for name, text in changes.items() if text is not None]
         if new_reference:
             said.append(f"reference to {new_reference}")
@@ -555,7 +569,9 @@ class SchematicEditor(Rewiring):
             said.append("do not populate" if dnp else "populate")
         if not said:
             raise EditError("Nothing to change was given.")
-        return f"Set {reference} {', '.join(said)}"
+        # The user reads this before they place the draft, so all parts are named.
+        shown = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]} ({len(names)} parts):"
+        return f"Set {shown} {', '.join(said)}"
 
     def _connect(self, pins: Sequence[str], net: str = "") -> str:
         if isinstance(pins, str) or not pins:

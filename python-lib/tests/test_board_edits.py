@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import math
 import shutil
 from pathlib import Path
 
 import pytest
 
+from kiassist_utils.kicad.board_edits import BoardEditor
 from kiassist_utils.kicad.drafts import drafts
+from kiassist_utils.kicad.session import windowless
 from kiassist_utils.kicad.symbol_items import EditError
 from kiassist_utils.kicad_parser.pcb import PCBBoard
 
@@ -63,6 +66,44 @@ class TestTracks:
     def test_what_does_not_work(self, board, change, message):
         with pytest.raises(EditError, match=message):
             drafts.make(str(board), [change])
+
+
+class TestManyMoves:
+    def test_the_outline_is_checked_when_all_parts_are_in_their_place(self, board):
+        outline = {"action": "add_outline", "x": 80, "y": 75, "width": 60, "height": 50}
+        inside = {"action": "move_footprint", "reference": "U1", "x": 110, "y": 100}
+        assert "Not completely inside the outline: U1." in drafts.make(str(board), [outline]).notes
+        assert not any("outline" in note for note in drafts.make(str(board), [outline, inside]).notes)
+
+    def test_moved_parts_are_followed_without_reading_the_board_again(self, board):
+        with windowless(board) as kicad:
+            editor = BoardEditor(kicad.get_board())
+            known = editor._board_now()
+            editor.run([
+                {"action": "move_footprint", "reference": "R1", "x": 100, "y": 90, "rotation": 30},
+                {"action": "move_footprint", "reference": "U1", "x": 120, "y": 90, "side": "back"},
+                {"action": "move_footprint", "reference": "R2", "x": 130, "y": 95, "rotation": 90, "side": "back"},
+            ])
+            assert editor._board_now() is known
+            _same_places(known, PCBBoard.from_text(editor._board.get_as_string()))
+            editor.run([{"action": "add_via", "net": "GND", "x": 10, "y": 10}])
+            assert len(editor._board_now().vias) == len(known.vias) + 1
+
+
+def _same_places(followed: PCBBoard, read: PCBBoard) -> None:
+    others = {part.uuid: part for part in read.footprints}
+    for part in followed.footprints:
+        other = others[part.uuid]
+        assert part.layer == other.layer and part.position.angle % 360 == other.position.angle % 360
+        for one, two in zip(part.pads, other.pads):
+            assert one.number == two.number and one.position.angle % 360 == two.position.angle % 360
+            assert (one.position.x, one.position.y) == pytest.approx((two.position.x, two.position.y), abs=1e-4)
+        assert part.courtyard.keys() == other.courtyard.keys()
+        for side, paths in part.courtyard.items():
+            # A closed line can start at any of its corners.
+            here, there = (sorted(point for path in area for point in path[:-1]) for area in (paths, other.courtyard[side]))
+            assert len(here) == len(there)
+            assert all(math.dist(point, min(there, key=lambda one: math.dist(one, point))) < 1e-3 for point in here)
 
 
 def test_an_exchanged_part_keeps_its_place(board):

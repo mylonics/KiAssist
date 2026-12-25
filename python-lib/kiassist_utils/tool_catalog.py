@@ -40,12 +40,14 @@ CORE_TOOLS: Tuple[str, ...] = (
     "pcb_get_footprint",
     "pcb_nearby",
     "pcb_free_space",
+    "pcb_check_decoupling",
     "pcb_run_drc",
     "library_search",
     "design_check",
     "datasheet_read",
     "calculate",
     "kicad_status",
+    "block_list",
     "kicad_draft",
     "kicad_place",
     "kicad_undo",
@@ -64,9 +66,8 @@ class ToolGroup:
 
 GROUPS: Dict[str, ToolGroup] = {
     "blocks": ToolGroup(
-        "ready circuits with their values worked out, such as regulators, USB-C, crystal, pull-ups, protection, "
-        "filters: list, draft, and keep circuits of the user for the next time",
-        ("block_list", "block_draft", "block_save"),
+        "keep a circuit of the user as a ready one, so that it can be drawn again with other values",
+        ("block_save",),
     ),
     "schematic_details": ToolGroup(
         "which part makes each supply and what hangs on it, the pinout of a part with what is at the other end, "

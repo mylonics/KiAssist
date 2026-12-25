@@ -12,11 +12,11 @@ from .importer.library_index import current_index
 from .importer.loaded_part import library_footprint
 from .kicad.board_edits import SYNC
 from .kicad.board_sync import compare_with_schematic, other_footprints, pads_of
+from .kicad.boards import read_board
 from .kicad.circuit import read_circuit
 from .kicad.design import current_board, editor_of, find_design
 from .kicad.drafts import Draft, drafts
 from .kicad.session import KiCadError
-from .kicad_parser.pcb import PCBBoard
 from .loading_api import LoadingCalls, footprint_picture
 
 _NO_BOARD = "This project has no board yet. Open its .kicad_pcb file in KiCad once, then try again."
@@ -39,7 +39,7 @@ class BoardCalls(LoadingCalls):
         """Say which parts of the schematic the board does not have yet, or not as they are there."""
         try:
             schematic, board = self._both()
-            found = compare_with_schematic(read_circuit(schematic), PCBBoard.load(current_board(board)))
+            found = compare_with_schematic(read_circuit(schematic), read_board(current_board(board)))
         except (KiCadError, OSError, ValueError) as exc:
             return {"success": False, "error": str(exc), "has_board": len(self._design_files()) > 1}
         return {"success": True, "has_board": True, "difference": found.to_dict()}

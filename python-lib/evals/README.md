@@ -1,6 +1,6 @@
 # Tasks for the assistant
 
-32 small tasks that show how well the assistant works with a model. Each has a prompt as a user would write it, a
+36 small tasks that show how well the assistant works with a model. Each has a prompt as a user would write it, a
 small project, and a scorer in code: right nets, right values, no new errors in ERC or DRC, and nothing else changed.
 For questions it looks for the facts in the answer. In some tasks the right thing is to ask, to refuse, or to change
 nothing.
@@ -36,8 +36,8 @@ every tool call. One run says little, because models answer differently each tim
 Add it to `tasks.py` with
 
 - `prompt`, without a hint that it is a test,
-- `start`: the steps that make the project, written as changes for `kicad_draft`; new libraries go into `projects.py`,
-  and a `Paper` is a PDF beside the project,
+- `start`: the steps that make the project, written as changes for `kicad_draft`, or `()` for an empty one; new
+  libraries go into `projects.py`, and a `Paper` is a PDF beside the project,
 - `score`: returns sentences that say what is wrong, `[]` when all is well; the checks most tasks need are in
   `scoring.py`,
 - one `good` and at least one `bad` solution, the bad one as a model could really get it wrong,

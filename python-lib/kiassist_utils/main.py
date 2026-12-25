@@ -323,7 +323,7 @@ _STOP_HERE = (
 
 
 #: Tools that work out a change on a copy, in a KiCad of their own.
-DRAFT_TOOLS = ("kicad_draft", "block_draft")
+DRAFT_TOOLS = ("kicad_draft",)
 
 
 def _as_messages(corrections: List[Dict[str, Any]]) -> List[AIMessage]:

@@ -31,6 +31,25 @@ class TestTokenizerAndParser:
         assert pts[1] == ["xy", 0, 0]
         assert pts[2] == ["xy", 2.54, 0.0]
 
+    def test_a_quoted_parenthesis_is_text(self):
+        """It once closed the list it was in."""
+        assert parse('(pad ")" "(" smd)') == ["pad", ")", "(", "smd"]
+
+    @pytest.mark.parametrize("text, message", [
+        ("", "Unexpected end"), (")", "Unexpected closing"), ("(a (b)", "Missing closing"), ("(a) (b)", "after end"),
+        ('(a "b', "Unterminated string starting at position 3"),
+    ])
+    def test_what_is_not_an_expression(self, text, message):
+        with pytest.raises(ValueError, match=message):
+            parse(text)
+
+    def test_a_deep_file(self):
+        """It is not read by a function that calls itself, which has a limit."""
+        tree = parse("(" * 5000 + ")" * 5000)
+        for _ in range(4999):
+            [tree] = tree
+        assert tree == []
+
     def test_float_values(self):
         """Floating-point numbers are parsed as float."""
         result = parse('(at 78.74 50.8 90)')

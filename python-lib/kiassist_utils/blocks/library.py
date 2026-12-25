@@ -29,7 +29,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
 
 from ..config_store import kiassist_home, project_store
 from ..kicad.schematic_edits import EDITS, EditError, check_block, check_edit
@@ -51,6 +51,10 @@ _TYPES = ("number", "integer", "text", "list", "flag")
 
 #: A block comes from a file, so it may add to a design but not change it.
 ACTIONS = ("add_block", "add_symbol", "connect", "add_wire", "add_label", "add_no_connect")
+
+#: The change that draws a block, and its keys.
+READY = "add_ready"
+READY_EDIT = {READY: (("block",), ("parameters", "ports", "near", "x", "y", "sheet"))}
 
 #: The keys of each kind of entry: those it needs, and the others.
 _KEYS = {
@@ -268,6 +272,19 @@ class Block:
                 for port in self.ports
             ],
             "origin": self.origin,
+        }
+
+    def summary(self) -> Dict[str, Any]:
+        """Return the same in short, enough for an ``add_ready`` in most cases."""
+        def usual(parameter: Parameter) -> str:
+            given = f"for example {parameter.example}" if parameter.required else f"default {parameter.default}"
+            return f"{parameter.description.rstrip('.')}; {given}"
+
+        return {
+            "name": self.name, "description": self.description,
+            "parameters": {parameter.name: usual(parameter) for parameter in self.parameters},
+            "ports": {port.name: self._usual_net(port) or "none" for port in self.ports},
+            **({"origin": self.origin} if self.origin != "KiAssist" else {}),
         }
 
     def _usual_net(self, port: Port) -> str:
@@ -530,6 +547,36 @@ def expand(
     if first is not None:
         first.update({key: value for key, value in place.items() if value is not None})
     return changes, notes
+
+
+class ReadyChanges(NamedTuple):
+    """Changes in which each ready circuit is written out."""
+
+    changes: Any
+    nets: List[str]  #: those of the circuits
+    about: List[str]
+    numbers: List[int]  #: which of the changes as they were given each one comes from, from 1
+
+
+def with_ready(changes: Any, project_dir: Union[str, Path, None] = None) -> ReadyChanges:
+    """Write out the blocks that ``add_ready`` names in *changes* for ``kicad_draft``."""
+    if not isinstance(changes, (list, tuple)):
+        return ReadyChanges(changes, [], [], [])
+    found = ReadyChanges([], [], [], [])
+    for number, change in enumerate(changes, start=1):
+        drawn: Sequence[Any] = [change]
+        if isinstance(change, dict) and change.get("action") == READY:
+            try:
+                wanted = check_edit(change, READY_EDIT)
+                name = wanted.pop("block")
+                drawn, about = expand(name, **wanted, project_dir=project_dir)
+            except KiCadError as exc:
+                raise BlockError(f"Change {number} ({READY}): {exc}") from exc
+            found.nets.extend(net for net in nets_of(drawn) if net not in found.nets)
+            found.about.extend(f"{name}: {line}" for line in about)
+        found.changes.extend(drawn)
+        found.numbers.extend([number] * len(drawn))
+    return found
 
 
 def nets_of(changes: Iterable[Mapping[str, Any]]) -> List[str]:
