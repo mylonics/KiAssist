@@ -8,6 +8,8 @@ export interface Around {
   forDevelopers: Readonly<Ref<boolean>>;
   /** Ask the assistant, in a chat of its own.  The chat shows *shown* in place of a long *text*. */
   ask: (text: string, shown?: string) => void;
+  /** Show the message box of the chat. */
+  openChat: () => void;
   /** Show the settings of the assistant, and there those of *provider*. */
   openSettings: (provider?: string) => void;
   /** Show the symbol that the assistant drew. */

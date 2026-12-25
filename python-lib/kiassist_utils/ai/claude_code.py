@@ -153,6 +153,8 @@ class ClaudeCodeSession(AgentSession):
         self._ask(text, [image for message in messages for image in message.images])
 
     def _ask(self, text: str, images: Sequence[AIImage]) -> None:
+        if text.lstrip().startswith("/"):  # such as a net, which Claude Code would take for one of its commands
+            text = f"The user wrote:\n\n{text}"
         content: Any = text
         if images:
             content = [*map(_image_block, images), *([{"type": "text", "text": text}] if text.strip() else [])]

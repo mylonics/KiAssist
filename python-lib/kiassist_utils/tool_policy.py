@@ -22,6 +22,7 @@ from .datasheet_sites import address_of, is_known, site_of
 from .datasheets import outside_file
 from .kicad.drafts import Draft, drafts
 from .kicad.session import KiCadError
+from .message_api import is_added
 
 
 class Access(str, Enum):
@@ -195,10 +196,12 @@ def outside_read(name: str, arguments: Mapping[str, Any], project: Optional[Path
     """Return the file or folder that the call would read, when it is not in *project*.
 
     A design or a web page can talk a model into reading a file of the user that
-    has nothing to do with the project.  So the user is asked first.
+    has nothing to do with the project.  So the user is asked first, unless it
+    is a file that they added to a message.
     """
     source = arguments.get(_READS_FROM.get(name, ""))
-    return outside_file(source, project) if source else None
+    file = outside_file(source, project) if source else None
+    return None if file and is_added(file) else file
 
 
 def _review_draft(name: str, draft_id: str) -> CallReview:

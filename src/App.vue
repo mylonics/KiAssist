@@ -40,6 +40,7 @@ provideAround({
     void useBoard().draftUpdate();
   },
   review: () => openChange(),
+  openChat: () => { page.value = 'chat'; },
   showLog: (id) => { logEntry.value = { id }; },
 });
 /** The dock asked for the settings. */

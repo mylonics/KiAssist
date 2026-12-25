@@ -35,6 +35,7 @@ from .chat_tools import (
 )
 from .library_api import LibraryCalls
 from .local_llm import LocalModelManager
+from .message_api import MessageCalls, for_model
 from .kicad.board_button import SHOW_DOCK
 from .kicad.design import fingerprint
 from .kicad import router_install, selection as kicad_selection, setup as kicad_setup
@@ -402,7 +403,7 @@ async def _iterate_with_cancel(agen: Any, cancel: threading.Event, poll: float =
             await it.aclose()
 
 
-class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls):
+class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls, MessageCalls):
     """The backend.  Windows call its public methods through :mod:`.server`."""
 
     #: Set by :func:`main`.  Without it there is no dock.
@@ -2232,6 +2233,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
         selection: Optional[Dict[str, Any]] = None,
         images: Optional[List[str]] = None,
         shown: str = "",
+        added: Optional[List[Dict[str, Any]]] = None,
     ) -> dict:
         """Start streaming a response in the background.
 
@@ -2257,6 +2259,8 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
             images: Pictures as ``data:`` URLs, for models that can see.
             shown: What the chat shows in place of *message*, when KiAssist
                 wrote the message for a button that the user pressed.
+            added: Files and findings that go with it: ``label`` for the chat
+                and ``text`` for the model, as :meth:`add_file` returns them.
 
         Returns:
             ``{"success", "stream_id", "session_id", "user_message_id",
@@ -2293,11 +2297,18 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
         run.replaces = replace_from_id
         run.images = list(images or [])
         run.sees = bool(provider and provider.supports_images())
-        meta: Dict[str, Any] = {"display_text": shown, "asked": message} if shown else {}
+        run.added = [one["label"] for one in added or []]
+        written = message
+        meta: Dict[str, Any] = {"asked": message} if shown else {}
+        if not raw_mode:
+            message = for_model(message, added or [], self._project_dir)
+        if added:
+            meta["added"] = added
         if selection and selection.get("items"):
-            run.selection = kicad_selection.label(selection)
-            meta = {"display_text": message, **meta, "selection": run.selection}
+            run.selection = meta["selection"] = kicad_selection.label(selection)
             message = f"{message}\n\n{kicad_selection.note(selection)}"
+        if added or message != run.user_text:
+            meta["display_text"] = shown or written
         with self.events.lock:
             if self._run is not None and not self._run.done:
                 return {
@@ -3115,6 +3126,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
             with self.events.lock:
                 self._let_wait(run.session_id, {
                     "text": left["shown"], "images": [image.data_url for image in left["images"]], "selection": left["selection"],
+                    "added": left["added"],
                 })
         run.finish(entry_id)
 
@@ -3239,6 +3251,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
         except Exception as exc:
             system_prompt = f"<error building system prompt: {exc}>"
 
+        message = for_model(message, project=self._project_dir)
         # Build the conversation history from the active session, then
         # append the hypothetical user message.
         msgs: List[Dict[str, Any]] = []
@@ -3407,6 +3420,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
 
     def correct_stream(
         self, message: str, selection: Optional[Dict[str, Any]] = None, images: Optional[List[str]] = None,
+        added: Optional[List[Dict[str, Any]]] = None,
     ) -> dict:
         """Give the model a message while it works, without stopping it.
 
@@ -3418,16 +3432,16 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
             Then the message has to be sent as one of its own.
         """
         run = self._run
-        text = message
+        text = for_model(message, added or [], self._project_dir)
         if selection and selection.get("items"):
-            text = f"{message}\n\n{kicad_selection.note(selection)}"
+            text = f"{text}\n\n{kicad_selection.note(selection)}"
         try:
             pictures = _read_images(images)
         except ValueError as exc:
             return {"success": False, "error": str(exc)}
         if pictures and run is not None and not run.sees:
             return {"success": False, "error": _BLIND}
-        correction = run.add_correction(text, message, images=pictures, selection=selection) if run is not None else None
+        correction = run.add_correction(text, message, images=pictures, selection=selection, added=added) if run is not None else None
         if correction is None:
             return {"success": False, "code": "finished", "error": "The reply is finished already."}
         return {"success": True, "correction_id": correction}
@@ -3439,6 +3453,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
 
     def steer_stream(
         self, message: str, model: Optional[str] = None, selection: Optional[Dict[str, Any]] = None,
+        added: Optional[List[Dict[str, Any]]] = None,
     ) -> dict:
         """Interrupt the active stream and continue with an extra user message.
 
@@ -3454,7 +3469,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
                     "success": False,
                     "error": "The current response is still stopping; try again in a moment.",
                 }
-            return self.start_stream_message(message, model, selection=selection)
+            return self.start_stream_message(message, model, selection=selection, added=added)
         except Exception as exc:
             return {"success": False, "error": f"Steer error: {exc}"}
 
@@ -4563,7 +4578,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
             return None
         if role == "assistant" and entry.get("tool_calls") and not meta:
             return None
-        text = meta.get("display_text") or entry.get("content") or ""
+        text = meta.get("display_text") or ("" if meta.get("added") else entry.get("content")) or ""
         if role == "assistant" and not text and not meta:
             return None
         return {
@@ -4687,7 +4702,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
             if entry.get("ui_only"):
                 continue
             meta = entry.get("meta") or {}
-            text = meta.get("display_text") or entry.get("content") or ""
+            text = meta.get("display_text") or ", ".join(one["label"] for one in meta.get("added") or []) or entry.get("content") or ""
             if entry.get("role") == "user" and text:
                 lines.append(f"User: {text}\n")
             elif entry.get("role") == "assistant" and text:
