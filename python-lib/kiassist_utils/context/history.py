@@ -339,6 +339,8 @@ class ConversationStore:
             * ``started_at`` — ISO timestamp of the first message
             * ``last_at``    — ISO timestamp of the last message
             * ``message_count`` — total number of messages
+            * ``question_count`` — how many of them the user wrote
+            * ``title``      — the first of those, as it was typed
         """
         sessions: Dict[str, Dict[str, Any]] = {}
         for entry in self._iter_entries():
@@ -350,11 +352,15 @@ class ConversationStore:
                     "started_at": ts,
                     "last_at": ts,
                     "message_count": 0,
+                    "question_count": 0,
                 }
             sessions[sid]["last_at"] = ts
             sessions[sid]["message_count"] += 1
-            if entry.get("role") == "user" and entry.get("content") and "title" not in sessions[sid]:
-                sessions[sid]["title"] = str(entry["content"])[:80]
+            if entry.get("role") == "user" and entry.get("content"):
+                sessions[sid]["question_count"] += 1
+                # The content can go on with what only the model gets, such as the selection in KiCad.
+                title = (entry.get("meta") or {}).get("display_text") or entry["content"]
+                sessions[sid].setdefault("title", str(title)[:80])
         return list(sessions.values())
 
     def purge_old(self, max_sessions: int = 100) -> int:

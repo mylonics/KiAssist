@@ -38,7 +38,7 @@ const show = (references: string[]) => void backend.show_in_kicad(references).ca
       <h4>{{ page.files.length ? `${count(page.files.length, 'part')} from your files` : 'Your files' }}</h4>
       <button
         v-for="part in page.files" :key="part.id" type="button" class="hit" :aria-current="page.part?.id === part.id"
-        :disabled="page.busy" @click="partsPage.openFile(part.id)"
+        :disabled="page.busy && !page.opening" @click="partsPage.openFile(part.id)"
       >
         <b>{{ part.name }}</b><span>{{ lacks(part) }}</span><span class="wide">{{ part.source }}</span>
       </button>
@@ -59,7 +59,7 @@ const show = (references: string[]) => void backend.show_in_kicad(references).ca
           <span v-if="one.not_said.length" class="wide">{{ notSaid(one.not_said) }}</span>
         </button>
         <button
-          v-for="one in own?.in_libraries" :key="one.lib_id" type="button" class="hit" :disabled="page.busy"
+          v-for="one in own?.in_libraries" :key="one.lib_id" type="button" class="hit" :disabled="page.busy && !page.opening"
           :aria-current="page.shown === `library:${one.lib_id}`" @click="partsPage.openLibraryPart(one.lib_id)"
         >
           <b>{{ one.lib_id }}</b><span />
@@ -72,7 +72,7 @@ const show = (references: string[]) => void backend.show_in_kicad(references).ca
       <template v-if="own?.simple.length">
         <h4>With your symbol and KiCad’s footprint</h4>
         <button
-          v-for="one in own.simple" :key="one.text" type="button" class="hit" :disabled="page.busy"
+          v-for="one in own.simple" :key="one.text" type="button" class="hit" :disabled="page.busy && !page.opening"
           :aria-current="page.shown === `simple:${one.text}`" @click="partsPage.openSimple(one)"
         >
           <b>{{ one.text }}</b><span />
@@ -83,7 +83,7 @@ const show = (references: string[]) => void backend.show_in_kicad(references).ca
       <template v-if="own?.in_kicad.length">
         <h4>KiCad’s libraries</h4>
         <button
-          v-for="one in own.in_kicad" :key="one.lib_id" type="button" class="hit" :disabled="page.busy"
+          v-for="one in own.in_kicad" :key="one.lib_id" type="button" class="hit" :disabled="page.busy && !page.opening"
           :aria-current="page.shown === `library:${one.lib_id}`" @click="partsPage.openLibraryPart(one.lib_id)"
         >
           <b>{{ one.lib_id }}</b><span />
@@ -103,13 +103,13 @@ const show = (references: string[]) => void backend.show_in_kicad(references).ca
       </p>
       <p v-if="page.catalogueProblem" class="note problem" role="alert">{{ page.catalogueProblem }}</p>
       <button
-        v-for="part in found" :key="part.lcsc" type="button" class="hit" :disabled="page.busy"
+        v-for="part in found" :key="part.lcsc" type="button" class="hit" :disabled="page.busy && !page.opening"
         :aria-current="page.shown === `catalogue:${part.lcsc}`" @click="partsPage.openOffer(part)"
       >
         <b>{{ part.mpn }}</b><span>{{ part.unit_price === null ? 'no price' : money(part.unit_price) }}</span>
         <span>{{ about(part) }}</span>
         <span :class="{ bad: !part.stock }" :title="part.basic ? 'A basic part is always on JLCPCB’s machines, so there is no extra fee for assembly' : undefined">
-          {{ part.basic ? 'basic, ' : '' }}{{ part.stock ? `${part.stock.toLocaleString()} there` : 'not in stock' }}
+          {{ part.basic ? 'basic, ' : '' }}{{ part.stock ? `${part.stock.toLocaleString()} in stock` : 'not in stock' }}
         </span>
         <span v-if="part.not_said.length" class="wide warn">{{ notSaid(part.not_said) }}</span>
       </button>

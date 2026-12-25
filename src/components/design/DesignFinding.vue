@@ -2,22 +2,26 @@
 /** One finding of the check: what it is, why, and what can be done. */
 import { computed, ref } from 'vue';
 import type { Finding } from '../../types/backend';
+import { useChat } from '../../composables/useChat';
 import { useDesign } from '../../composables/useDesign';
+import { useObserved } from '../../composables/useObserved';
 import { useWindow } from '../../composables/useWindow';
-import { SEVERITY, fixRequest, placeOf } from '../../shared/findings';
+import { SEVERITY, fixRequest, fixShown, placeOf } from '../../shared/findings';
 
 const props = defineProps<{ finding: Finding }>();
 
 const design = useDesign();
 const { ask } = useWindow();
 const place = computed(() => placeOf(props.finding));
+const chat = useObserved(useChat());
+const waits = computed(() => chat.value.waits(fixRequest(props.finding)));
 const dismissing = ref(false);
 const reason = ref('');
 </script>
 
 <template>
   <li class="finding">
-    <i :class="['dot', { error: 'err', warning: 'warning', note: 'off' }[finding.severity]]" role="img" :aria-label="SEVERITY[finding.severity]" />
+    <span :class="['severity', finding.severity]">{{ SEVERITY[finding.severity] }}</span>
     <div class="what">
       <p><b>{{ finding.message }}</b></p>
       <ul v-if="finding.evidence.length" class="quiet"><li v-for="fact in finding.evidence" :key="fact">{{ fact }}</li></ul>
@@ -30,7 +34,8 @@ const reason = ref('');
     </div>
     <span v-if="!dismissing" class="row">
       <button v-if="place" type="button" @click="design.show(...place)">Show in KiCad</button>
-      <button type="button" @click="ask(fixRequest(finding))">Fix as a draft</button>
+      <span v-if="waits" class="quiet" role="status">Starts after the running reply</span>
+      <button v-else type="button" @click="ask(fixRequest(finding), fixShown(finding))">Fix as a draft</button>
       <button type="button" @click="dismissing = true; reason = ''">Dismiss</button>
     </span>
   </li>

@@ -38,11 +38,19 @@ export const listed = (names: string[]) => (
   names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`
 );
 
+/** "R1, R2, R3, R4, R5 and 8 more", for a line that has no room for all of them. */
+export const someOf = (names: string[]) => (names.length > 6 ? `${names.slice(0, 5).join(', ')} and ${names.length - 5} more` : listed(names));
+
 export const count = (number: number, what: string) => `${number.toLocaleString()} ${what}${number === 1 ? '' : 's'}`;
 
 export const money = (amount: number) => amount.toLocaleString(undefined, {
   style: 'currency', currency: 'USD', maximumFractionDigits: amount < 0.1 ? 4 : 2,
 });
+
+/** "$0.12, 5,000 in stock" */
+export const offered = (offer: FoundPart) => (
+  `${offer.unit_price === null ? 'No price' : money(offer.unit_price)}, ${offer.stock ? `${offer.stock.toLocaleString()} in stock` : 'not in stock'}`
+);
 
 /** The names of the units of a symbol: A to Z, then AA. */
 export const unitName = (index: number): string => (

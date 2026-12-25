@@ -251,7 +251,7 @@
 
 .picture {
   margin-inline: -10px;
-  background: #fff;
+  background: var(--sheet);
 }
 
 .picture svg {
@@ -471,7 +471,7 @@ figcaption {
   gap: 6px;
   margin: 0 10px 10px;
   padding: 8px 10px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--edge);
   border-radius: 10px;
 }
 

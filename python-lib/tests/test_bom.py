@@ -58,6 +58,9 @@ def test_parts_are_grouped():
     # The design itself knows a part for R3, but it is not taken over without asking.
     said = "R3 (10k, R_0603_1608Metric) has no part number. R2, R10 with the same value and footprint"
     assert said in bom.missing()[0]
+    assert bom.lines[1].twin is bom.lines[0] and bom.lines[2].twin is None
+    # The page offers the numbers next to each part, so its list says only the rest.
+    assert len(bom.missing()) == 2 and bom.missing(numbers=False) == []
 
 
 def test_parts_of_a_design_with_and_without_prices(monkeypatch, tmp_path):

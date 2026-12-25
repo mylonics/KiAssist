@@ -1,4 +1,5 @@
 /** Earlier chats about the project. */
+import { count } from '../shared/partWork';
 import { useDock } from './store';
 
 const day = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
@@ -15,7 +16,7 @@ export function Chats() {
             onClick={() => dock.openChat(session.session_id)}
           >
             <span>{session.title || 'Chat without a question'}</span>
-            <span className="quiet">{day.format(new Date(session.last_at))}, {session.message_count} messages</span>
+            <span className="quiet">{day.format(new Date(session.last_at))}, {count(session.question_count, 'question')}</span>
           </button>
         </li>
       ))}

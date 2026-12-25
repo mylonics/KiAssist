@@ -1,5 +1,6 @@
 /** How the findings of a design check are shown and passed on. */
 import type { Finding } from '../types/backend';
+import { count, listed } from './partWork';
 
 export const SEVERITY = { error: 'Error', warning: 'Warning', note: 'Note' } as const;
 
@@ -22,10 +23,56 @@ export function groupFindings(findings: Finding[]): FindingGroup[] {
   return [...kinds].map(([kind, entries]) => ({ kind, findings: entries, folded: entries.length >= FOLD }));
 }
 
+/** KiCad counts each connection without a track as an error.  It is work that is left to do, and no mistake. */
+const UNROUTED = 'drc-unconnected-items';
+/** What an update of the board from its schematic solves. */
+const BEHIND = new Set([
+  'drc-missing-footprint', 'drc-extra-footprint', 'drc-net-conflict', 'drc-footprint-symbol-mismatch', 'drc-footprint-symbol-field-mismatch',
+]);
+
+export const isUnrouted = (finding: Finding) => finding.rule === UNROUTED;
+/** What is wrong with the design, without what is only left to do on the board. */
+export const mistakesOf = (findings: Finding[]) => findings.filter(finding => !isUnrouted(finding) && !BEHIND.has(finding.rule));
+export const errorsOf = (findings: Finding[]) => mistakesOf(findings).filter(finding => finding.severity === 'error');
+
+export interface LeftToDo {
+  id: 'behind' | 'unrouted';
+  title: string;
+  about: string;
+  /** What the button does about it. */
+  action: string;
+  findings: Finding[];
+}
+
+/** What is left to do on the board, one line for each kind of work. */
+export function leftToDo(findings: Finding[]): LeftToDo[] {
+  const behind = findings.filter(finding => BEHIND.has(finding.rule));
+  const unrouted = findings.filter(isUnrouted);
+  const all: LeftToDo[] = [
+    {
+      id: 'behind', title: 'The board is behind the schematic', findings: behind, action: 'Draft the board update',
+      about: `${count(behind.length, 'difference')}. An update of the board solves ${behind.length === 1 ? 'it' : 'them'}`,
+    },
+    {
+      id: 'unrouted', title: `${count(unrouted.length, 'connection')} ${unrouted.length === 1 ? 'is' : 'are'} not routed yet`,
+      findings: unrouted, action: 'Route as a draft', about: 'Not counted as errors, but the board cannot be ordered like this',
+    },
+  ];
+  return all.filter(entry => entry.findings.length);
+}
+
+export const ROUTE_REQUEST = 'Route the connections of the board that are not routed yet, as a draft.';
+
+/** A finding about the board in one line. */
+export const inOneLine = (finding: Finding) => (isUnrouted(finding) ? finding.evidence.join(' to ') : finding.message);
+
 export function countFindings(findings: Finding[]): string {
-  if (!findings.length) return 'Nothing found';
-  const errors = findings.filter(finding => finding.severity === 'error').length;
-  return `${findings.length} found${errors ? `, ${errors} of them errors` : ', no errors'}`;
+  const mistakes = mistakesOf(findings);
+  const found = (['error', 'warning', 'note'] as const).flatMap((severity) => {
+    const number = mistakes.filter(finding => finding.severity === severity).length;
+    return number ? [count(number, severity)] : [];
+  });
+  return found.length ? listed(found) : 'No mistakes found';
 }
 
 /** What `show_in_kicad` needs to show what a finding is about, or `null` when there is nothing to show. */
@@ -34,6 +81,9 @@ export function placeOf(finding: Finding): [references: string[], nets: string[]
   if (!references.length && !nets.length && !ids.length) return null;
   return [references, nets, references.length ? [] : ids, finding.source === 'DRC' ? true : null];
 }
+
+/** What the chat shows for `fixRequest`. */
+export const fixShown = (finding: Finding) => `Fix as a draft: ${finding.message}`;
 
 /** Ask the assistant to solve a finding. */
 export function fixRequest(finding: Finding): string {

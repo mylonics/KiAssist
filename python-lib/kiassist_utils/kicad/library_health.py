@@ -153,6 +153,8 @@ class Health:
     #: Parts with small things that a repair takes care of.
     small_repairs: List[str] = field(default_factory=list)
     no_datasheet: List[str] = field(default_factory=list)
+    #: The name of each part, and what it is.
+    parts: List[Tuple[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -160,6 +162,7 @@ class Health:
             "problems": [problem.to_dict() for problem in self.problems],
             "small": [{"what": what, "parts": parts} for what, parts in self.small.items()],
             "small_repairs": self.small_repairs, "no_datasheet": self.no_datasheet,
+            "parts": [{"name": name, "description": description} for name, description in self.parts],
         }
 
 
@@ -292,6 +295,7 @@ def check(library: OwnLibrary, project_dir: Optional[str] = None, *, ask_kicad: 
             _sort_out(key, issues, health)
         found = SymbolLibrary.load(file)
         health.symbols += len(found.symbols)
+        health.parts += [(symbol.name, _field(symbol, "Description").strip("~")) for symbol in filter(_is_part, found.symbols)]
         _check_links(found, footprints, health)
     models = set()
     for file in library.footprint_files():

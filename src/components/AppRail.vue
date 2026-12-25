@@ -1,10 +1,14 @@
 <script setup lang="ts">
 /** The pages of the window, and the project they are about. */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { useChat } from '../composables/useChat';
 import { useDesign } from '../composables/useDesign';
 import { useKiCadSetup } from '../composables/useKiCadSetup';
+import { useObserved } from '../composables/useObserved';
 import { useProject, type Project } from '../composables/useProject';
+import { useProviders } from '../composables/useProviders';
 import { useWindow, type Page } from '../composables/useWindow';
+import { errorsOf } from '../shared/findings';
 
 const PAGES: { id: Page; name: string; icon: string }[] = [
   { id: 'chat', name: 'Chat', icon: 'M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z' },
@@ -15,11 +19,36 @@ const PAGES: { id: Page; name: string; icon: string }[] = [
 ];
 const SHOWN_RECENT = 6;
 
-const { page, openSettings } = useWindow();
+const { page } = useWindow();
 const { project, others, loaded, error, choose, browse, describing, waiting, describe } = useProject();
 const { status: setup, ready } = useKiCadSetup();
 const { review } = useDesign();
-const errors = computed(() => review.value?.findings.filter(finding => finding.severity === 'error').length ?? 0);
+const errors = computed(() => errorsOf(review.value?.findings ?? []).length);
+
+/** How many steps of the first start are left; they can be done at any time. */
+const { providersLoaded, providerReady, currentProviderInfo } = useProviders();
+const stepsLeft = computed(() => [
+  setup.value && !ready.value,
+  providersLoaded.value && !providerReady.value && !currentProviderInfo.value?.agent?.checking,
+  loaded.value && !project.value,
+].filter(Boolean).length);
+
+// ------------------------------------- what the chat does while another page is shown
+const chat = useObserved(useChat());
+/** How the last reply ended that the user has not seen. */
+const unseen = ref<'' | 'answered' | 'failed'>('');
+watch(() => chat.value.run, (run) => {
+  if (!run) return; // the reply is part of the chat now
+  if (!run.done) unseen.value = '';
+  else if (page.value !== 'chat' && !run.cancelled) unseen.value = run.error ? 'failed' : 'answered';
+});
+watch(page, (now) => { if (now === 'chat') unseen.value = ''; });
+const hint = computed(() => {
+  const { run, busy } = chat.value;
+  if (page.value === 'chat') return '';
+  if (busy && (run?.approval || run?.question) || describing.value === 'questioning') return 'waits for you';
+  return busy || waiting.value ? 'working' : unseen.value;
+});
 
 /** One sentence about what KiCad does with the project. */
 const state = computed(() => {
@@ -63,13 +92,14 @@ onBeforeUnmount(() => {
 
 <template>
   <nav class="rail" aria-label="KiAssist">
+    <p class="brand"><img src="/kiassist.svg" alt="" width="20" height="20"> <b>KiAssist</b></p>
     <div ref="area" class="project">
       <button type="button" class="name" aria-haspopup="true" :aria-expanded="menuOpen" :title="project?.path" @click="menuOpen = !menuOpen">
         <b>{{ project?.name ?? 'No project' }}</b>
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6.5l4 4 4-4" /></svg>
       </button>
-      <p><i :class="['dot', { off: !inKiCad, busy: waiting }]" aria-hidden="true" /> {{ state }}</p>
-      <button v-if="setup && !ready" type="button" class="link" @click="openSettings('kicad')">Connect to KiCad</button>
+      <p :title="state"><i :class="['dot', { off: !inKiCad, busy: waiting }]" aria-hidden="true" /> <span class="state">{{ state }}</span></p>
+      <button v-if="stepsLeft && page !== 'start'" type="button" class="link" @click="page = 'start'">Finish setup, {{ stepsLeft }} left</button>
       <p v-if="error" class="problem" role="alert">{{ error }}</p>
 
       <div v-if="menuOpen" class="menu">
@@ -100,7 +130,8 @@ onBeforeUnmount(() => {
       v-for="entry in PAGES" :key="entry.id" type="button" :class="['page-link', entry.id]"
       :aria-current="page === entry.id ? 'page' : undefined" @click="page = entry.id"
     >
-      <svg viewBox="0 0 16 16" aria-hidden="true"><path :d="entry.icon" /></svg>{{ entry.name }}
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path :d="entry.icon" /></svg><span>{{ entry.name }}</span>
+      <span v-if="entry.id === 'chat' && hint" :class="['hint', hint]" role="status">{{ hint }}</span>
       <span v-if="entry.id === 'design' && errors" class="count" :title="`${errors} ${errors === 1 ? 'error' : 'errors'}`">{{ errors }}</span>
     </button>
   </nav>
@@ -115,6 +146,15 @@ onBeforeUnmount(() => {
   padding: 10px 8px;
   border-inline-end: 1px solid var(--line);
   background: var(--raised);
+}
+.brand {
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  padding: 0 8px 8px;
+}
+.brand img {
+  display: block;
 }
 .project {
   position: relative;
@@ -183,7 +223,8 @@ svg {
 .settings {
   margin-top: auto;
 }
-.count {
+.count,
+.hint {
   margin-inline-start: auto;
   padding: 0 6px;
   border-radius: 8px;
@@ -191,6 +232,21 @@ svg {
   color: var(--bg);
   font-size: 11px;
   font-weight: 600;
+}
+.hint {
+  flex: none;
+  padding-inline: 5px;
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.hint.working {
+  background: none;
+  color: var(--muted);
+  font-weight: 400;
+}
+.hint.failed {
+  background: var(--bad);
+  color: var(--bg);
 }
 .menu {
   position: absolute;
@@ -223,5 +279,56 @@ svg {
   margin: 6px 0;
   border: 0;
   border-top: 1px solid var(--line);
+}
+/* In a small window each page is its icon with its name below. */
+@media (max-width: 900px) {
+  .rail {
+    padding-inline: 4px;
+  }
+  .brand {
+    justify-content: center;
+    padding-inline: 0;
+  }
+  .brand b,
+  .state {
+    position: absolute;
+    clip-path: inset(50%);
+  }
+  .project > p,
+  .project > .link {
+    width: 100%;
+    padding-inline: 2px;
+    font-size: 11px;
+    text-align: center;
+  }
+  .name {
+    gap: 0;
+    padding: 4px 2px;
+  }
+  .name b {
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .name svg {
+    width: 12px;
+  }
+  .page-link {
+    position: relative;
+    flex-direction: column;
+    gap: 2px;
+    padding: 7px 2px;
+    font-size: 11px;
+  }
+  .count,
+  .hint {
+    flex: 0 1 auto;
+    margin: 0;
+    line-height: 1.4;
+    text-align: center;
+  }
+  .count {
+    position: absolute;
+    inset: 3px 6px auto auto;
+  }
 }
 </style>

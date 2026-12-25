@@ -158,10 +158,11 @@ export function Waiting() {
       {dock.queue.map((draft, index) => (
         <li key={index}>
           <div className="row">
-            <span className="quiet">After this reply</span>
+            <span className="quiet">{dock.busy ? 'After this reply' : 'Waits'}{draft.apart && ', in a chat of its own'}</span>
+            {!dock.busy && <button type="button" className="link" disabled={!dock.provider?.ready} onClick={() => dock.sendQueued(draft)}>Start now</button>}
             <button type="button" className="link" onClick={() => dock.dropQueued(draft)}>Remove</button>
           </div>
-          <p>{draft.text || 'Picture'}</p>
+          <p>{draft.shown || draft.text || 'Picture'}</p>
         </li>
       ))}
     </ul>

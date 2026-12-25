@@ -4,6 +4,7 @@ import { onMounted, ref } from 'vue';
 import { useChat } from '../../composables/useChat';
 import { useObserved } from '../../composables/useObserved';
 import { backend } from '../../shared/backend';
+import { count } from '../../shared/partWork';
 
 const emit = defineEmits<{ open: [] }>();
 
@@ -29,7 +30,7 @@ async function save(id: string) {
       <li v-for="session in chat.sessions" :key="session.session_id">
         <button type="button" class="chat-of" :disabled="chat.busy" :aria-current="session.session_id === chat.sessionId" @click="open(session.session_id)">
           <span>{{ session.title || 'Chat without a question' }}</span>
-          <span class="quiet">{{ day.format(new Date(session.last_at || session.started_at)) }}, {{ session.message_count }} messages</span>
+          <span class="quiet">{{ day.format(new Date(session.last_at || session.started_at)) }}, {{ count(session.question_count, 'question') }}</span>
         </button>
         <button type="button" class="link" title="Saves the chat as a text file" @click="save(session.session_id)">Save as text</button>
       </li>
@@ -51,6 +52,11 @@ async function save(id: string) {
 }
 .list > li > .chat-of {
   flex: 1;
+  border: 0;
+}
+.list > li > .link {
+  width: auto;
+  padding: 0;
   border: 0;
 }
 .chat-of[aria-current='true'] {

@@ -91,6 +91,15 @@ class TestHistoryIdsAndTruncation:
         store.append(sid, AIMessage(role="user", content="Route the USB pair"))
         assert store.list_sessions()[0]["title"] == "Route the USB pair"
 
+    def test_list_sessions_shows_what_was_typed(self, tmp_path):
+        store = ConversationStore(tmp_path)
+        sid = store.new_session()
+        store.append(sid, AIMessage(role="user", content="Explain this\n\nSelected: C11"), meta={"display_text": "Explain this"})
+        store.append(sid, AIMessage(role="assistant", content="A capacitor."))
+        store.append(sid, AIMessage(role="user", content="Thanks"))
+        [session] = store.list_sessions()
+        assert (session["title"], session["question_count"], session["message_count"]) == ("Explain this", 2, 3)
+
 
 class TestPromptPaths:
     def test_frozen_bundle_layout(self, tmp_path, monkeypatch):

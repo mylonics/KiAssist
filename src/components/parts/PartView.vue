@@ -5,7 +5,7 @@ import { useObserved } from '../../composables/useObserved';
 import { missingOf, partsPage } from '../../composables/usePartsPage';
 import { useWindow } from '../../composables/useWindow';
 import { backend } from '../../shared/backend';
-import { count, money, pinsAndPads, unitName } from '../../shared/partWork';
+import { count, offered, pinsAndPads, unitName } from '../../shared/partWork';
 import type { PartDrawing, PartField, PartInBrief, PartModel, Point3 } from '../../types/backend';
 import EditText from '../EditText.vue';
 import DrawingChooser from './DrawingChooser.vue';
@@ -74,14 +74,14 @@ const findDatasheet = () => ask(`Find the maker’s datasheet of ${part.value.mp
 
 <template>
   <div class="view-of">
-    <header class="row">
+    <header class="row part-head">
       <div class="title">
         <h2><EditText :value="part.name" label="Name of the part" :disabled="page.busy" @save="name => partsPage.rename(name)" /></h2>
         <p class="quiet">{{ maker }}</p>
       </div>
       <p class="from">
         <template v-if="offer">
-          {{ offer.unit_price === null ? 'No price' : money(offer.unit_price) }}, {{ offer.stock ? `${offer.stock.toLocaleString()} in stock` : 'not in stock' }}<br>
+          {{ offered(offer) }}<br>
           <a v-if="offer.url" :href="offer.url" target="_blank" rel="noopener">at JLCPCB</a><span v-else class="quiet">at JLCPCB</span>
         </template>
         <span v-else class="quiet">From {{ part.source }}</span>
@@ -90,7 +90,7 @@ const findDatasheet = () => ask(`Find the maker’s datasheet of ${part.value.mp
 
     <PartExists v-if="page.comparison && !page.outcome" />
 
-    <div class="views">
+    <div class="drawings">
       <figure>
         <div class="paper"><img v-if="picture" :src="picture" :alt="`Symbol of ${part.name}`"><p v-else class="none">{{ part.has_symbol ? 'No picture' : 'No symbol' }}</p></div>
         <figcaption>
@@ -197,38 +197,6 @@ const findDatasheet = () => ask(`Find the maker’s datasheet of ${part.value.mp
 </template>
 
 <style scoped>
-.view-of {
-  display: grid;
-  align-content: start;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 12px;
-}
-header {
-  align-items: start;
-}
-.title {
-  flex: 1;
-  min-width: 0;
-}
-.from {
-  flex: none;
-  max-width: 45%;
-  text-align: end;
-  overflow-wrap: anywhere;
-}
-.views {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-}
-figure {
-  overflow: hidden;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-}
-figure > div {
-  height: 156px;
-}
 figure img {
   display: block;
   width: 100%;
@@ -252,15 +220,6 @@ figure img {
 }
 .copper .none {
   color: #a4abb8;
-}
-figcaption {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-  height: 32px;
-  padding: 0 8px;
-  border-top: 1px solid var(--line);
-  font-size: 12px;
 }
 .units {
   display: flex;

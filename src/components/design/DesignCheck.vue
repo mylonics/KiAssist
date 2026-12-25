@@ -1,15 +1,28 @@
 <script setup lang="ts">
 /** The check of the design: what was found, with evidence, and what was not looked at. */
 import { computed } from 'vue';
+import { useBoard } from '../../composables/useBoard';
 import { useDesign } from '../../composables/useDesign';
 import { useProviders } from '../../composables/useProviders';
-import { SEVERITY, countFindings, groupFindings } from '../../shared/findings';
+import { useWindow } from '../../composables/useWindow';
+import { ROUTE_REQUEST, SEVERITY, countFindings, groupFindings, inOneLine, leftToDo, mistakesOf, placeOf, type LeftToDo } from '../../shared/findings';
 import DesignFinding from './DesignFinding.vue';
 
 const design = useDesign();
 const { review, outdated } = design;
 const { providerReady } = useProviders();
-const groups = computed(() => groupFindings(review.value?.findings ?? []));
+const { ask } = useWindow();
+const groups = computed(() => groupFindings(mistakesOf(review.value?.findings ?? [])));
+const left = computed(() => leftToDo(review.value?.findings ?? []));
+
+function start(work: LeftToDo) {
+  if (work.id === 'unrouted') {
+    ask(ROUTE_REQUEST);
+    return;
+  }
+  design.tab.value = 'board';
+  void useBoard().draftUpdate();
+}
 </script>
 
 <template>
@@ -46,6 +59,27 @@ const groups = computed(() => groupFindings(review.value?.findings ?? []));
         </summary>
         <ul class="list"><DesignFinding v-for="finding in group.findings" :key="finding.id" :finding="finding" /></ul>
       </component>
+
+      <template v-if="left.length">
+        <h3>Left to do on the board</h3>
+        <ul class="list">
+          <li v-for="work in left" :key="work.id">
+            <div class="what">
+              <b>{{ work.title }}</b><br><span class="quiet">{{ work.about }}</span>
+              <details>
+                <summary class="quiet">Show {{ work.findings.length > 1 ? 'them' : 'it' }}</summary>
+                <ul class="lines">
+                  <li v-for="finding in work.findings" :key="finding.id">
+                    {{ inOneLine(finding) }}
+                    <button v-if="placeOf(finding)" type="button" class="link" @click="design.show(...placeOf(finding)!)">Show in KiCad</button>
+                  </li>
+                </ul>
+              </details>
+            </div>
+            <button type="button" :disabled="work.id === 'unrouted' && !providerReady" @click="start(work)">{{ work.action }}</button>
+          </li>
+        </ul>
+      </template>
 
       <details v-if="review.not_checked.length" :open="review.not_checked.length < 6">
         <summary>Not checked ({{ review.not_checked.length }})</summary>

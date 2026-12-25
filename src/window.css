@@ -4,7 +4,17 @@
 }
 
 h2 {
-  font-size: 16px;
+  font-size: 20px;
+}
+
+h3 {
+  font-size: 15px;
+}
+
+/* What stands beside its text, or in a card, is no title of a page. */
+dialog h2,
+.card h3 {
+  font-size: 15px;
 }
 
 h4 {
@@ -19,7 +29,7 @@ button {
 
 select {
   padding: 5px 8px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--edge);
   border-radius: 6px;
   background: var(--bg);
 }
@@ -50,6 +60,27 @@ th.number {
   text-align: end;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+/* How bad a finding is, in a word. */
+.severity {
+  flex: none;
+  width: 56px;
+  font-weight: 600;
+}
+
+.severity.error {
+  color: var(--bad);
+}
+
+.severity.warning {
+  padding: 0;
+  border: 0;
+  color: var(--warn);
+}
+
+.severity.note {
+  color: var(--muted);
 }
 
 /* Tables scroll on their own when the window is narrow. */
@@ -137,6 +168,17 @@ details > summary + * {
   min-height: 0;
 }
 
+/* In a small window the rail shows its icons with their names below. */
+@media (max-width: 900px) {
+  .window {
+    grid-template-columns: 68px minmax(0, 1fr);
+  }
+
+  .window.with-log {
+    grid-template-columns: 68px minmax(0, 1fr) 300px;
+  }
+}
+
 /* A page of one column that scrolls. */
 .page {
   display: grid;
@@ -202,6 +244,12 @@ details > summary + * {
 
 .two > div > * {
   max-width: 860px;
+}
+
+@media (max-width: 900px) {
+  .two {
+    grid-template-columns: 210px minmax(0, 1fr);
+  }
 }
 
 /* Lines with a button at the end. */
@@ -303,4 +351,56 @@ dialog > .inner {
   padding: 7px 10px;
   border-radius: 8px;
   background: var(--raised);
+}
+
+/* A part, or one that is being fetched. */
+.view-of {
+  display: grid;
+  align-content: start;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+.part-head {
+  align-items: start;
+}
+
+.part-head .title {
+  flex: 1;
+  min-width: 0;
+}
+
+.part-head .from {
+  flex: none;
+  max-width: 45%;
+  text-align: end;
+  overflow-wrap: anywhere;
+}
+
+/* Its symbol, its footprint and its 3D model. */
+.drawings {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.drawings figure {
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.drawings figure > div {
+  height: 156px;
+}
+
+.drawings figcaption {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  height: 32px;
+  margin: 0;
+  padding: 0 8px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
 }

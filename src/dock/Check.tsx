@@ -1,7 +1,10 @@
 /** The check of the design: what was found, with evidence, and what was not looked at. */
 import { useState } from 'react';
-import { SEVERITY, countFindings, fixRequest, groupFindings, placeOf } from '../shared/findings';
+import {
+  ROUTE_REQUEST, SEVERITY, countFindings, fixRequest, fixShown, groupFindings, inOneLine, leftToDo, mistakesOf, placeOf,
+} from '../shared/findings';
 import type { DesignReview, Finding } from '../types/backend';
+import { useBoard } from './boardStore';
 import { nameOf, useDock } from './store';
 
 function Dismiss({ finding, onClose }: { finding: Finding; onClose: () => void }) {
@@ -37,7 +40,9 @@ function Entry({ finding }: { finding: Finding }) {
       {dismissing ? <Dismiss finding={finding} onClose={() => setDismissing(false)} /> : (
         <div className="actions">
           {place && <button type="button" onClick={() => dock.showInKiCad(...place)}>Show</button>}
-          <button type="button" onClick={() => dock.ask(fixRequest(finding))}>Fix as a draft</button>
+          {dock.waits(fixRequest(finding)) ? <span className="quiet" role="status">Starts after the running reply</span> : (
+            <button type="button" onClick={() => dock.ask(fixRequest(finding), fixShown(finding))}>Fix as a draft</button>
+          )}
           <button type="button" onClick={() => setDismissing(true)}>Dismiss</button>
         </div>
       )}
@@ -56,6 +61,49 @@ function Findings({ findings }: { findings: Finding[] }) {
       </details>
     );
   });
+}
+
+/** What is not a mistake, but still to be done on the board. */
+function LeftToDo({ findings }: { findings: Finding[] }) {
+  const dock = useDock();
+  const board = useBoard();
+  const left = leftToDo(findings);
+  const updateBoard = () => {
+    dock.show('board');
+    void board.draftUpdate();
+  };
+  if (!left.length) return null;
+  return (
+    <>
+      <h3>Left to do on the board</h3>
+      <ul className="findings">
+        {left.map(work => (
+          <li key={work.id} className="finding">
+            <p><b>{work.title}</b><br /><span className="quiet">{work.about}</span></p>
+            <details className="more">
+              <summary className="quiet">Show {work.findings.length > 1 ? 'them' : 'it'}</summary>
+              <ul>
+                {work.findings.map((finding) => {
+                  const place = placeOf(finding);
+                  return (
+                    <li key={finding.id}>
+                      {inOneLine(finding)}{' '}
+                      {place && <button type="button" className="link" onClick={() => dock.showInKiCad(...place)}>Show</button>}
+                    </li>
+                  );
+                })}
+              </ul>
+            </details>
+            <div className="actions">
+              {work.id === 'unrouted'
+                ? <button type="button" disabled={!dock.provider?.ready} onClick={() => dock.ask(ROUTE_REQUEST)}>{work.action}</button>
+                : <button type="button" disabled={!dock.hasBoardPage} onClick={updateBoard}>{work.action}</button>}
+            </div>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
 }
 
 function Lines({ title, lines, open = false }: { title: string; lines: string[]; open?: boolean }) {
@@ -77,7 +125,8 @@ function Result({ check }: { check: DesignReview }) {
       {(check.finished || check.findings.length > 0) && (
         <p><b>{countFindings(check.findings)}</b>{check.finished && !check.with_model && <span className="quiet">. The assistant did not look at it.</span>}</p>
       )}
-      <Findings findings={check.findings} />
+      <Findings findings={mistakesOf(check.findings)} />
+      <LeftToDo findings={check.findings} />
       <Lines title="Not checked" lines={check.not_checked} open={check.not_checked.length < 6} />
       <Lines title="Checked" lines={check.checked} />
       <Lines title="Remarks of the assistant that were not true" lines={check.dropped} />

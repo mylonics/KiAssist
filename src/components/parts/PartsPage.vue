@@ -1,14 +1,18 @@
 <script setup lang="ts">
 /** One place to find a part, look at it, and put it into the schematic. */
 import { computed, onMounted, ref, watch } from 'vue';
+import { useDesign } from '../../composables/useDesign';
 import { useKiCad } from '../../composables/useKiCad';
 import { useObserved } from '../../composables/useObserved';
 import { partsPage } from '../../composables/usePartsPage';
 import { useProject } from '../../composables/useProject';
-import { listed } from '../../shared/partWork';
+import { useWindow } from '../../composables/useWindow';
+import { count, listed, someOf } from '../../shared/partWork';
+import type { SelectedPart } from '../../types/backend';
 import CompareParts from './CompareParts.vue';
 import PartFoot from './PartFoot.vue';
 import PartHits from './PartHits.vue';
+import PartLoading from './PartLoading.vue';
 import PartUnknown from './PartUnknown.vue';
 import PartView from './PartView.vue';
 
@@ -20,6 +24,9 @@ partsPage.start();
 const box = ref<HTMLInputElement | null>(null);
 const chooser = ref<HTMLInputElement | null>(null);
 onMounted(() => box.value?.focus());
+/** A value such as "Conn_01x04" describes the symbol, and then only the user can say what to look for. */
+const unsaid = computed(() => Boolean(page.value.wanted && !page.value.wanted.search && !page.value.searched));
+watch(() => page.value.wanted, () => { if (unsaid.value) box.value?.focus(); });
 
 let timer: ReturnType<typeof setTimeout> | undefined;
 watch([() => references.value.join(' '), () => project.value?.path], ([names]) => {
@@ -27,13 +34,32 @@ watch([() => references.value.join(' '), () => project.value?.path], ([names]) =
   timer = setTimeout(() => void partsPage.look(names ? names.split(' ') : []), 250);
 }, { immediate: true });
 
-const selected = computed(() => {
-  const found = page.value.selected;
-  if (!found) return null;
-  const about = [found.value, found.size, found.mpn || found.lcsc || 'no part number'];
-  return { ...found, about: about.filter((text, index) => text && about.indexOf(text) === index).join(', ') };
-});
+const { tab } = useDesign();
+const { page: shownPage } = useWindow();
+/** What the parts are that a part is looked for. */
+const about = ({ value, size, mpn, lcsc }: SelectedPart) => (
+  [value, size, mpn || lcsc || 'no part number'].filter((text, index, all) => text && all.indexOf(text) === index).join(', ')
+);
+function backToList() {
+  partsPage.forgetWanted();
+  tab.value = 'parts';
+  shownPage.value = 'design';
+}
 const nothingYet = computed(() => !page.value.searched && !page.value.files.length && !page.value.shown);
+/** In a small window there is room for the list or for the part. */
+const onPart = computed(() => Boolean(nothingYet.value || page.value.shown || page.value.unknown || page.value.comparing || page.value.outcome));
+
+const filtering = ref(false);
+const filters = computed(() => {
+  const { maxPrice, quantity, order } = page.value;
+  return [maxPrice ? `Up to ${maxPrice} USD each` : 'Any price', count(quantity, 'piece'), order === 'price' ? 'cheapest first' : 'common parts first'].join(', ');
+});
+
+/** Parts of the design that still need a number, to begin with. */
+const { bom, busy, outdated, loadBom } = useDesign();
+const SHOWN = 5;
+const withoutNumber = computed(() => (project.value ? bom.value?.lines.filter(line => !line.mpn && !line.lcsc) ?? [] : []));
+onMounted(() => { if (project.value && nothingYet.value && (!bom.value || outdated.parts) && !busy.value) void loadBom(Boolean(bom.value?.cost)); });
 
 function search(event: Event) {
   (event.target as HTMLFormElement).querySelector('input')?.blur();
@@ -66,7 +92,7 @@ function left(event: DragEvent) {
 </script>
 
 <template>
-  <div :class="['parts', { dropping }]" @dragover.prevent="dropping = true" @dragleave="left" @drop.prevent="drop">
+  <div :class="['parts', { dropping, 'on-part': onPart, 'nothing-yet': nothingYet }]" @dragover.prevent="dropping = true" @dragleave="left" @drop.prevent="drop">
     <form class="find" role="search" @submit.prevent="search">
       <div class="row">
         <input
@@ -79,8 +105,9 @@ function left(event: DragEvent) {
         <input ref="chooser" type="file" multiple hidden accept=".zip,.kicad_sym,.kicad_mod,.lib,.mod,.step,.stp,.wrl" @change="chosen">
       </div>
       <div class="row wrap">
-        <span class="quiet">Part number, value, link, what it has to do, or a dropped file. Only these words are sent to JLCPCB.</span>
-        <span class="row push limits">
+        <span class="quiet">Only these words are sent to JLCPCB.</span>
+        <span v-if="!filtering" class="push quiet">{{ filters }} <button type="button" class="link" @click="filtering = true">Change</button></span>
+        <span v-else class="row push limits">
           <label>Up to <input
             class="field short" type="number" min="0.0001" step="any" placeholder="any" :value="page.maxPrice"
             @change="partsPage.set('maxPrice', Number(($event.target as HTMLInputElement).value) || ''); limit()"
@@ -93,12 +120,18 @@ function left(event: DragEvent) {
             <option value="common">Common parts first</option>
             <option value="price">Cheapest first</option>
           </select>
+          <button type="button" class="link" @click="filtering = false">Done</button>
         </span>
       </div>
-      <p v-if="references.length" class="here">
-        <span><b>{{ listed(references) }} {{ references.length > 1 ? 'are' : 'is' }} selected in KiCad.</b> {{ selected ? `${selected.about}.` : '' }}</span>
-        <button v-if="selected?.search" type="button" class="link" @click="partsPage.search(selected.search)">
-          Find {{ selected.mpn || selected.lcsc ? 'this part' : 'a part' }} for {{ listed(references) }}
+      <p v-if="page.wanted" class="here">
+        <span><b>A part for {{ listed(page.wanted.references) }} from the parts list.</b> {{ about(page.wanted) }}.{{ unsaid ? ' Its value names no part a shop knows. Write what you need above.' : '' }}</span>
+        <button type="button" class="link" @click="backToList">Back to the parts list</button>
+        <button type="button" class="link" @click="partsPage.forgetWanted()">Look for something else</button>
+      </p>
+      <p v-else-if="references.length" class="here">
+        <span><b>{{ listed(references) }} {{ references.length > 1 ? 'are' : 'is' }} selected in KiCad.</b> {{ page.selected ? `${about(page.selected)}.` : '' }}</span>
+        <button v-if="page.selected?.search" type="button" class="link" @click="partsPage.search(page.selected.search)">
+          Find {{ page.selected.mpn || page.selected.lcsc ? 'this part' : 'a part' }} for {{ listed(references) }}
         </button>
       </p>
       <p v-if="page.into" class="here">
@@ -111,8 +144,10 @@ function left(event: DragEvent) {
 
     <section class="part" aria-label="The part">
       <div class="body">
+        <button v-if="!nothingYet" type="button" class="link to-list" @click="partsPage.closePart()">← What was found</button>
         <CompareParts v-if="page.comparing" />
         <PartUnknown v-else-if="page.unknown" @file="chooser?.click()" />
+        <PartLoading v-else-if="page.opening" />
         <PartView v-else-if="page.part" :key="page.part.id" @file="chooser?.click()" />
         <div v-else-if="nothingYet && !page.busy" class="empty">
           <h2>Find a part</h2>
@@ -120,7 +155,17 @@ function left(event: DragEvent) {
             KiAssist looks in this design, in your libraries and KiCad’s, and at JLCPCB. You see the symbol, the footprint and the
             3D model before anything is saved.
           </p>
-          <p class="quiet">Files from a maker or a CAD site can be dropped anywhere on this page: ZIP, .kicad_sym, .kicad_mod, .lib, .step.</p>
+          <p class="quiet">Write a part number, a value, a link, or what the part has to do. Files from a maker or a CAD site can be dropped anywhere on this page: ZIP, .kicad_sym, .kicad_mod, .lib, .step.</p>
+          <template v-if="withoutNumber.length">
+            <h3>In this design without a part number</h3>
+            <ul class="list">
+              <li v-for="line in withoutNumber.slice(0, SHOWN)" :key="line.references[0]">
+                <span class="what"><b>{{ someOf(line.references) }}</b> <span class="quiet">{{ [line.value, line.footprint.split(':').pop()].filter(Boolean).join(', ') }}</span></span>
+                <button type="button" @click="partsPage.findFor(line.references)">Find a part</button>
+              </li>
+            </ul>
+            <p v-if="withoutNumber.length > SHOWN"><button type="button" class="link" @click="backToList">{{ withoutNumber.length - SHOWN }} more in the parts list</button></p>
+          </template>
         </div>
         <p v-else-if="!page.busy && !page.searching" class="quiet">Choose a part on the left.</p>
       </div>
@@ -137,6 +182,15 @@ function left(event: DragEvent) {
   grid-template-columns: 340px minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr);
   min-height: 0;
+}
+.nothing-yet {
+  grid-template-columns: minmax(0, 1fr);
+}
+.nothing-yet > .hits {
+  display: none;
+}
+.nothing-yet .empty {
+  margin-inline: auto;
 }
 .find {
   display: grid;
@@ -184,8 +238,30 @@ function left(event: DragEvent) {
 .empty {
   display: grid;
   gap: 8px;
-  max-width: 520px;
+  max-width: 600px;
   padding-top: 24px;
+}
+.empty h3 {
+  margin-top: 12px;
+}
+.to-list {
+  display: none;
+  margin-bottom: 10px;
+}
+@media (max-width: 900px) {
+  .parts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .on-part .hits,
+  .parts:not(.on-part) .part {
+    display: none;
+  }
+  .hits {
+    border: 0;
+  }
+  .to-list {
+    display: block;
+  }
 }
 .drop {
   position: absolute;

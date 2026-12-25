@@ -578,6 +578,16 @@ export interface BomLine {
   note: string;
   offer?: Offer & { buy: number; unit_price: number | null; cost: number | null; enough_stock: boolean };
   suggestions?: Offer[];
+  /** Parts of the design with the same value and footprint that have a part number. */
+  twin?: PartChoice;
+}
+
+/** A part number, and the parts of the design that get it or have it. */
+export interface PartChoice {
+  references: string[];
+  mpn: string;
+  manufacturer: string;
+  lcsc: string;
 }
 
 export interface Bom {
@@ -587,6 +597,8 @@ export interface Bom {
   excluded: BomLine[];
   part_count: number;
   missing: string[];
+  /** The same without the part numbers that are missing. */
+  missing_besides_numbers: string[];
   cost?: {
     currency: string;
     total: number;
@@ -970,6 +982,8 @@ export interface SessionInfo {
   started_at: string;
   last_at: string;
   message_count: number;
+  /** How many of them the user wrote. */
+  question_count: number;
   /** First user message (truncated). */
   title?: string;
 }
@@ -994,6 +1008,8 @@ export interface SessionMessageMeta {
   /** The plan as it was after this reply. */
   plan?: Plan;
   display_text?: string;
+  /** What the assistant got, when a button wrote the message and `display_text` is shown for it. */
+  asked?: string;
   cancelled?: boolean;
   error?: string;
   /** UI-created note (context Q&A, notices). */
@@ -1073,6 +1089,7 @@ export interface LibraryHealth {
   /** The parts whose small things a repair takes care of. */
   small_repairs: string[];
   no_datasheet: string[];
+  parts: { name: string; description: string }[];
   from_kicad: boolean;
   /** When the repair was that can be taken back, if there is one. */
   undo: string;
@@ -1124,7 +1141,7 @@ export interface BackendApi {
   // Chat API
   send_message: (message: string, model?: string) => Promise<SendMessageResult>;
   // Streaming API
-  start_stream_message: (message: string, model?: string | null, raw_mode?: boolean, replaceFromId?: string | null, selection?: KiCadSelection | null, images?: string[]) => Promise<StartStreamResult>;
+  start_stream_message: (message: string, model?: string | null, raw_mode?: boolean, replaceFromId?: string | null, selection?: KiCadSelection | null, images?: string[], shown?: string) => Promise<StartStreamResult>;
   /** Add to the running reply; `code` is "finished" when there is none any more. */
   correct_stream: (message: string, selection?: KiCadSelection | null, images?: string[]) => Promise<ApiResult & { correction_id?: string; code?: string }>;
   withdraw_correction: (correctionId: string) => Promise<ApiResult>;
@@ -1207,6 +1224,8 @@ export interface BackendApi {
   place_library_symbol: (libId: string, near: string) => Promise<PlacedPart>;
   place_missing_units: (reference: string) => Promise<PlacedPart>;
   use_part_for: (references: string[], mpn: string, manufacturer: string, lcsc: string, datasheet: string) => Promise<PlacedPart>;
+  /** Several part numbers as one change. */
+  use_parts: (choices: PartChoice[]) => Promise<PlacedPart>;
   look_at_placed: (reference: string) => Promise<ApiResult & { pins?: number; open_pins?: string[]; missing_units?: number[]; has_board?: boolean }>;
   get_bom: (boards: number, prices: boolean) => Promise<ApiResult & { bom?: Bom }>;
   save_bom: (boards: number, style: 'general' | 'jlcpcb') => Promise<ApiResult & { path?: string }>;

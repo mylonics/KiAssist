@@ -111,6 +111,8 @@ class BomLine:
     offer: Optional[Offer] = None
     #: Parts the user can choose from.  Never used without asking.
     suggestions: List[Offer] = field(default_factory=list)
+    #: The line of the design with the same value and footprint, when that one has a part number and this one has not.
+    twin: Optional[BomLine] = None
 
     @property
     def quantity(self) -> int:
@@ -174,14 +176,15 @@ class Bom:
     project_dir: Optional[Path] = None
     has_offers: bool = False
 
-    def missing(self) -> List[str]:
-        """Say in sentences what is not known about the parts."""
+    def missing(self, numbers: bool = True) -> List[str]:
+        """Say in sentences what is not known about the parts, with or without the part numbers that are missing."""
         said = list(self.notes)
         for line in self.lines:
             who = f"{listed(line.references)} ({', '.join(filter(None, (line.value or 'no value', line.package)))})"
             has = "has" if line.quantity == 1 else "have"
             if not line.has_part_number:
-                said.append(f"{who} {has} no part number.{' ' + line.note if line.note else ''}")
+                if numbers:
+                    said.append(f"{who} {has} no part number.{' ' + line.note if line.note else ''}")
             elif line.status in ("not_found", "unclear", "no_answer"):
                 said.append(f"{who}: {line.note}")
             if not line.footprint:
@@ -322,6 +325,7 @@ def _name_twins(lines: List[BomLine]) -> None:
             if other.has_part_number and (other.value, other.footprint) == (line.value, line.footprint)
         ]
         if len(twins) == 1:
+            line.twin = twins[0]
             number = twins[0].mpn or twins[0].lcsc
             line.note = f"{listed(twins[0].references, 3)} with the same value and footprint: {number}."
 
@@ -458,6 +462,10 @@ def buying_details(part: Part) -> Dict[str, Any]:
     line = _line_of(part)
     # A value like "Conn_01x04" describes the symbol, and no shop knows it.
     value = "" if re.match(r"(?i)conn_|~?$", line.value) else line.value
+    # A word such as "green" says something only with what the part is.
+    kind = part.lib_id.rpartition(":")[2].replace("_", " ")
+    if value and not re.search(r"\d", value) and kind and kind.lower() != value.replace("_", " ").lower():
+        value = " ".join(filter(None, (kind, value, _size_of(line))))
     return {
         "value": line.value, "size": _size_of(line), "package": line.package, "mpn": line.mpn, "manufacturer": line.manufacturer,
         "lcsc": line.lcsc, "search": line.mpn or _search_of(line, True) or value,

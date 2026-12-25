@@ -68,8 +68,8 @@ header {
   border-color: transparent;
 }
 .tabs button[aria-current] {
-  border-color: var(--line);
-  background: var(--raised);
+  background: var(--tint);
+  color: var(--accent);
   font-weight: 600;
 }
 </style>

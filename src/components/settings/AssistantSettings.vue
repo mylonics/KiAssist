@@ -25,7 +25,9 @@ const ABOUT: Record<string, string> = {
 };
 const about = (info: ProviderInfo) => ABOUT[info.id] ?? (info.agent
   ? `Your subscription, through ${info.agent.program} on this computer` : 'An API key. You pay for what you use');
-const state = (info: ProviderInfo) => (info.ready ? 'Ready' : info.agent?.checking ? 'Looking…' : 'Not set up');
+const state = (info: ProviderInfo) => (
+  info.ready ? 'Ready' : info.agent?.checking ? 'Looking…' : info.has_key && info.key_min_length ? 'Key not accepted' : 'Not set up'
+);
 
 const value = (event: Event) => (event.target as HTMLSelectElement).value;
 
@@ -92,7 +94,7 @@ onMounted(() => {
   <h3>Ways to have an assistant</h3>
   <ul class="list">
     <li v-for="info in providers" :key="info.id" :class="{ open: open === info.id }">
-      <span :class="['state', info.ready ? 'good' : 'quiet']">{{ state(info) }}</span>
+      <span :class="['state', info.ready ? 'good' : info.has_key && info.key_min_length ? 'bad' : 'quiet']">{{ state(info) }}</span>
       <span class="what"><b>{{ info.name }}</b><br><span class="quiet">{{ about(info) }}</span></span>
       <button v-if="info.ready && info.id !== selectedProvider" type="button" :disabled="switchingProvider" @click="setProvider(info.id)">Use it</button>
       <button type="button" :aria-expanded="open === info.id" @click="open = open === info.id ? '' : info.id">

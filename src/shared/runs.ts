@@ -1,5 +1,5 @@
 /** Keeps a copy of a run up to date with the backend's events. */
-import type { BackendEvent, RunPart, RunState, SessionMessage, StreamToolEntry } from '../types/backend';
+import type { BackendEvent, Plan, RunPart, RunState, SessionMessage, StreamToolEntry } from '../types/backend';
 
 /** Apply *event* to *run*; events of other runs change nothing. */
 export function applyEvent(run: RunState, event: BackendEvent): void {
@@ -91,4 +91,11 @@ export function savedPieces({ content, meta }: SessionMessage): Piece[] {
   const steps = meta?.tool_history ?? [];
   const text: RunPart[] = content ? [{ type: 'text', text: content }] : [];
   return piecesOf(meta?.parts ?? [...text, ...steps.map((_, index) => ({ type: 'tool' as const, index }))], steps);
+}
+
+/** Where a plan is: the step that is worked on, or how many are finished. */
+export function planState({ steps }: Plan): string {
+  const now = steps.findIndex(step => step.state === 'doing');
+  if (now >= 0) return `Step ${now + 1} of ${steps.length}: ${steps[now].text}`;
+  return `${steps.filter(step => step.state === 'done' || step.state === 'skipped').length} of ${steps.length} done`;
 }

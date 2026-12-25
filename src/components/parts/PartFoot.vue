@@ -88,13 +88,23 @@ const placeLabel = computed(() => {
   if (!comparison || savedAs || existing === 'use') return `P${place}`;
   return existing === 'update' ? `Update and p${place}` : existing === 'replace' ? `Replace and p${place}` : `Save and p${place}`;
 });
-/** Parts of the same kind that are selected can take its number. */
+/** Parts of the same kind that are selected, or that a part is looked for, can take its number. */
 const sameKind = computed(() => {
-  const { selected, part: now } = page.value;
+  const { wanted, part: now } = page.value;
+  const selected = wanted ?? page.value.selected;
   if (!selected || !now || !(now.mpn || now.lcsc)) return null;
-  const fits = selected.references.every(reference => reference.replace(/\d.*$/, '') === now.prefix);
+  // Libraries name a kind differently, such as LED and D, and then the user knows what they looked for.
+  const fits = Boolean(wanted) || selected.references.every(reference => reference.replace(/\d.*$/, '') === now.prefix);
   return fits && selected.mpn.toUpperCase() !== now.mpn.toUpperCase() ? selected : null;
 });
+/** The part was looked for because of them, so taking its number is what the user came for. */
+const meant = computed(() => Boolean(sameKind.value) && (Boolean(page.value.wanted) || page.value.searched === sameKind.value?.search));
+const useTitle = computed(() => `Writes ${part.value?.mpn || part.value?.lcsc} into the symbol. Its footprint stays`);
+function backToList() {
+  partsPage.forgetWanted();
+  tab.value = 'parts';
+  shownPage.value = 'design';
+}
 const left = computed(() => (outcome.value?.kind === 'placed' ? outcome.value.left : null));
 const leftText = computed(() => {
   const now = left.value;
@@ -125,7 +135,7 @@ const show = (names: string[]) => void backend.show_in_kicad(names, [], [], fals
         <span class="quiet">{{ outcome.inFile ? ' It is saved in the file, because the schematic is not open in KiCad.' : '' }} {{ leftText || (left ? '' : 'Looking at what is left to do…') }}</span>
       </span>
       <button v-if="left?.missingUnits.length" type="button" @click="partsPage.placeMissingUnits()">Place {{ left.missingUnits.length > 1 ? 'the others' : 'the other one' }}</button>
-      <button v-if="canAsk && left?.openPins.length" type="button" @click="ask(connectRequest(outcome.reference))">Draft its connections</button>
+      <button v-if="canAsk && left?.openPins.length" type="button" @click="ask(connectRequest(outcome.reference), `Draft the connections of ${outcome.reference}`)">Draft its connections</button>
       <button v-if="left?.hasBoard" type="button" @click="draftBoard">Draft the board update</button>
       <button v-if="!outcome.inFile" type="button" @click="show([outcome.reference])">Show</button>
       <button v-if="outcome.draftId" type="button" @click="partsPage.undo(outcome.draftId)">Undo</button>
@@ -135,7 +145,8 @@ const show = (names: string[]) => void backend.show_in_kicad(names, [], [], fals
     <template v-else-if="outcome?.kind === 'used'">
       <span class="to" role="status"><b>{{ listed(outcome.references) }} {{ outcome.references.length > 1 ? 'have' : 'has' }} the part number {{ outcome.number }} now.</b></span>
       <button v-if="outcome.draftId" type="button" @click="partsPage.undo(outcome.draftId)">Undo</button>
-      <button type="button" class="link" @click="partsPage.back()">Back to the part</button>
+      <button v-if="page.wanted" type="button" class="primary" @click="backToList">Back to the parts list</button>
+      <button v-else type="button" class="link" @click="partsPage.back()">Back to the part</button>
     </template>
 
     <template v-else-if="part">
@@ -159,14 +170,17 @@ const show = (names: string[]) => void backend.show_in_kicad(names, [], [], fals
         <span v-if="reason" class="quiet">{{ reason }}</span>
         <span v-else-if="!schematicOpen && part.has_symbol" class="quiet">The schematic is not open in KiCad, so the part goes into its file.</span>
       </span>
-      <button v-if="sameKind" type="button" :title="`Writes ${part.mpn || part.lcsc} into the symbol. Its footprint stays`" @click="partsPage.useFor(sameKind.references)">
-        Use for {{ listed(sameKind.references) }}
-      </button>
+      <!-- The main button is always the last one. -->
+      <button v-if="sameKind && !meant" type="button" :title="useTitle" @click="partsPage.useFor(sameKind.references)">Use for {{ listed(sameKind.references) }}</button>
       <button
         v-if="target !== KEEP && outcome?.kind !== 'saved'" type="button"
         :disabled="Boolean(page.targetProblem) || Boolean(page.comparison) && page.existing === 'use'" @click="partsPage.save()"
       >Only save</button>
-      <button type="button" class="primary" :disabled="Boolean(reason)" @click="partsPage.place(near)">{{ placeLabel }}</button>
+      <button type="button" :class="{ primary: !meant }" :disabled="Boolean(reason)" @click="partsPage.place(near)">{{ placeLabel }}</button>
+      <button
+        v-if="sameKind && meant" type="button" class="primary" :title="useTitle"
+        @click="partsPage.useFor(sameKind.references)"
+      >Use for {{ listed(sameKind.references) }}</button>
     </template>
   </div>
 </template>

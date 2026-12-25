@@ -5,7 +5,7 @@ import type { ProviderInfo } from '../../types/backend';
 import { useProviders } from '../../composables/useProviders';
 
 const props = defineProps<{ info: ProviderInfo }>();
-const { loadProviders, saveApiKey, refreshProviderModels, saveLocalBaseUrl, setEffort, detectedLocalModels } = useProviders();
+const { providers, providerReady, loadProviders, setProvider, saveApiKey, refreshProviderModels, saveLocalBaseUrl, setEffort, detectedLocalModels } = useProviders();
 
 const EFFORT: Record<string, string> = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Maximum' };
 
@@ -30,19 +30,36 @@ async function run(work: () => Promise<{ problem?: string | null; said?: string 
   problem.value = result.problem ?? '';
   said.value = result.said ?? '';
 }
+/** Let this one answer if nobody can yet, and say so. */
+async function takeOver(): Promise<string> {
+  if (providerReady.value) return '';
+  await setProvider(props.info.id);
+  return ` ${props.info.name} answers from now on.`;
+}
+/** Ask the provider something, to see if it accepts the key. */
+const tryKey = async (saved = '') => {
+  const failed = await refreshProviderModels(props.info.id);
+  if (!failed) return { said: `The key works.${await takeOver()}${saved}` };
+  await loadProviders();
+  const now = providers.value.find(one => one.id === props.info.id);
+  return now?.ready ? { said: `The key is saved, but it could not be tried: ${failed}${saved}` } : { problem: failed };
+};
 const saveKey = () => run(async () => {
   const key = text.value.trim(), wrong = wrongKey(key);
   if (wrong) return { problem: wrong };
   const saved = await saveApiKey(props.info.id, key);
   if (!saved.ok) return { problem: saved.error || 'The key was not saved.' };
   text.value = '';
-  return { said: saved.warning || 'The key is saved.' };
+  return tryKey(saved.warning ? ` ${saved.warning}` : '');
 });
 const saveAddress = () => run(async () => {
   const wrong = await saveLocalBaseUrl(text.value.trim());
-  return wrong ? { problem: wrong } : { said: 'The address is saved.' };
+  if (wrong) return { problem: wrong };
+  const failed = await refreshProviderModels(props.info.id);
+  return failed ? { problem: `The address is saved, but the server does not answer. ${failed}` } : { said: `The address is saved.${await takeOver()}` };
 });
 const look = () => run(async () => ({ problem: await refreshProviderModels(props.info.id) }));
+const tryAgain = () => run(() => tryKey());
 </script>
 
 <template>
@@ -83,12 +100,13 @@ const look = () => run(async () => ({ problem: await refreshProviderModels(props
         <a v-if="info.key_url" :href="info.key_url" target="_blank" rel="noopener">Get a key</a>{{ info.key_url ? ', and paste it here. ' : '' }}It is kept in
         your computer’s store for passwords{{ info.has_key ? '. There is one already. A new one takes its place.' : '.' }}
       </p>
+      <p v-if="info.has_key && !info.ready && !problem" class="problem">{{ info.not_ready_reason }}</p>
       <form class="row" @submit.prevent="saveKey">
         <input v-model="text" class="field" type="password" :aria-label="`API key for ${info.name}`" placeholder="API key" autocomplete="off">
-        <button class="primary" :disabled="working || !text.trim()">Save the key</button>
+        <button class="primary" :disabled="working || !text.trim()">{{ working && text ? 'Trying it…' : 'Save the key' }}</button>
       </form>
       <div v-if="info.has_key" class="row">
-        <button type="button" :disabled="working" @click="look">{{ working ? 'Loading…' : 'Load the models it can use' }}</button>
+        <button type="button" :disabled="working" title="Asks for the models that it can use" @click="tryAgain">{{ working ? 'Trying it…' : 'Try the key' }}</button>
       </div>
     </template>
 

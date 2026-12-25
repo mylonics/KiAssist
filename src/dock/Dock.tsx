@@ -1,6 +1,7 @@
 /** The dock: a chat beside KiCad that knows what is selected there, and pages for parts, the board and the check. */
 import { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import { place } from '../shared/backend';
+import { errorsOf } from '../shared/findings';
 import { piecesOf } from '../shared/runs';
 import type { SessionMessage } from '../types/backend';
 import { Asking, PlanProgress } from './Asking';
@@ -49,9 +50,9 @@ function Tabs() {
   const board = useBoard();
   const { hasBoardPage, project } = dock;
   useEffect(() => { if (hasBoardPage && project) void board.read(); }, [board, hasBoardPage, project]);
-  const errors = dock.check?.findings.filter(finding => finding.severity === 'error').length ?? 0;
+  const errors = errorsOf(dock.check?.findings ?? []).length;
   const hints = {
-    chat: dock.view !== 'chat' && (dock.run?.approval || dock.run?.question) ? 'waits for you' : '',
+    chat: dock.view === 'chat' || !dock.busy ? '' : dock.run?.approval || dock.run?.question ? 'waits for you' : '…',
     parts: '',
     board: board.count ? String(board.count) : '',
     check: dock.check?.running ? '…' : errors ? String(errors) : '',
@@ -102,6 +103,15 @@ function Notice() {
         {dock.provider.not_ready_reason || 'No AI model is set up.'}{' '}
         <button type="button" className="link" onClick={() => dock.openMainWindow()}>Set it up in KiAssist</button>
         {dock.provider.agent && <> or <button type="button" className="link" onClick={() => dock.checkProvider()}>check again</button></>}
+      </p>
+    );
+  }
+  const waiting = dock.queue.filter(draft => draft.apart).length;
+  if (waiting > 0 && dock.view !== 'chat') {
+    return (
+      <p className="notice" role="status">
+        The assistant does {waiting === 1 ? 'this' : `these ${waiting} things`} after the running reply.{' '}
+        <button type="button" className="link" onClick={() => dock.show('chat')}>Go to the chat</button>
       </p>
     );
   }

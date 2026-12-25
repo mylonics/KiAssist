@@ -199,7 +199,7 @@ function Placed({ outcome }: { outcome: Outcome & { kind: 'placed' } }) {
               <li className="split">
                 <span>{free === left.pins ? `The ${count(free, 'pin')}` : `${count(free, 'pin')} of ${left.pins}`} {free > 1 ? 'are' : 'is'} not connected</span>
                 {canAsk && (
-                  <button type="button" onClick={() => dock.ask(connectRequest(reference))}>
+                  <button type="button" onClick={() => dock.ask(connectRequest(reference), `Draft the connections of ${reference}`)}>
                     Draft it
                   </button>
                 )}
@@ -268,6 +268,8 @@ function Place({ part, near }: { part: LoadedPart; near: string }) {
   const where = parts.intoProject ? `this project, ${parts.library}` : parts.library;
   // The number of a resistor does not belong into a chip.
   const same = selected && selected.references.every(reference => prefixOf(reference) === part.prefix) ? selected : null;
+  /** The part was looked for because of them. */
+  const meant = Boolean(same) && parts.words.trim() === same?.search;
   const open = dock.documents.some(document => document.kind === 'schematic');
   const label = part.mismatch ? 'Place it anyway' : near && !inKiCad ? `Place next to ${near}` : open || inKiCad ? 'Place in the sheet' : 'Place in the schematic';
   if (!part.has_symbol) {
@@ -283,11 +285,11 @@ function Place({ part, near }: { part: LoadedPart; near: string }) {
       {reason && <p className="quiet">{reason}</p>}
       {warnings.map(warning => <p key={warning} className="warning">{warning}</p>)}
       {outcome?.kind === 'saved' && <p role="status"><b>Saved.</b> It is in {outcome.libId.split(':')[0]}.</p>}
-      {same && <UseFor selected={same} part={part} />}
+      {same && <UseFor selected={same} part={part} primary={meant} />}
       <div className="actions">
         {parts.alreadyThere ? (
           <>
-            <button type="button" className={same ? '' : 'primary'} disabled={Boolean(reason)} onClick={() => parts.place(near, 'use')}>{label}</button>
+            <button type="button" className={meant ? '' : 'primary'} disabled={Boolean(reason)} onClick={() => parts.place(near, 'use')}>{label}</button>
             {outcome?.kind !== 'saved' && !inKiCad && Boolean(comparison?.adds.length) && (
               <button type="button" disabled={Boolean(reason)} onClick={() => parts.place(near, 'update')}>Update it first</button>
             )}
@@ -297,7 +299,7 @@ function Place({ part, near }: { part: LoadedPart; near: string }) {
           </>
         ) : (
           <>
-            <button type="button" className={same ? '' : 'primary'} disabled={Boolean(reason)} onClick={() => parts.place(near)}>{label}</button>
+            <button type="button" className={meant ? '' : 'primary'} disabled={Boolean(reason)} onClick={() => parts.place(near)}>{label}</button>
             <button type="button" disabled={Boolean(reason)} onClick={() => parts.save()}>Only save</button>
           </>
         )}
@@ -313,7 +315,7 @@ function Place({ part, near }: { part: LoadedPart; near: string }) {
   );
 }
 
-function UseFor({ selected, part }: { selected: SelectedPart; part: LoadedPart }) {
+function UseFor({ selected, part, primary }: { selected: SelectedPart; part: LoadedPart; primary: boolean }) {
   const parts = useParts();
   const number = parts.offer?.mpn || part.mpn;
   const names = listed(selected.references);
@@ -323,7 +325,7 @@ function UseFor({ selected, part }: { selected: SelectedPart; part: LoadedPart }
   return (
     <>
       {other && <p className="warning">This part is {size}, but {names} {selected.references.length > 1 ? 'have' : 'has'} a footprint for {selected.size}.</p>}
-      <button type="button" className="primary" onClick={() => parts.useFor(selected.references)}>Use for {names}</button>
+      <button type="button" className={primary ? 'primary' : ''} onClick={() => parts.useFor(selected.references)}>Use for {names}</button>
       <p className="quiet">Writes {number} into {names}. The footprint stays {selected.package || 'empty'}.</p>
     </>
   );
