@@ -18,7 +18,7 @@ from .findings import Finding, Report
 from .kinds import (
     Fet, Link, capacitors_on, chip_size, described, devices, fets, is_rail, is_reference, joined, kind_of,
     leaves_board, led_poles, library_name, listed, named_voltage, part_number, pin_name, pin_names, pins_of,
-    polarity, poles, rail_behind, rating_of, resistors_on, shown, supply_pins, value_of,
+    polarity, poles, protects, rail_behind, rating_of, resistors_on, shown, supply_pins, value_of,
 )
 from .power_tree import Voltage, feedbacks, power_tree, voltages
 from .values import format_value, parse_value
@@ -354,7 +354,7 @@ def missing_decoupling(circuit: Circuit) -> Report:
     report, fine = Report(), set()
     bare: Dict[str, List[Pin]] = {}
     for part in circuit.parts.values():
-        if part.dnp or kind_of(part) not in ("ic", "oscillator") or _protects(part):
+        if part.dnp or kind_of(part) not in ("ic", "oscillator") or protects(part):
             continue
         for pin in supply_pins(part):
             if is_reference(circuit, pin.net) or pin.kind not in ("power_in", "unspecified"):
@@ -379,11 +379,6 @@ def missing_decoupling(circuit: Circuit) -> Report:
                               "with at least one capacitor; "
                               "how close they are to the pins only the board shows")
     return report
-
-
-def _protects(part: Part) -> bool:
-    """Say if a part only guards against ESD, and draws nothing."""
-    return bool(re.search(r"\bTVS|ESD|TPD\d|PRTR|USBLC|RCLAMP|IP4\d{3}|SRV05", described(part), re.IGNORECASE))
 
 
 def unfed_supplies(circuit: Circuit) -> Report:
@@ -834,7 +829,7 @@ def _cc_state(circuit: Circuit, pin: Pin) -> Tuple[str, str]:
         return "none", f"{shown(pin)} is not connected"
     line = joined(circuit, pin.net, 100)
     links = [link for net in line for link in resistors_on(circuit, net) if link.net not in line]
-    if any(not _protects(chip) for chip in devices(circuit, line)):
+    if any(not protects(chip) for chip in devices(circuit, line)):
         return "chip", ""
     down = [link for link in links if is_reference(circuit, link.net)]
     up = [link for link in links if rail_behind(circuit, link.net)]

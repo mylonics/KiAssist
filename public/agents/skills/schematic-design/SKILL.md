@@ -7,7 +7,7 @@ description: Conventions for drawing readable schematics and adding a circuit bl
 
 Follow what the project does already, then `KIASSIST.md`, then this list.
 
-- Look for a ready circuit with `block_list` first (group `blocks`, get it with `load_tools`). `block_draft` draws it with its values worked out.
+- Look for a ready circuit with `block_list` first. The action `add_ready` draws it with its values worked out.
 - Otherwise draw each function with one `add_block`; it chooses places and wires. Look at the picture of the draft, and correct what `hard_to_read` lists before you place it.
 - Build one function per draft: a regulator with its capacitors and divider, a connector with its protection. The user can judge and undo it as a whole.
 - A circuit of its own that would crowd the sheet, or that is needed several times, goes on a sheet below: `add_sheet`, its parts with `sheet`, hierarchical labels for the signals, then `add_sheet_pins` and `connect`. All of it fits in one draft.
@@ -18,5 +18,5 @@ Follow what the project does already, then `KIASSIST.md`, then this list.
 - Give each part a value and a footprint. Values with units people know: 100nF, 4.7k, 22uH.
 - Work out values with `calculate`, and say how, for those that matter, such as a divider or a current limit.
 - Give each supply, the ground and the programming lines a test point, unless a connector already makes them easy to reach.
-- When the user is happy with a circuit they will need again, offer to keep it with `block_save`.
+- When the user is happy with a circuit they will need again, offer to keep it with `block_save` (group `blocks`).
 - KiCad gives references itself. Use the ones the draft reports.

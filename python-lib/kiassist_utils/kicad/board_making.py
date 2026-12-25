@@ -64,7 +64,6 @@ def _reference(footprint: Any) -> str:
 def add_outline(
     board: Any, width: Optional[float] = None, height: Optional[float] = None, x: Optional[float] = None,
     y: Optional[float] = None, corner_radius: float = 0, replace: bool = False, points: Sequence[Any] = (),
-    notes: Optional[List[str]] = None,
 ) -> str:
     """Draw a board edge: a rectangle, or a polygon with *points*.
 
@@ -72,7 +71,6 @@ def add_outline(
         x, y:    Top left corner of a rectangle.  Without them it goes around the middle of the parts.
         replace: Remove the outline that is there, with its cutouts.
         points:  Corners, each ``[x, y]``.
-        notes:   Gets what the user should know besides the sentence returned.
     """
     from kipy.board_types import BoardRectangle
     from kipy.geometry import Vector2
@@ -81,7 +79,7 @@ def add_outline(
     if points:
         if not (width is height is x is y is None):
             raise EditError("Give either points, or width and height.")
-        return _add_polygon(board, points, corner_radius, replace, notes)
+        return _add_polygon(board, points, corner_radius, replace)
     if width is None or height is None:
         raise EditError("Give width and height, or points.")
     wide, high, radius = _nm(width, "width"), _nm(height, "height"), _nm(corner_radius, "corner_radius")
@@ -108,13 +106,12 @@ def add_outline(
     shape.proto.shape.rectangle.corner_radius.value_nm = radius
     shape.attributes.stroke.width = round(_LINE_MM * MM)
     board.create_items(shape)
-    _note_outside(board, edge, notes)
     rounded_ = f" with {mm(radius):g} mm round corners" if radius else ""
     verb = "Replace the board outline by one of" if old else "Draw a board outline of"
     return f"{verb} {_size(edge)}{rounded_} at {mm(left):g}, {mm(top):g}"
 
 
-def _add_polygon(board: Any, points: Sequence[Any], radius: float, replace: bool, notes: Optional[List[str]]) -> str:
+def _add_polygon(board: Any, points: Sequence[Any], radius: float, replace: bool) -> str:
     corners = _corners_from(points)
     if _crosses_itself(corners):
         raise EditError("The outline crosses itself. Give the points in order, along the edge.")
@@ -124,7 +121,6 @@ def _add_polygon(board: Any, points: Sequence[Any], radius: float, replace: bool
         board.remove_items(old)
     draw_edge(board, Outline(path, (), ()), (0, 0), round(_LINE_MM * MM))
     box = Box.around(corners)
-    _note_outside(board, box, notes)
     verb = "Replace the board outline by one" if old else "Draw a board outline"
     return f"{verb} with {len(corners)} corners in {_size(box)} at {mm(box.left):g}, {mm(box.top):g}"
 
@@ -177,11 +173,14 @@ def _middle_of_parts(board: Any, wide: int, high: int) -> Tuple[int, int]:
     return left + wide // 2, top + high // 2
 
 
-def _note_outside(board: Any, edge: Box, notes: Optional[List[str]]) -> None:
-    outside = sorted(name or "a part without a reference" for name, box in _part_boxes(board) if not edge.contains(box))
-    if outside and notes is not None:
-        more = f" and {len(outside) - 20} more" if len(outside) > 20 else ""
-        notes.append(f"Not completely inside the outline: {', '.join(outside[:20])}{more}.")
+def parts_outside(board: Any) -> str:
+    """Say which parts are not completely inside the outline, or return ``""``."""
+    edge = _outline_box(_outline_shapes(board))
+    outside = sorted(
+        name or "a part without a reference" for name, box in _part_boxes(board) if edge and not edge.contains(box)
+    )
+    more = f" and {len(outside) - 20} more" if len(outside) > 20 else ""
+    return f"Not completely inside the outline: {', '.join(outside[:20])}{more}." if outside else ""
 
 
 def fit_enclosure(
@@ -217,8 +216,6 @@ def fit_enclosure(
     if old:
         board.remove_items(old)
     draw_edge(board, outline, at, round(_LINE_MM * MM))
-    edge = Box(at[0] - _nm(wide / 2, "width"), at[1] - _nm(high / 2, "height"), at[0] + _nm(wide / 2, "width"), at[1] + _nm(high / 2, "height"))
-    _note_outside(board, edge, notes)
 
     def absolute(px: float, py: float) -> List[float]:
         return [mm(at[0]) + px, mm(at[1]) + py]

@@ -7,12 +7,13 @@ in millimetres from the corner of the page, as KiCad shows them.
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..cancellation import Cancelled, is_cancelled
+from ..kicad_parser.models import Position
 from ..kicad_parser.pcb import PCBBoard
-from ..kicad_parser.sexpr import parse
-from .board_making import add_keepout, add_mounting_holes, add_outline, add_zone, fit_enclosure
+from .board_making import add_keepout, add_mounting_holes, add_outline, add_zone, fit_enclosure, parts_outside
 from .board_rules import RULE_EDITS, RuleEditor
 from .board_space import free_space
 from .changeset import sheet_key
@@ -47,6 +48,7 @@ SYNC = "update_from_schematic"
 _SYNC_EDIT = {SYNC: ((), ("delete_extra",))}
 
 _SIDES = ("front", "back")
+_OUTLINES = ("add_outline", "fit_enclosure")
 #: How much farther from its pin a part may go to keep clear of tracks.
 _DETOUR_MM = 1.0
 
@@ -58,6 +60,7 @@ class BoardEditor:
         self._board = board
         #: Things the user should know that are not errors.
         self.notes: List[str] = []
+        self._forget()
         rules = RuleEditor(board, self._net, self.notes)
         self._handlers: Dict[str, Callable[..., str]] = {
             name: getattr(rules, name) if name in RULE_EDITS else getattr(self, f"_{name}") for name in EDITS
@@ -78,12 +81,55 @@ class BoardEditor:
                 action = edit.get("action", "?") if isinstance(edit, dict) else "?"
                 reason = getattr(exc, "raw_message", "") or str(exc)
                 raise EditError(f"Change {number} ({action}): {reason}") from None
+            if edit["action"] != "move_footprint":
+                self._forget()
+        # Often the parts are moved into a new outline by the changes after it.
+        if any(edit["action"] in _OUTLINES for edit in edits) and (outside := parts_outside(self._board)):
+            self.notes.append(outside)
         return done
+
+    # ---------------------------------------------------------- what is known
+
+    # Asking KiCad for all parts or tracks, and reading the whole board, takes a
+    # part of a second each on a large board, and often many parts move at once.
+    # So the answers are kept, moves are followed, and any other change ends them.
+
+    def _forget(self) -> None:
+        self._parts: Optional[List[Any]] = None
+        self._ends: Optional[Counter[Tuple[int, int]]] = None
+        self._read: Optional[PCBBoard] = None
+
+    def _footprints(self) -> List[Any]:
+        if self._parts is None:
+            self._parts = list(self._board.get_footprints())
+        return self._parts
+
+    def _board_now(self) -> PCBBoard:
+        """Return the board with the changes made until now."""
+        if self._read is None:
+            self._read = PCBBoard.from_text(self._board.get_as_string())
+        return self._read
+
+    def _follow(self, footprint: Any) -> None:
+        """Take over where *footprint* is after it was moved."""
+        if self._parts is not None:
+            self._parts = [footprint if part.id.value == footprint.id.value else part for part in self._parts]
+        if self._read is None:
+            return
+        parts, uuid = self._read.footprints, footprint.id.value
+        number = next((n for n, part in enumerate(parts) if part.uuid == uuid), None)
+        if number is None or parts[number].has_areas:
+            self._read = None
+            return
+        parts[number] = parts[number].moved(
+            Position(footprint.position.x / MM, footprint.position.y / MM, footprint.orientation.degrees),
+            "B.Cu" if _side(footprint) == "back" else "F.Cu",
+        )
 
     # ------------------------------------------------------------- finding
 
     def _footprint(self, reference: str) -> Any:
-        footprints = self._board.get_footprints()
+        footprints = self._footprints()
         found = [f for f in footprints if _reference(f) == reference]
         if len(found) > 1:
             raise EditError(f"The board has {len(found)} footprints called {reference}.")
@@ -161,11 +207,11 @@ class BoardEditor:
             )
         if rotation is not None:
             footprint.orientation = Angle.from_degrees(rotation)
-        self._board.update_items(footprint)
+        now = (self._board.update_items(footprint) or [footprint])[0]
+        self._follow(now)
         if attached:
             ends = "1 track end" if attached == 1 else f"{attached} track ends"
             self.notes.append(f"Tracks do not follow {reference}; {ends} stayed where its pads were.")
-        now = self._footprint(reference)
         turned = f", turned to {now.orientation.degrees:g}°" if rotation is not None else ""
         flipped = f", on the {_side(now)}" if side is not None else ""
         return f"Move {reference} to {mm(now.position.x)}, {mm(now.position.y)}{turned}{flipped}{beside}"
@@ -177,11 +223,10 @@ class BoardEditor:
         """Return the closest place to *near* where *part* fits as the board is now, and how to say it."""
         if x is not None or y is not None:
             raise EditError("Give near, or x and y, not both.")
-        # The parts that were placed by the changes before this one count too.
-        board = PCBBoard._from_tree(parse(self._board.get_as_string()))
         try:
+            # The parts that were placed by the changes before this one count too.
             found = free_space(
-                board, str(near), part, side=side or "", project=self._board.document.project.path or None, rotation=rotation,
+                self._board_now(), str(near), part, side=side or "", project=self._board.document.project.path or None, rotation=rotation,
             )
         except KiCadError as exc:
             raise EditError(str(exc)) from None
@@ -195,10 +240,9 @@ class BoardEditor:
 
     def _attached(self, footprint: Any) -> int:
         """Return how many track ends are at the pads of *footprint*."""
-        pads = {(pad.position.x, pad.position.y) for pad in footprint.definition.pads}
-        return sum(
-            (end.x, end.y) in pads for track in self._board.get_tracks() for end in (track.start, track.end)
-        )
+        if self._ends is None:
+            self._ends = Counter((end.x, end.y) for track in self._board.get_tracks() for end in (track.start, track.end))
+        return sum(self._ends[pad] for pad in {(pad.position.x, pad.position.y) for pad in footprint.definition.pads})
 
     def _add_footprint(
         self, lib_id: str, x: Optional[float] = None, y: Optional[float] = None, near: str = "",
@@ -218,7 +262,7 @@ class BoardEditor:
         elif x is None or y is None:
             raise EditError("Give x and y, or near.")
         rotation, side = rotation or 0, side or "front"
-        if reference and any(_reference(f) == reference for f in self._board.get_footprints()):
+        if reference and any(_reference(f) == reference for f in self._footprints()):
             raise EditError(f"{reference} is already on the board.")
         try:
             footprint = self._board.place_footprint_from_library(
@@ -337,7 +381,7 @@ class BoardEditor:
         return f"Add a via for {on.name} at {x:g}, {y:g}"
 
     def _add_outline(self, **more: Any) -> str:
-        return add_outline(self._board, notes=self.notes, **more)
+        return add_outline(self._board, **more)
 
     def _fit_enclosure(self, **more: Any) -> str:
         return fit_enclosure(self._board, notes=self.notes, **more)

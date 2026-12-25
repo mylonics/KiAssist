@@ -41,6 +41,13 @@ class TestWhatChanged:
             "## Netlist", "no longer: - **+5V**: C1:1, U1:8", "GND: now with R1:2; now without C1:2",
         ]
 
+    def test_a_net_with_more_pins_than_the_summary_names(self):
+        many = _prompt(gnd="31 pins, among them U1:4, U2:4")
+        assert what_changed(many, _prompt(gnd="32 pins, among them U1:4, U3:4")).splitlines()[-1] == "GND: now 32 pins"
+        assert what_changed(many, _prompt(gnd="31 pins, among them U3:4")).splitlines()[-1] == "GND: now 31 pins, among them U3:4"
+        assert what_changed(_prompt(), many).splitlines()[-1] == "GND: now 31 pins"
+        assert what_changed(many, _prompt(gnd="U1:4, C1:2")).splitlines()[-1] == "GND: now U1:4, C1:2"
+
     def test_nothing(self):
         assert what_changed(_prompt(), _prompt()) == ""
         assert what_changed("## Parts (1)\na\nb", "## Parts (2)\nb\n\na") == ""

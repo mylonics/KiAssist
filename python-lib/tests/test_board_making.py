@@ -10,7 +10,7 @@ from typing import Any, Dict, List
 import pytest
 
 from kiassist_utils.kicad.board_edits import BoardEditor
-from kiassist_utils.kicad.board_making import _middle, add_mounting_holes, add_outline, add_zone
+from kiassist_utils.kicad.board_making import _middle, add_mounting_holes, add_outline, add_zone, parts_outside
 from kiassist_utils.kicad.changeset import apply_changes, compare, take_snapshot
 from kiassist_utils.kicad.cli import MIN_API_VERSION, find_kicad_cli, run_kicad_cli
 from kiassist_utils.kicad.schematic_edits import EditError
@@ -45,11 +45,11 @@ def test_parts_beside_the_board_do_not_pull_the_outline_away():
 @pytest.mark.kicad
 def test_outline(board_file):
     with windowless(board_file) as kicad:
-        board, notes = kicad.get_board(), []
-        assert add_outline(board, 60, 50, corner_radius=3, notes=notes) == (
+        board = kicad.get_board()
+        assert add_outline(board, 60, 50, corner_radius=3) == (
             "Draw a board outline of 60 x 50 mm with 3 mm round corners at 80, 75"
         )
-        assert notes == ["Not completely inside the outline: U1."]
+        assert parts_outside(board) == "Not completely inside the outline: U1."
         [shape] = board.get_shapes()
         assert shape.proto.shape.rectangle.corner_radius.value_nm == 3_000_000
 

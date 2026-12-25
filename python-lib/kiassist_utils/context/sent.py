@@ -64,6 +64,10 @@ def _differences(before: Sequence[str], after: Sequence[str]) -> List[str]:
     said = [*(f"no longer: {line}" for line in gone), *(f"now: {line}" for line in come)]
     for net in both:
         was, is_ = nets[0][net], nets[1][net]
+        if was[0].endswith(" pins") or is_[0].endswith(" pins"):
+            # Of a large net the summary has the number and some of the pins, so one that is missing there can still be on it.
+            said.append(f"{net}: now {is_[0] if is_[0].endswith(' pins') and is_[0] != was[0] else ', '.join(is_)}")
+            continue
         parts = (("now with", [pin for pin in is_ if pin not in was]), ("now without", [pin for pin in was if pin not in is_]))
         said.append(f"{net}: " + "; ".join(f"{word} {', '.join(pins)}" for word, pins in parts if pins))
     return said

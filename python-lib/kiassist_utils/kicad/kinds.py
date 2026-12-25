@@ -107,6 +107,11 @@ def is_powered(part: Part) -> bool:
     return kind in ("ic", "oscillator")
 
 
+def protects(part: Part) -> bool:
+    """Say if a part only guards against ESD, and draws nothing."""
+    return bool(re.search(r"\bTVS|ESD|TPD\d|PRTR|USBLC|RCLAMP|IP4\d{3}|SRV05", described(part), re.IGNORECASE))
+
+
 def may_leave_board(kind: str) -> bool:
     """Say if a net on such a part may go on where the schematic does not show it."""
     return kind in ("connector", "other", "battery", "source")

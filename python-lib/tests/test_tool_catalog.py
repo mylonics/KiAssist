@@ -7,13 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from kiassist_utils import mcp_server
+from kiassist_utils import blocks, mcp_server
 from kiassist_utils.ai.base import AIMessage, AIToolResult
 from kiassist_utils.context import skills
 from kiassist_utils.context.history import _entry_to_message, _message_to_entry
 from kiassist_utils.context.prompts import find_agents_dir
 from kiassist_utils.context.skills import list_skills, read_skill
 from kiassist_utils.kicad import board_edits, schematic_edits
+from kiassist_utils.kicad.check_hints import HINTS
 from kiassist_utils.tool_catalog import (
     CHAT_TOOLS, CORE_TOOLS, GROUPS, answer_chat_tool, build_tool_list, visible_tools,
 )
@@ -122,14 +123,18 @@ class TestInstructionsAreUpToDate:
 
     TEXTS = {"kicad-assistant": (find_agents_dir() / "kicad-assistant.md").read_text(encoding="utf-8")}
     TEXTS.update({skill.name: skill.instructions for skill in BUNDLED})
+    ACTIONS = {*schematic_edits.EDITS, *board_edits.EDITS, board_edits.SYNC, blocks.READY}
 
     @pytest.mark.parametrize("name", sorted(TEXTS))
     def test_names_in_code_marks_exist(self, name):
         known = {*RULES, *CHAT_TOOLS, *GROUPS, "lib_id", "new_issues", "fixed_issues", "not_checked", "hard_to_read", "power_in", "power_out",
-                 "open_collector", "no_connect", "near", "name", "kind", "footprint", "tracks_of", "between_copper", "coplanar_gap"}
-        known |= {*schematic_edits.EDITS, *board_edits.EDITS, board_edits.SYNC}
+                 "open_collector", "no_connect", "near", "name", "kind", "footprint", "tracks_of", "references", "between_copper", "coplanar_gap"}
         used = set(re.findall(r"`([a-z]+(?:_[a-z]+)+)`", self.TEXTS[name]))
-        assert used <= known
+        assert used <= known | self.ACTIONS | set(HINTS)
+
+    def test_names_in_the_hints_for_checks_exist(self):
+        used = set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", " ".join(HINTS.values())))
+        assert used <= {*RULES, *self.ACTIONS, "new_reference", "lib_id"}
 
     @pytest.mark.parametrize("module, title", [(schematic_edits, "Schematic actions"), (board_edits, "Board actions")])
     def test_the_draft_tool_describes_every_change(self, module, title):
@@ -140,8 +145,9 @@ class TestInstructionsAreUpToDate:
             for name in names.split(", "):
                 described[name] = keys
         described.pop(board_edits.SYNC, None)
-        assert set(described) == set(module.EDITS)
-        for name, (needed, optional) in module.EDITS.items():
+        edits = module.EDITS if module is board_edits else {**module.EDITS, **blocks.READY_EDIT}
+        assert set(described) == set(edits)
+        for name, (needed, optional) in edits.items():
             missing = [key for key in (*needed, *optional) if not re.search(rf"\b{key}\b", described[name])]
             assert not missing, name
 

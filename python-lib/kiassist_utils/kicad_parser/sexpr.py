@@ -22,7 +22,8 @@ distinguish them from unquoted identifiers when writing back.
 
 from __future__ import annotations
 
-from typing import Iterator, List, Union
+import re
+from typing import Any, Dict, List, Union
 
 
 class QStr(str):
@@ -36,9 +37,12 @@ class QStr(str):
 SExpr = Union["QStr", str, int, float, List]
 
 # ---------------------------------------------------------------------------
-# Tokeniser
+# Parser
 # ---------------------------------------------------------------------------
 
+#: A quoted string, a parenthesis or an unquoted atom.  A quote that is left over belongs to a string without an end.
+_TOKEN = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[()]|[^ \t\n\r()"]+|"', re.DOTALL)
+_ESCAPE = re.compile(r"\\(.)", re.DOTALL)
 _ESCAPES = {
     "n": "\n",
     "t": "\t",
@@ -48,83 +52,56 @@ _ESCAPES = {
 }
 
 
-def _tokenize(text: str) -> Iterator[Union[QStr, str, int, float]]:
-    """Yield atomic tokens from *text*.
-
-    Token types (by Python type / class):
-      * ``QStr``  — a double-quoted string
-      * ``str``   — an unquoted identifier / keyword (e.g. ``yes``, ``no``)
-      * ``int``   — an integer literal
-      * ``float`` — a floating-point literal
-      * ``"("``   — open parenthesis (plain str)
-      * ``")"``   — close parenthesis (plain str)
-    """
-    i = 0
-    n = len(text)
-    while i < n:
-        c = text[i]
-
-        # Whitespace
-        if c in " \t\n\r":
-            i += 1
-            continue
-
-        # Parentheses
-        if c == "(":
-            yield "("
-            i += 1
-            continue
-        if c == ")":
-            yield ")"
-            i += 1
-            continue
-
-        # Double-quoted string
-        if c == '"':
-            start_i = i
-            i += 1
-            buf: list[str] = []
-            closed = False
-            while i < n:
-                ch = text[i]
-                if ch == "\\" and i + 1 < n:
-                    esc_char = text[i + 1]
-                    buf.append(_ESCAPES.get(esc_char, "\\" + esc_char))
-                    i += 2
-                elif ch == '"':
-                    i += 1
-                    closed = True
-                    break
-                else:
-                    buf.append(ch)
-                    i += 1
-            if not closed:
-                raise ValueError(
-                    f"Unterminated string starting at position {start_i}"
-                )
-            yield QStr("".join(buf))
-            continue
-
-        # Unquoted atom (identifier or number)
-        j = i
-        while j < n and text[j] not in " \t\n\r()\"":
-            j += 1
-        atom = text[i:j]
-        i = j
-
-        # Try to interpret as number — int first, then float (handles sci notation)
+def _atom(token: str) -> SExpr:
+    """Return the value of a token that is no parenthesis."""
+    if token[0] == '"':
+        inside = token[1:-1]
+        if "\\" in inside:
+            inside = _ESCAPE.sub(lambda found: _ESCAPES.get(found[1], found[0]), inside)
+        return QStr(inside)
+    # Try to interpret as number — int first, then float (handles sci notation)
+    try:
+        return int(token)
+    except ValueError:
         try:
-            yield int(atom)
+            return float(token)
         except ValueError:
-            try:
-                yield float(atom)
-            except ValueError:
-                yield atom  # plain str — unquoted identifier
+            return token  # plain str — unquoted identifier
 
 
-# ---------------------------------------------------------------------------
-# Parser
-# ---------------------------------------------------------------------------
+def _expressions(text: str, skip_stray: bool = False) -> List[SExpr]:
+    """Return the expressions in *text* that are in no other one.
+
+    With *skip_stray*, a ``)`` too many after the first expression does not matter.
+    """
+    found: List[Any] = []
+    current, above = found, []
+    # Files repeat the same few words and numbers all the time, so each is only worked out once.
+    known: Dict[str, SExpr] = {}
+    for token in _TOKEN.findall(text):
+        if token == "(":
+            inner: List[Any] = []
+            current.append(inner)
+            above.append(current)
+            current = inner
+        elif token == ")":
+            if above:
+                current = above.pop()
+            elif not (skip_stray and found):
+                raise ValueError("Unexpected closing parenthesis")
+        else:
+            value = known.get(token)
+            if value is None:
+                if token == '"':
+                    start = next(match.start() for match in _TOKEN.finditer(text) if match[0] == '"')
+                    raise ValueError(f"Unterminated string starting at position {start}")
+                value = known[token] = _atom(token)
+            current.append(value)
+    if above:
+        raise ValueError("Missing closing parenthesis in S-expression")
+    if not found:
+        raise ValueError("Unexpected end of S-expression input")
+    return found
 
 
 def parse(text: str) -> List[SExpr]:
@@ -140,39 +117,16 @@ def parse(text: str) -> List[SExpr]:
     Raises:
         ValueError: If the input is not a valid S-expression.
     """
-    tokens = list(_tokenize(text))
-    pos = [0]
-
-    def _parse_one() -> SExpr:
-        if pos[0] >= len(tokens):
-            raise ValueError("Unexpected end of S-expression input")
-        tok = tokens[pos[0]]
-        if tok == "(":
-            pos[0] += 1
-            result: List[SExpr] = []
-            while pos[0] < len(tokens):
-                if tokens[pos[0]] == ")":
-                    pos[0] += 1
-                    return result
-                result.append(_parse_one())
-            raise ValueError("Missing closing parenthesis in S-expression")
-        if tok == ")":
-            raise ValueError("Unexpected closing parenthesis")
-        pos[0] += 1
-        return tok
-
-    result = _parse_one()
-    if pos[0] < len(tokens):
-        raise ValueError(
-            f"Unexpected token after end of S-expression: {tokens[pos[0]]!r}"
-        )
-    return result  # type: ignore[return-value]
+    root, *more = _expressions(text)
+    if more:
+        raise ValueError(f"Unexpected token after end of S-expression: {str(more[0])[:60]!r}")
+    return root  # type: ignore[return-value]
 
 
 def parse_lenient(text: str) -> List[SExpr]:
     """Parse an S-expression string, merging fragments if the root closes early.
 
-    KiCad library files that have been corrupted by extra ``)`̀` characters
+    KiCad library files that have been corrupted by extra ``)`` characters
     can end up with the root expression closing prematurely, leaving
     properties, sub-symbols, or entire symbols as orphaned top-level
     fragments.  This function parses all such fragments and merges them
@@ -192,39 +146,10 @@ def parse_lenient(text: str) -> List[SExpr]:
     Raises:
         ValueError: If the input cannot be parsed at all.
     """
-    tokens = list(_tokenize(text))
-    pos = [0]
-
-    def _parse_one() -> SExpr:
-        if pos[0] >= len(tokens):
-            raise ValueError("Unexpected end of S-expression input")
-        tok = tokens[pos[0]]
-        if tok == "(":
-            pos[0] += 1
-            result: List[SExpr] = []
-            while pos[0] < len(tokens):
-                if tokens[pos[0]] == ")":
-                    pos[0] += 1
-                    return result
-                result.append(_parse_one())
-            raise ValueError("Missing closing parenthesis in S-expression")
-        if tok == ")":
-            raise ValueError("Unexpected closing parenthesis")
-        pos[0] += 1
-        return tok
-
-    result = _parse_one()
-
-    # If there are remaining tokens, collect fragments and merge them
-    # into the root expression (handles corrupted files).
-    if pos[0] < len(tokens) and isinstance(result, list):
-        while pos[0] < len(tokens):
-            if tokens[pos[0]] == ")":
-                pos[0] += 1  # skip stray close-parens between fragments
-                continue
-            result.append(_parse_one())
-
-    return result  # type: ignore[return-value]
+    root, *more = _expressions(text, skip_stray=True)
+    if isinstance(root, list):
+        root += more
+    return root  # type: ignore[return-value]
 
 
 # ---------------------------------------------------------------------------

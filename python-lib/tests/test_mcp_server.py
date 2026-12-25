@@ -533,6 +533,8 @@ class TestPCBOpen:
         data = result["data"]
         assert data["nets"] == ["GND", "VCC"]
         assert (data["footprint_count"], data["track_count"], data["via_count"]) == (1, 1, 0)
+        assert data["footprints"] == ["R1 10k, R_0402_1005Metric at 100, 100"]
+        assert "not_shown" not in data and "outline" not in data
 
     def test_not_found(self):
         result = _call("pcb_open", path="/no/such/file.kicad_pcb")
@@ -596,19 +598,29 @@ class TestPCBTracks:
     def test_list_tracks(self):
         result = _call("pcb_list_tracks", path=str(FIXTURE_PCB))
         assert result["status"] == "ok"
-        tracks = result["data"]
-        assert isinstance(tracks, list)
-        assert len(tracks) >= 1
-        t = tracks[0]
-        assert "start" in t
-        assert "end" in t
-        assert "layer" in t
-        assert "width" in t
-        assert t["net"] == "VCC"
+        assert result["data"] == {"nets": [
+            {"net": "VCC", "length_mm": 10, "vias": 0, "layers": {"F.Cu": {"tracks": 1, "length_mm": 10, "widths": [0.25]}}},
+        ]}
+
+    def test_one_net_lists_its_tracks(self):
+        [track] = _call("pcb_list_tracks", path=str(FIXTURE_PCB), net="VCC")["data"]["tracks"]
+        assert track == {
+            "start": {"x": 100, "y": 100}, "end": {"x": 110, "y": 100}, "layer": "F.Cu", "width": 0.25,
+            "id": "00000000-0000-0000-0000-000000000301",
+        }
+        assert "Close: VCC." in _call("pcb_list_tracks", path=str(FIXTURE_PCB), net="VCCC")["message"]
 
     def test_list_not_found(self):
         result = _call("pcb_list_tracks", path="/no/such/file.kicad_pcb")
         assert result["status"] == "error"
+
+
+class TestPCBCheckDecoupling:
+    def test_answers_and_says_what_is_wrong(self):
+        data = _call("pcb_check_decoupling", path=str(FIXTURE_PCB))["data"]
+        assert (data["supply_pins"], data["pins_without_a_close_capacitor"]) == (0, 0)
+        assert "no part U9" in _call("pcb_check_decoupling", path=str(FIXTURE_PCB), references=["U9"])["message"]
+        assert _call("pcb_check_decoupling", path="/no/such/file.kicad_pcb")["status"] == "error"
 
 
 class TestPCBVias:
@@ -757,6 +769,27 @@ class TestLibrarySearch:
         result = _call("library_search", project_path=str(project))["data"]
         assert result == {"found": [], "libraries": [{"library": "chips", "description": "Test chips"}]}
         assert self.found(project, library="chips", limit=2) == ["chips:LM358", "chips:LM358D"]
+
+    def test_the_best_symbols_come_with_their_pins(self, project):
+        library = project / "chips.kicad_sym"
+        pins = "".join(
+            f'(pin {kind} line (at 0 0 0) (length 1) (name "{name}") (number "{number}"))'
+            for number, name, kind in (("1", "OUT", "output"), ("2", "GND", "power_in"), ("3", "IO", "bidirectional"), ("4", "GND", "power_in"))
+        )
+        many = "".join(f'(pin input line (at 0 0 0) (length 1) (name "INPUT{n}") (number "{n}"))' for n in range(1, 200))
+        library.write_text(library.read_text().rstrip()[:-1] + (
+            f'(symbol "TS1" (symbol "TS1_1_1" {pins})) (symbol "TS1A" (extends "TS1")) '
+            f'(symbol "BIG9" (symbol "BIG9_1_1" {many})) (symbol "BIG9X" (extends "BIG9")))'), encoding="utf-8")
+
+        def pins_of(query):
+            found = _call("library_search", query=query, project_path=str(project))["data"]["found"]
+            return {part["lib_id"]: part.get("pins") for part in found}
+
+        assert pins_of("TS1") == dict.fromkeys(("chips:TS1", "chips:TS1A"), "1 OUT (output), 2/4 GND (power_in), 3 IO")
+        assert pins_of("NE555") == {"chips:NE555": None}
+        found = pins_of("BIG9")
+        assert found["chips:BIG9"].endswith("199 INPUT199 (input)")
+        assert found["chips:BIG9X"] == "199 pins. Search for its whole name to see them."
 
     def test_sees_a_library_that_just_changed(self, project):
         assert self.found(project, "BC547") == []

@@ -19,7 +19,7 @@ exposed:
 
 2. **Authoritative ERC/DRC** (:func:`run_sch_erc`, :func:`run_pcb_drc`) —
    shells out to ``kicad-cli`` when available.  Returns a
-   :class:`ValidationReport` summarising violations grouped by severity.
+   :class:`ValidationReport` with the violations, grouped by their kind.
    When KiCad is not installed the functions return a report with
    ``available=False`` so callers (and the LLM) know to fall back.
 
@@ -32,14 +32,23 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import tempfile
-from dataclasses import asdict, dataclass, field
+from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
+from .kicad.check_hints import HINTS
 from .kicad.cli import find_kicad_cli, run_kicad_cli
 
 logger = logging.getLogger(__name__)
+
+#: How many findings of each severity are shown when there are many.  Every kind has at least one of them.
+_SHOWN = {"error": 40, "warning": 20, "info": 5}
+_PARTS_NAMED = 12
+#: KiCad names a part in what it says about a symbol, footprint or pad.
+_PART = re.compile(r"(?:\bSymbol|\bFootprint|\] of|\bpad of|\bof) ([^\s\[\]';,]+)")
 
 
 # ---------------------------------------------------------------------------
@@ -55,6 +64,11 @@ class ValidationIssue:
     code: str  # short machine identifier, e.g. "duplicate_reference"
     message: str
     location: Optional[str] = None  # file/line/coord hint; free-form text
+
+    @property
+    def parts(self) -> List[str]:
+        """The parts that the location names, each once."""
+        return list(dict.fromkeys(_PART.findall(self.location or "")))
 
 
 @dataclass
@@ -82,16 +96,35 @@ class ValidationReport:
         if severity == "error":
             self.success = False
 
-    def to_dict(self) -> Dict[str, Any]:
-        return {
+    def to_dict(self, only: str = "") -> Dict[str, Any]:
+        """Return the findings by kind, errors and rare ones first.
+
+        A large design has thousands, so each kind shows some.  All of them come for the kind or part in *only*.
+        """
+        issues = [issue for issue in self.issues if not only or only == issue.code or only in issue.parts]
+        by_kind: Dict[tuple[str, str], List[ValidationIssue]] = {}
+        for issue in issues:
+            by_kind.setdefault((issue.severity, issue.code), []).append(issue)
+        kinds: List[Dict[str, Any]] = []
+        for severity, room in _SHOWN.items():
+            found = sorted(((code, some) for (kind, code), some in by_kind.items() if kind == severity), key=lambda one: len(one[1]))
+            shares = [len(some) for _, some in found] if only else _shares([len(some) for _, some in found], room)
+            kinds += [_kind(severity, code, some, share) for (code, some), share in zip(found, shares)]
+        report = {
             "tool": self.tool,
             "available": self.available,
             "success": self.success,
             "error_count": sum(1 for i in self.issues if i.severity == "error"),
             "warning_count": sum(1 for i in self.issues if i.severity == "warning"),
-            "issues": [asdict(i) for i in self.issues],
             "summary": self.summary or self._auto_summary(),
+            "kinds": kinds,
         }
+        if only and not issues:
+            codes = ", ".join(dict.fromkeys(issue.code for issue in self.issues)) or "nothing"
+            report["note"] = f"Nothing was found of the kind {only!r} or about a part {only!r}. There is: {codes}."
+        elif any("not_shown" in kind for kind in kinds):
+            report["note"] = "For all findings of one kind or about one part call this again with only, such as 'pin_to_pin' or 'U3'."
+        return report
 
     def _auto_summary(self) -> str:
         if not self.available:
@@ -101,6 +134,48 @@ class ValidationReport:
         if e == 0 and w == 0:
             return f"{self.tool}: no issues"
         return f"{self.tool}: {e} error(s), {w} warning(s)"
+
+
+def _shares(counts: Sequence[int], room: int) -> List[int]:
+    """Say how many of each kind to show, so that small kinds are complete.  *counts* go up."""
+    shares = []
+    for number, count in enumerate(counts):
+        share = min(count, max(1, room // (len(counts) - number)))
+        shares.append(share)
+        room -= share
+    return shares
+
+
+def _kind(severity: str, code: str, issues: Sequence[ValidationIssue], shown: int) -> Dict[str, Any]:
+    messages = list(dict.fromkeys(issue.message for issue in issues))
+    entry: Dict[str, Any] = {"code": code, "severity": severity, "count": len(issues)}
+    if len(messages) == 1:
+        entry["message"] = messages[0]
+    if code in HINTS:
+        entry["hint"] = HINTS[code]
+    if shown < len(issues):
+        # Those that say something new first.
+        seen: Counter[str] = Counter()
+        turns = []
+        for issue in issues:
+            turns.append(seen[issue.message])
+            seen[issue.message] += 1
+        issues = [issue for _, issue in sorted(zip(turns, issues), key=lambda one: one[0])]
+        entry["not_shown"] = len(issues) - shown
+        if parts := _most_named(issues):
+            entry["parts"] = parts
+    entry["findings"] = [
+        ": ".join(filter(None, ("" if len(messages) == 1 else issue.message, issue.location))) or issue.message
+        for issue in issues[:shown]
+    ]
+    return entry
+
+
+def _most_named(issues: Iterable[ValidationIssue]) -> str:
+    named = Counter(part for issue in issues for part in issue.parts)
+    shown = [f"{part} ({count})" if count > 1 else part for part, count in named.most_common(_PARTS_NAMED)]
+    more = f" and {len(named) - len(shown)} more" if len(named) > len(shown) else ""
+    return ", ".join(shown) + more
 
 
 # ---------------------------------------------------------------------------
@@ -260,7 +335,8 @@ def _parse_kicad_report_json(text: str) -> Optional[List[Dict[str, Any]]]:
             pos = item.get("pos") or {}
             if pos:
                 bit = f"{bit} ({pos.get('x', '?')}, {pos.get('y', '?')})".strip()
-            if "uuid" in item:
+            # A part has a name.  Tracks, vias, wires and labels are only found by their id.
+            if "uuid" in item and not _PART.search(bit):
                 bit = f"{bit} [{item['uuid']}]".strip()
             if bit:
                 loc_bits.append(bit)
@@ -371,7 +447,31 @@ def run_sch_erc(path: str | os.PathLike) -> ValidationReport:
         report.add("error", "file_not_found", f"Schematic not found: {p}")
         return report
 
-    return _run_check(report, ["sch", "erc"], p)
+    _run_check(report, ["sch", "erc"], p)
+    _name_supplies(report, p)
+    return report
+
+
+def _name_supplies(report: ValidationReport, schematic: Path) -> None:
+    """Write the net beside a power symbol, which KiCad only calls ``#PWR03``."""
+    from .kicad.circuit import sheets_of
+    from .kicad.design import find_design
+    from .kicad.session import KiCadError
+
+    if not any("Symbol #" in (issue.location or "") for issue in report.issues):
+        return
+    try:
+        nets = {
+            symbol.reference: symbol.value for _, _, sheet in sheets_of(find_design(schematic)) for symbol in sheet.symbols
+            if symbol.reference.startswith("#")
+        }
+    except (KiCadError, OSError, ValueError) as exc:
+        logger.debug("The power symbols of %s could not be read: %s", schematic, exc)
+        return
+    for issue in report.issues:
+        issue.location = issue.location and re.sub(
+            r"Symbol (#\w+)", lambda found: f"{found[0]} ({nets[found[1]]})" if nets.get(found[1]) else found[0], issue.location,
+        )
 
 
 def run_pcb_drc(path: str | os.PathLike) -> ValidationReport:

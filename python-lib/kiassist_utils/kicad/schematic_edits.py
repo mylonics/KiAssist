@@ -34,7 +34,7 @@ EDITS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
         "sheet",
     )),
     "add_block": (("parts", "connections"), ("near", "x", "y", "sheet")),
-    "edit_symbol": (("reference",), ("new_reference", "value", "footprint", "fields", "dnp")),
+    "edit_symbol": ((), ("reference", "references", "new_reference", "value", "footprint", "fields", "dnp")),
     "move_symbol": (("reference",), ("x", "y", "rotation", "mirror", "unit")),
     "replace_symbol": (("reference", "lib_id"), ("value", "footprint", "fields", "pins")),
     "move_to_sheet": (("references", "sheet"), ()),
@@ -158,7 +158,7 @@ class SchematicEditor(Rewiring):
                 pins = _sheet_pins(box)
                 if not pins:
                     raise EditError(f"The sheet {match[1]} has no pins yet. Use add_sheet_pins.")
-                return box, pins[pick_pin(pins, f"The sheet {match[1]}", match[2])]
+                return box, pins[pick_pin(pins, f"The sheet {match[1]}", match[2], by_function=False)]
         units = self._find(match[1])
         pins = [(unit, pin) for unit in units for pin in symbol_pins(unit) if pin.active]
         return pins[pick_pin([pin for _, pin in pins], match[1], match[2])]
@@ -190,11 +190,19 @@ class SchematicEditor(Rewiring):
                 return x, y
         raise EditError(f"There is no free space near {anchor.reference}. Give x and y instead.")
 
-    def _free_area(self, sheet: str, area: Box, anchor: Optional[Box]) -> Point:
-        """Return how far to move *area* to a free place, close to *anchor* or else at the top left."""
-        view = self._view(sheet)
-        page = (page_frame(view, _MARGIN) or Box(0, 0, 420 * MM, 297 * MM)).grown(-2 * GRID)
-        taken = [box for item in view.get_items() if (box := item_box(item)) is not None]
+    def _page(self, sheet: str) -> Box:
+        return page_frame(self._view(sheet), _MARGIN) or Box(0, 0, 420 * MM, 297 * MM)
+
+    def _taken(self, sheet: str) -> List[Box]:
+        return [box for item in self._view(sheet).get_items() if (box := item_box(item)) is not None]
+
+    def _has_room(self, sheet: str, area: Box) -> bool:
+        return self._page(sheet).contains(area) and not any(area.overlaps(box) for box in self._taken(sheet))
+
+    def _free_area(self, sheet: str, area: Box, anchor: Optional[Box], wanted: Optional[Box] = None) -> Point:
+        """Return how far to move *area* to a free place, close to *anchor* or to *wanted*, or else at the top left."""
+        page = self._page(sheet).grown(-2 * GRID)
+        taken = self._taken(sheet)
         # The title block of KiCad's own drawing sheet.
         taken.append(Box(page.right - 108 * MM, page.bottom - 34 * MM, page.right, page.bottom))
         stride, margin = 4 * GRID, 3 * GRID
@@ -204,7 +212,9 @@ class SchematicEditor(Rewiring):
             for top in range(page.top + stride, page.bottom - height, stride)
             for left in range(page.left + stride, page.right - width, stride)
         ]
-        if anchor is not None:
+        if wanted is not None:
+            places.sort(key=lambda place: abs(place[0] - wanted.left) + abs(place[1] - wanted.top))
+        elif anchor is not None:
             def distance(place: Point) -> Tuple[int, bool, bool]:
                 across = max(place[0] - anchor.right, anchor.left - place[0] - width, 0)
                 down = max(place[1] - anchor.bottom, anchor.top - place[1] - height, 0)
@@ -213,8 +223,8 @@ class SchematicEditor(Rewiring):
 
             places.sort(key=distance)
         for left, top in places:
-            wanted = Box(left, top, left + width, top + height).grown(margin)
-            if not any(wanted.overlaps(box) for box in taken):
+            place = Box(left, top, left + width, top + height).grown(margin)
+            if not any(place.overlaps(box) for box in taken):
                 return snap((left - area.left) / 2) * 2, snap((top - area.top) / 2) * 2
         raise EditError(
             f"There is no free place of {round(width / MM)} x {round(height / MM)} mm on the sheet {sheet}. "
@@ -324,6 +334,12 @@ class SchematicEditor(Rewiring):
         x: Optional[float] = None, y: Optional[float] = None, sheet: Optional[str] = None,
     ) -> str:
         check_block(parts, connections)
+        return self._add_parts(parts, connections, near, x, y, sheet)
+
+    def _add_parts(
+        self, parts: Sequence[Dict[str, Any]], connections: Sequence[Dict[str, Any]], near: str,
+        x: Optional[float], y: Optional[float], sheet: Optional[str],
+    ) -> str:
         anchor = self._find(near)[0] if near else None
         sheet_name = self._sheet_of(anchor) if anchor is not None and sheet is None else self._sheet_name(sheet)
         members = self._block_parts(parts)
@@ -333,8 +349,19 @@ class SchematicEditor(Rewiring):
         except NoRoom as exc:
             raise EditError(f"{exc} Add the parts one by one with add_symbol and connect.") from exc
 
+        moved = ""
         if x is not None and y is not None:
             shift = snap((x * MM - drawing.box.left) / 2) * 2, snap((y * MM - drawing.box.top) / 2) * 2
+            wanted = drawing.box.moved(*shift)
+            if not self._has_room(sheet_name, wanted):
+                # Nobody knows before how large a block gets, so x and y say about where it goes.
+                try:
+                    shift = self._free_area(sheet_name, drawing.box, None, wanted)
+                except EditError:
+                    pass  # as asked, and what it touches decides
+                else:
+                    box = drawing.box.moved(*shift)
+                    moved = f" at {mm(box.left)}, {mm(box.top)}, because it has no room at {x:g}, {y:g}"
         else:
             try:
                 shift = self._free_area(sheet_name, drawing.box, item_box(anchor) if anchor is not None else None)
@@ -342,7 +369,7 @@ class SchematicEditor(Rewiring):
                 halves = self._halves(parts, connections)
                 if not halves:
                     raise
-                return ". ".join(self._add_block(*half, near=near, sheet=sheet_name) for half in halves)
+                return ". ".join(self._add_parts(*half, near, None, None, sheet_name) for half in halves)
         before = pin_nets(self._schematic)
         self._draw_block(sheet_name, members, nets, drawing, shift)
         self._check_block(members, nets, drawing.names, before)
@@ -356,10 +383,10 @@ class SchematicEditor(Rewiring):
             member.reference + (f" ({member.part['value']})" if member.part.get("value") else "")
             for member in members if not member.reference.startswith("#")
         )
-        where = f" near {self._shown(near)}" if near else ""
+        where = f" near {self._shown(near)}" if near and not moved else ""
         return f"Add {', '.join(shown) or 'symbols'}, connected as a block{where}" + (
             f" on {sheet_name}" if sheet_name != "/" else ""
-        )
+        ) + moved
 
     def _halves(
         self, parts: Sequence[Dict[str, Any]], connections: Sequence[Dict[str, Any]],
@@ -534,20 +561,28 @@ class SchematicEditor(Rewiring):
         self._symbols = None
 
     def _edit_symbol(
-        self, reference: str, new_reference: str = "", value: Optional[str] = None, footprint: Optional[str] = None,
-        fields: Optional[Dict[str, str]] = None, dnp: Optional[bool] = None,
+        self, reference: str = "", references: Sequence[str] = (), new_reference: str = "", value: Optional[str] = None,
+        footprint: Optional[str] = None, fields: Optional[Dict[str, str]] = None, dnp: Optional[bool] = None,
     ) -> str:
-        units = self._find(reference)
+        if bool(reference) == bool(references) or isinstance(references, str):
+            raise EditError('Say which part with reference, or which parts with references, for example ["C1", "C2"].')
+        names = [reference] if reference else list(dict.fromkeys(references))
+        if new_reference and len(names) > 1:
+            raise EditError("new_reference is for one part.")
+        units = [unit for name in names for unit in self._find(name)]
         if new_reference and any(s.reference == new_reference for s in self.symbols):
             raise EditError(f"{new_reference} is already used.")
         changes = {"value": value, "footprint": footprint, **(fields or {})}
+        changed: Dict[str, List[Any]] = {}
         for symbol in units:
             before = symbol.proto.SerializeToString()
             set_fields(symbol, value=value, footprint=footprint, fields=fields, dnp=dnp)
             if new_reference:
                 set_text(symbol, "reference_field", new_reference)
             if symbol.proto.SerializeToString() != before:
-                self._update(self._sheet_of(symbol), [symbol])
+                changed.setdefault(self._sheet_of(symbol), []).append(symbol)
+        for sheet, symbols in changed.items():
+            self._update(sheet, symbols)
         said = [f"{name} to {text or 'empty'}" for name, text in changes.items() if text is not None]
         if new_reference:
             said.append(f"reference to {new_reference}")
@@ -555,7 +590,9 @@ class SchematicEditor(Rewiring):
             said.append("do not populate" if dnp else "populate")
         if not said:
             raise EditError("Nothing to change was given.")
-        return f"Set {reference} {', '.join(said)}"
+        # The user reads this before they place the draft, so all parts are named.
+        shown = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]} ({len(names)} parts):"
+        return f"Set {shown} {', '.join(said)}"
 
     def _connect(self, pins: Sequence[str], net: str = "") -> str:
         if isinstance(pins, str) or not pins:
@@ -1049,6 +1086,10 @@ def _check_keys(entry: Any, required: Tuple[str, ...], optional: Tuple[str, ...]
         raise EditError(f"{', '.join(unknown)} is not used here. Allowed: {', '.join(required + optional)}.")
 
 
+#: Models like to give these a name.  Only their parts have one, so it means nothing.
+_WITHOUT_A_NAME = ("add_block", "add_ready")
+
+
 def check_edit(edit: Any, edits: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]]) -> Dict[str, Any]:
     """Return the arguments of *edit*, or say what is wrong with it."""
     if not isinstance(edit, dict):
@@ -1057,6 +1098,8 @@ def check_edit(edit: Any, edits: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...
     if action not in edits:
         raise EditError(f"There is no action {action!r}. Use one of {', '.join(edits)}.")
     arguments = {k: v for k, v in edit.items() if k != "action" and v is not None}
+    if action in _WITHOUT_A_NAME:
+        arguments.pop("name", None)
     _check_keys(arguments, *edits[action])
     for name in ("x", "y", "rotation"):
         if name in arguments and (isinstance(arguments[name], bool) or not isinstance(arguments[name], (int, float))):

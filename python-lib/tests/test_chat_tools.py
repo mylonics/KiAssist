@@ -291,7 +291,7 @@ class TestToolLoop:
     def test_only_reads_run_side_by_side(self):
         together = {name for name in RULES if side_by_side(name)}
         assert {"schematic_run_erc", "pcb_run_drc", "schematic_get_symbol", "datasheet_read"} <= together
-        assert not together & {"kicad_draft", "block_draft", "kicad_show", "kicad_place", "kicad_undo", "part_import"}
+        assert not together & {"kicad_draft", "kicad_show", "kicad_place", "kicad_undo", "part_import"}
         assert not side_by_side("something_new")
 
     def test_stop_works_while_a_tool_is_blocking(self, api, monkeypatch):  # noqa: F811

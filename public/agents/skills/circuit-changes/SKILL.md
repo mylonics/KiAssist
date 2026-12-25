@@ -15,7 +15,7 @@ Everything keeps its place, its reference and its other connections. Do not remo
 | A part in parallel | `add_symbol`, then `connect` each side with the net it goes to |
 | A pin stays open | `disconnect`, then `add_no_connect` |
 | Another type of part | `replace_symbol`, then `connect` or `add_no_connect` for pins the old one did not have |
-| Another value or package | `edit_symbol` |
+| Another value or package | `edit_symbol`; with `references` for many parts at once |
 | Another name for a net | `rename_net` |
 | A circuit gets its own sheet | `add_sheet`, then `move_to_sheet` |
 | A part is not needed any more | `remove`; join the net it was in with `connect` if the line has to go on |

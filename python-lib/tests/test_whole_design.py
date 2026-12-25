@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from kiassist_utils import validation
 from kiassist_utils.context.project_context import get_raw_context
 from kiassist_utils.kicad.circuit import read_circuit, rough_circuit
 from kiassist_utils.kicad.design import KiCadError, find_design
@@ -143,8 +144,21 @@ def test_a_missing_sheet_does_not_hide_the_others(project):
 def test_lint_looks_at_every_sheet(project):
     file = project / "sheets" / "channel.kicad_sch"
     file.write_text(file.read_text().replace('"Value" "4k7"', '"Value" ""'))
-    [issue] = call("schematic_lint", path=str(project))["data"]["issues"]
-    assert issue["code"] == "missing_value" and issue["location"].startswith("sheet /Left/")
+    [kind] = call("schematic_lint", path=str(project))["data"]["kinds"]
+    assert kind["code"] == "missing_value" and "sheet /Left/" in kind["findings"][0]
+
+
+def test_erc_says_which_supply_a_power_symbol_is(project, monkeypatch):
+    def report(command, target, timeout=0):
+        items = [{"description": f"Symbol {name} Pin 1 [Power input, Line]"} for name in ("#PWR01", "#PWR077", "R1")]
+        return json.dumps({"sheets": [{"path": "/", "violations": [{"type": "power_pin_not_driven", "severity": "error", "items": items}]}]}), ""
+
+    monkeypatch.setattr(validation, "_find_kicad_cli", lambda: "kicad-cli")
+    monkeypatch.setattr(validation, "_make_report", report)
+    [kind] = call("schematic_run_erc", path=str(project))["data"]["kinds"]
+    assert kind["findings"] == [
+        "Symbol #PWR01 (GND) Pin 1 [Power input, Line]; Symbol #PWR077 Pin 1 [Power input, Line]; Symbol R1 Pin 1 [Power input, Line]",
+    ]
 
 
 def test_the_prompt_names_the_sheet_of_a_part(project):
@@ -169,7 +183,9 @@ def test_erc_of_a_sheet_is_that_of_the_design(project):
         report = call("schematic_run_erc", path=str(path))["data"]
         assert report["available"]
         # KiCad makes new ids and names another pin of the same net from run to run.
-        return sorted((issue["code"], re.split(r"; | Pin | \[", issue["location"])[0]) for issue in report["issues"])
+        return sorted(
+            (kind["code"], re.split(r"; | Pin | \[", finding)[0]) for kind in report["kinds"] for finding in kind["findings"]
+        )
 
     whole = found(project)
     assert any("/Left/" in place for _, place in whole)

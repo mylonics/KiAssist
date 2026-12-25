@@ -25,8 +25,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..kicad.design import current_file
-from ..kicad.circuit import look_at
+from ..kicad.circuit import Circuit, Part, Pin, look_at
 from ..kicad.session import KiCadError
+from .design_text import net_lines, part_lines
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,9 @@ logger = logging.getLogger(__name__)
 # at a conservative 2 chars/token ratio this gives ~16k tokens for context,
 # leaving ~16k tokens for conversation history + system prompt + response.
 _MAX_RAW_CONTEXT_CHARS = 55_000
+#: What the parts and nets of a large design may take of it.  They are chosen, so that nothing is cut off at the end.
+_MAX_PART_CHARS = 24_000
+_MAX_NET_CHARS = 20_000
 
 
 def get_raw_context(project_path: str | Path) -> str:
@@ -95,34 +99,27 @@ def get_raw_context(project_path: str | Path) -> str:
 
     all_symbols: List[Dict[str, str]] = []
     all_nets: Dict[str, List[str]] = {}
+    circuit: Optional[Circuit] = None
 
     if main_schematic:
         lines.append(f"\n## Schematic Hierarchy")
         lines.append(f"\n**Main schematic:** `{main_schematic.relative_to(project_dir)}`")
 
+        # A sheet that is used more than once has its parts once in the file, but on the board each time.
         try:
-            from ..kicad_parser.schematic import Schematic
+            _, circuit, _ = look_at(main_schematic)
+        except KiCadError as exc:
+            logger.debug("The design could not be read as a whole: %s", exc)
 
+        try:
             referenced_sheets.add(main_schematic.resolve())
             _collect_hierarchy(
                 project_dir, main_schematic, referenced_sheets,
-                all_symbols, all_nets, lines, depth=0,
+                all_symbols, None if circuit else all_nets, lines, depth=0,
             )
         except Exception as exc:
             logger.debug("Failed to parse main schematic hierarchy: %s", exc)
             lines.append(f"\n*(Error parsing hierarchy: {exc})*")
-
-        # A sheet that is used more than once has its parts once in the file, but on the board each time.
-        try:
-            _, circuit, _ = look_at(main_schematic)
-            all_symbols = [
-                {"reference": part.reference, "value": part.value, "footprint": part.footprint,
-                 "description": part.description, "sheet": part.sheet}
-                for part in circuit.parts.values()
-            ]
-            all_nets = {net: [f"{pin.part}:{pin.number}" for pin in pins] for net, pins in circuit.nets.items()}
-        except KiCadError as exc:
-            logger.debug("The design could not be read as a whole: %s", exc)
 
         # Identify unreferenced sheets
         for sf in all_schematics:
@@ -144,45 +141,26 @@ def get_raw_context(project_path: str | Path) -> str:
                     pass
 
     # -----------------------------------------------------------------
-    # 3. Component BOM
+    # 3. Components and nets
     # -----------------------------------------------------------------
-    if all_symbols:
-        lines.append(f"\n## Component List ({len(all_symbols)} components)")
+    if circuit is None and all_symbols:
+        circuit = _circuit_of_sheets(all_symbols, all_nets)
+    if circuit and circuit.parts:
+        lines.append(f"\n## Component List ({len(circuit.parts)} components)")
         lines.append("")
-        sheets = len({sym.get("sheet", "") for sym in all_symbols}) > 1
-        lines.append(f"| Reference | Value | Description | Footprint |{' Sheet |' if sheets else ''}")
-        lines.append(f"|-----------|-------|-------------|-----------|{'-------|' if sheets else ''}")
-        # Sort by reference designator
-        all_symbols.sort(key=lambda s: _ref_sort_key(s.get("reference", "")))
-        for sym in all_symbols:
-            ref = sym.get("reference", "?")
-            val = sym.get("value", "")
-            desc = sym.get("description", "")
-            fp = sym.get("footprint", "")
-            # Shorten footprint for readability
-            fp_short = fp.split(":")[-1] if ":" in fp else fp
-            lines.append(f"| {ref} | {val} | {desc} | {fp_short} |{f' {sym.get("sheet", "")} |' if sheets else ''}")
+        lines += part_lines(circuit, _MAX_PART_CHARS)
+    if circuit and circuit.nets:
+        lines.append(f"\n## Netlist ({len(circuit.nets)} nets)")
+        lines.append("")
+        lines += net_lines(circuit, _MAX_NET_CHARS)
 
     # -----------------------------------------------------------------
-    # 4. Netlist
-    # -----------------------------------------------------------------
-    if all_nets:
-        lines.append(f"\n## Netlist ({len(all_nets)} nets)")
-        lines.append("")
-        for net_name in sorted(all_nets.keys()):
-            pins = all_nets[net_name]
-            if pins:
-                lines.append(f"- **{net_name}**: {', '.join(sorted(pins))}")
-            else:
-                lines.append(f"- **{net_name}**: *(no connections)*")
-
-    # -----------------------------------------------------------------
-    # 5. PCB board info (if available)
+    # 4. PCB board info (if available)
     # -----------------------------------------------------------------
     for board_path in all_boards:
         try:
-            from ..kicad_parser.pcb import PCBBoard
-            board = PCBBoard.load(current_file(board_path))
+            from ..kicad.boards import read_board
+            board = read_board(current_file(board_path))
             lines.append(f"\n## PCB Board: `{board_path.relative_to(project_dir)}`")
             lines.append(f"- Footprints: {len(board.footprints)}")
             lines.append(f"- Nets: {len(board.nets)}")
@@ -755,14 +733,14 @@ def _collect_hierarchy(
     schematic_path: Path,
     referenced_sheets: Set[Path],
     all_symbols: List[Dict[str, str]],
-    all_nets: Dict[str, List[str]],
+    all_nets: Optional[Dict[str, List[str]]],
     lines: List[str],
     depth: int = 0,
 ) -> None:
     """Recursively parse a schematic and its sub-sheets.
 
-    Populates *referenced_sheets*, *all_symbols*, *all_nets*, and appends
-    descriptive lines for the hierarchy output.
+    Populates *referenced_sheets*, *all_symbols*, *all_nets* unless it is
+    ``None``, and appends descriptive lines for the hierarchy output.
     """
     from ..kicad_parser.schematic import Schematic
 
@@ -799,7 +777,7 @@ def _collect_hierarchy(
 
     # Collect nets from this sheet
     try:
-        sheet_nets = sch.get_connected_nets()
+        sheet_nets = sch.get_connected_nets() if all_nets is not None else {}
         for net_name, pin_refs in sheet_nets.items():
             if net_name not in all_nets:
                 all_nets[net_name] = []
@@ -831,15 +809,18 @@ def _collect_hierarchy(
             lines.append(f"{indent}  - `{sheet_filename}` *(file not found)*")
 
 
-def _ref_sort_key(ref: str) -> Tuple[str, int]:
-    """Sort key for reference designators: prefix alphabetically, number numerically."""
-    prefix = ""
-    num_str = ""
-    for ch in ref:
-        if ch.isdigit():
-            num_str += ch
-        else:
-            if num_str:
-                break
-            prefix += ch
-    return (prefix, int(num_str) if num_str else 0)
+def _circuit_of_sheets(symbols: List[Dict[str, str]], nets: Dict[str, List[str]]) -> Circuit:
+    """Return what the sheets say one by one, for a design that cannot be read as a whole."""
+    parts = {
+        symbol["reference"]: Part(
+            symbol["reference"], symbol["value"], footprint=symbol["footprint"], description=symbol["description"],
+            sheet=symbol["sheet"],
+        )
+        for symbol in symbols
+    }
+    for net, pins in nets.items():
+        for pin in pins:
+            reference, _, number = pin.rpartition(":")
+            if reference in parts:
+                parts[reference].pins.append(Pin(reference, number, net=net))
+    return Circuit(parts.values())

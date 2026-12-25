@@ -171,13 +171,35 @@ class TestSchematic:
 
     def test_a_ready_circuit(self, project):
         path = str(project / "kicad11.kicad_sch")
-        answer = _call("block_draft", path=path, name="rc-low-pass", parameters={"cutoff": "2kHz"}, ports={"IN": "RAW"})
+        filter_ = {"action": "add_ready", "block": "rc-low-pass", "parameters": {"cutoff": "2kHz"}, "ports": {"IN": "RAW"}}
+        answer = _call("kicad_draft", path=path, changes=[filter_])
         assert answer["status"] == "ok", answer
         draft = answer["data"]
         assert set(draft["only_nets"]) == {"RAW", "OUT", "GND"} and draft["hard_to_read"] == []
         assert any("Calculated" in line for line in draft["about"])
         drafts.place(draft["draft_id"])
         assert '"RAW"' in (project / "kicad11.kicad_sch").read_text()
+
+    def test_ready_circuits_go_with_other_changes(self, project):
+        path = str(project / "kicad11.kicad_sch")
+        led = {"action": "add_ready", "block": "led-indicator", "ports": {"IN": "+5V"}}
+        divider = {"action": "add_ready", "block": "resistor-divider"}
+        answer = _call("kicad_draft", path=path, changes=[led, divider, {"action": "edit_symbol", "reference": "R1", "value": "2k2"}])
+        assert answer["status"] == "ok", answer
+        assert answer["data"]["only_nets"] is None and any(line.startswith("led-indicator: ") for line in answer["data"]["about"])
+        wrong = _call("kicad_draft", path=path, changes=[led, {"action": "edit_symbol", "reference": "R99", "value": "2k2"}])
+        assert wrong["message"].startswith("Change 2 (edit_symbol): There is no part 'R99'")
+        wrong = _call("kicad_draft", path=path, changes=[{**led, "parameters": {"colour": "red"}}])
+        assert wrong["message"].startswith("Change 1 (add_ready): led-indicator has no parameter 'colour'. Its parameters are")
+
+    def test_one_change_for_many_parts(self, project):
+        path = str(project / "kicad11.kicad_sch")
+        draft = drafts.make(path, [{"action": "edit_symbol", "references": ["R1", "R2"], "footprint": "Resistor_SMD:R_0402_1005Metric"}], [])
+        assert draft.sentences == ["Set R1 and R2 (2 parts): footprint to Resistor_SMD:R_0402_1005Metric"]
+        assert len(draft.changes.updated) == 2
+        for wrong in ({}, {"reference": "R1", "references": ["R2"]}, {"references": "R1"}, {"references": ["R1", "R2"], "new_reference": "R9"}):
+            with pytest.raises(KiCadError, match="Change 1"):
+                drafts.make(path, [{"action": "edit_symbol", "value": "1k", **wrong}])
 
     def test_a_power_symbol_is_removed_by_what_erc_calls_it(self, project):
         path = str(project / "kicad11.kicad_sch")
@@ -236,10 +258,10 @@ class TestBoard:
 
     def test_check_compares_with_the_schematic(self, project):
         board = project / "kicad11.kicad_pcb"
-        codes = {issue["code"] for issue in _call("pcb_run_drc", path=str(board))["data"]["issues"]}
+        codes = {kind["code"] for kind in _call("pcb_run_drc", path=str(board))["data"]["kinds"]}
         assert "missing_footprint" not in codes
         drafts.place(drafts.make(str(project / "kicad11.kicad_sch"), CAPACITOR).id)
-        codes = {issue["code"] for issue in _call("pcb_run_drc", path=str(board))["data"]["issues"]}
+        codes = {kind["code"] for kind in _call("pcb_run_drc", path=str(board))["data"]["kinds"]}
         assert "missing_footprint" in codes
 
 

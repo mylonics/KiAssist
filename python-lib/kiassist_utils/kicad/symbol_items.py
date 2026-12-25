@@ -29,10 +29,25 @@ def power_types() -> Tuple[int, ...]:
     )
 
 
-def pick_pin(pins: Sequence[Pin], part: str, wanted: str) -> int:
-    """Return the index of the pin with this number, or else with this name."""
-    for key in (lambda p: p.number, lambda p: p.name):
-        found = [index for index, pin in enumerate(pins) if key(pin) == wanted]
+def _functions(name: str) -> Tuple[str, ...]:
+    """Return ``AREF`` and ``PB0`` for a pin called ``AREF/PB0``.
+
+    A single letter says too little, as in ``I/O``, and a name that begins with a slash is active low.
+    """
+    functions = tuple(name.split("/"))
+    return functions if len(functions) > 1 and min(map(len, functions)) > 1 else ()
+
+
+def pick_pin(pins: Sequence[Pin], part: str, wanted: str, *, by_function: bool = True) -> int:
+    """Return the index of the pin with this number, or else with this name, or else with this as one of its functions.
+
+    ``RESET`` does not find ``~{RESET}``: who leaves the bar out may expect the other level.
+    """
+    ways = [lambda p: p.number == wanted, lambda p: p.name == wanted]
+    if by_function and not wanted.isdigit():  # a number is that of a pin that is not there
+        ways.append(lambda p: wanted in _functions(p.name))
+    for fits in ways:
+        found = [index for index, pin in enumerate(pins) if fits(pin)]
         if len({pins[index].position for index in found}) == 1:
             return found[0]
         if found:

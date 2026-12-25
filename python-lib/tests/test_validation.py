@@ -49,7 +49,31 @@ class TestValidationReport:
         d = r.to_dict()
         assert d["error_count"] == 1
         assert d["warning_count"] == 1
-        assert d["issues"][0]["severity"] == "warning"
+        assert [(kind["severity"], kind["findings"]) for kind in d["kinds"]] == [("error", ["boom"]), ("warning", ["warn"])]
+
+    def test_one_error_does_not_drown_in_a_thousand_warnings(self):
+        r = validation.ValidationReport(tool="t")
+        for number in range(1000):
+            r.add("warning", "lib_symbol_mismatch", f"Symbol '{'C' if number % 2 else 'R'}' differs", f"Symbol X{number % 30} [C] (1, 2)")
+        r.add("error", "pin_not_connected", "Pin not connected", "sheet /A/; Symbol U3 Pin 5 [EN, Input, Line] (3, 4)")
+        error, warning = r.to_dict()["kinds"]
+        assert error["findings"] == ["sheet /A/; Symbol U3 Pin 5 [EN, Input, Line] (3, 4)"] and "not_shown" not in error
+        assert error["message"] == "Pin not connected" and "datasheet" in error["hint"]
+        assert (warning["count"], len(warning["findings"]), warning["not_shown"]) == (1000, 20, 980)
+        assert "message" not in warning and warning["findings"][0] == "Symbol 'R' differs: Symbol X0 [C] (1, 2)"
+        assert warning["findings"][1].startswith("Symbol 'C'")  # each text comes before one comes twice
+        assert warning["parts"].startswith("X0 (34), ") and warning["parts"].endswith(" and 18 more")
+        assert "only" in r.to_dict()["note"]
+
+        [some] = r.to_dict("X17")["kinds"]
+        assert some["count"] == len(some["findings"]) == 33
+        assert len(r.to_dict("lib_symbol_mismatch")["kinds"][0]["findings"]) == 1000
+        nothing = r.to_dict("U9")
+        assert nothing["kinds"] == [] and "There is: lib_symbol_mismatch, pin_not_connected" in nothing["note"]
+
+    def test_small_kinds_are_shown_whole(self):
+        assert validation._shares([1, 2, 100, 300], 40) == [1, 2, 18, 19]
+        assert validation._shares([5] * 50, 20) == [1] * 50
 
     def test_summary_no_issues(self):
         r = validation.ValidationReport(tool="schematic_lint")
@@ -198,7 +222,7 @@ class TestValidationMcpTools:
         result = _call("schematic_lint", path=str(tmp_sch))
         assert result["status"] == "ok"
         assert result["data"]["tool"] == "schematic_lint"
-        assert "issues" in result["data"]
+        assert "kinds" in result["data"]
 
     def test_schematic_lint_rejects_bad_extension(self, tmp_path: Path):
         f = tmp_path / "x.txt"

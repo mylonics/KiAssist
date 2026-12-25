@@ -22,8 +22,8 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from . import session
-from ..kicad_parser.pcb import PCBBoard
 from .bench import bench_plan, sides_of
+from .boards import read_board
 from .bom import Bom, bill_of_materials, listed, to_csv
 from .circuit import Circuit, reference_key
 from .cli import MIN_API_VERSION, find_kicad_cli, run_kicad_cli
@@ -313,7 +313,7 @@ def _place_for_jlcpcb(work: _Work, path: Path, rows: Sequence[Mapping[str, str]]
     numbers = {reference: line.lcsc_number for line in bom.lines for reference in line.references} if bom else {}
     parts = work.circuit.parts.values() if work.circuit else ()
     polarised = {part.reference for part in parts if kind_of(part) in ("diode", "led") or poles(part)}
-    placed = place_parts(rows, PCBBoard.load(work.source), numbers, polarised)
+    placed = place_parts(rows, read_board(work.source), numbers, polarised)
     path.write_bytes(positions_csv(placed).encode("utf-8"))
     work.settings.append(
         "Positions as JLCPCB counts them: from the middle of the part, and turned by the angle between KiCad's "

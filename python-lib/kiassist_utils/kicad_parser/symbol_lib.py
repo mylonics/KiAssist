@@ -194,6 +194,26 @@ class SymbolDef:
             result.extend(unit.pins)
         return result
 
+    def pin_text(self) -> str:
+        """Return its pins in one line: ``1 VIN (power_in), 2/5 GND (power_in), 3 IO4``, by unit when it has several."""
+        units: Dict[int, Dict[Tuple[str, str], List[str]]] = {}
+        for unit in self.units:
+            if unit.style > 1:  # the other way to draw it has the same pins
+                continue
+            for pin in unit.pins:
+                units.setdefault(unit.unit_number, {}).setdefault((pin.name, pin.electrical_type), []).append(pin.number)
+
+        def line(pins: Dict[Tuple[str, str], List[str]]) -> str:
+            return ", ".join(
+                "/".join(numbers) + (f" {name}" if name not in ("", "~") else "")
+                + ("" if kind in ("passive", "bidirectional") else f" ({kind})")
+                for (name, kind), numbers in pins.items()
+            )
+
+        if len(units) < 2:
+            return "".join(map(line, units.values()))
+        return "; ".join(f"unit {number}: {line(units[number])}" if number else line(units[0]) for number in sorted(units))
+
     @classmethod
     def from_tree(cls, tree: List[SExpr]) -> "SymbolDef":
         sd = cls(raw_tree=tree)
@@ -460,6 +480,14 @@ class SymbolLibrary:
         found = SymbolDef.from_tree(tree)
         found.name = name
         return SymbolDef.from_tree(found.to_tree())
+
+    def drawn(self, name: str) -> Optional[SymbolDef]:
+        """Return the symbol that has the pins of *name*: itself, or the one that it is made from."""
+        symbol, seen = self.find_by_name(name), set()
+        while symbol and symbol.extends and symbol.name not in seen:
+            seen.add(symbol.name)
+            symbol = self.find_by_name(symbol.extends)
+        return symbol
 
     # ------------------------------------------------------------------
     # Internal helpers

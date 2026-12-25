@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
@@ -54,6 +54,8 @@ class PCBPad:
     net: str = ""
     #: Further points of a pad with a shape of its own, on the board.
     outline: List[Position] = field(default_factory=list)
+    name: str = ""  #: of the pin in the schematic, such as ``VDD``
+    kind: str = ""  #: of the pin in the schematic, such as ``power_in``
 
     def corners(self) -> List[Position]:
         """Return points around the pad, on the board."""
@@ -80,6 +82,8 @@ class PCBFootprint:
     courtyard: Dict[str, List[Path2D]] = field(default_factory=dict)
     has_courtyard: bool = True
     board_only: bool = False  #: a hole or a logo, which no schematic knows
+    dnp: bool = False  #: not to be populated
+    has_areas: bool = False  #: brings copper areas, keepouts or a part of the board outline
 
     @property
     def side(self) -> str:
@@ -98,6 +102,30 @@ class PCBFootprint:
         """Return a point of the board as seen from the footprint, before it is turned."""
         point = _turned(Position(0, 0), x - self.position.x, y - self.position.y, -math.radians(self.position.angle))
         return point.x, point.y
+
+    def moved(self, position: Position, layer: str) -> "PCBFootprint":
+        """Return it at another place, turned as *position* says, on the side of *layer*."""
+        flip = -1 if (layer == "B.Cu") != (self.side == "B") else 1  # the file has it mirrored from top to bottom
+        angle = math.radians(position.angle)
+
+        def at(x: float, y: float) -> Position:
+            x, y = self.unturned(x, y)
+            return _turned(position, x, y * flip, angle)
+
+        def moved_pad(pad: PCBPad) -> PCBPad:
+            place = at(pad.position.x, pad.position.y)
+            place.angle = (position.angle + flip * (pad.position.angle - self.position.angle)) % 360
+            return replace(pad, position=place, outline=[at(point.x, point.y) for point in pad.outline])
+
+        return replace(
+            self, position=position, layer=layer, pads=[moved_pad(pad) for pad in self.pads],
+            courtyard={
+                side if flip == 1 else {"F": "B", "B": "F"}[side]: [
+                    [(point.x, point.y) for point in (at(*corner) for corner in path)] for path in paths
+                ]
+                for side, paths in self.courtyard.items()
+            },
+        )
 
     def middle(self) -> Position:
         """Return the middle of its pads, which can be far from :attr:`position` on a connector."""
@@ -118,6 +146,7 @@ class PCBTrack:
     layer: str = "F.Cu"
     net: str = ""
     uuid: str = ""
+    length: float = 0.0  #: in mm, along the curve
 
 
 @dataclass
@@ -191,7 +220,16 @@ class PCBBoard:
             FileNotFoundError: If *path* does not exist.
             ValueError: If the file is not a KiCad board.
         """
-        tree = parse(Path(path).read_text(encoding="utf-8"))
+        return cls.from_text(Path(path).read_text(encoding="utf-8"))
+
+    @classmethod
+    def from_text(cls, text: str) -> "PCBBoard":
+        """Read the board in *text*, what is in a ``.kicad_pcb`` file.
+
+        Raises:
+            ValueError: This is not a KiCad board.
+        """
+        tree = parse(text)
         if not tree or tree[0] != "kicad_pcb":
             raise ValueError("Not a valid KiCad PCB file (expected 'kicad_pcb' root tag)")
         return cls._from_tree(tree)
@@ -225,14 +263,22 @@ class PCBBoard:
         for node in _find_all(tree, "footprint"):
             footprint = read_footprint(node, net_of)
             board.footprints.append(footprint)
-            board.outline += _drawings(node, "Edge.Cuts", footprint.position)
+            edges, areas = _drawings(node, "Edge.Cuts", footprint.position), _find_all(node, "zone")
+            footprint.has_areas = bool(edges or areas)
+            board.outline += edges
             # Up to KiCad 10 the areas of a footprint are where they are on the board, like those of the board.
             origin = footprint.position if _find(node, "transform") else None
-            board.zones += [_zone(zone, net_of(zone), origin) for zone in _find_all(node, "zone")]
+            board.zones += [_zone(zone, net_of(zone), origin) for zone in areas]
         for node in [*_find_all(tree, "segment"), *_find_all(tree, "arc")]:
+            start, end = _point(node, "start"), _point(node, "end")
+            line = [(start.x, start.y), (end.x, end.y)]
+            if node[0] == "arc" and _find(node, "mid"):
+                middle = _point(node, "mid")
+                line = _arc(line[0], (middle.x, middle.y), line[1])
             board.tracks.append(PCBTrack(
-                start=_point(node, "start"), end=_point(node, "end"), width=_number(node, "width", default=0.25),
+                start=start, end=end, width=_number(node, "width", default=0.25),
                 layer=_text(node, "layer", default="F.Cu"), net=net_of(node), uuid=_text(node, "uuid"),
+                length=sum(map(math.dist, line, line[1:])),
             ))
         for node in _find_all(tree, "via"):
             board.vias.append(PCBVia(
@@ -262,7 +308,7 @@ def read_footprint(node: List[SExpr], net_of: Any = lambda node: "") -> PCBFootp
         reference=properties.get("Reference", ""), value=properties.get("Value", ""),
         layer=_text(node, "layer", default="F.Cu"), position=position, uuid=_text(node, "uuid"),
         pads=[_pad(pad, position, net_of(pad)) for pad in _find_all(node, "pad")], properties=properties,
-        board_only="board_only" in (_find(node, "attr") or ()),
+        board_only="board_only" in (_find(node, "attr") or ()), dnp="dnp" in (_find(node, "attr") or ()),
     )
     found = {side: _drawings(node, f"{side}.CrtYd", position) for side in "FB"}
     footprint.courtyard = {side: paths for side, paths in found.items() if paths}
@@ -453,4 +499,5 @@ def _pad(node: List[SExpr], origin: Position, net: str) -> PCBPad:
         number=parts[0], type=parts[1], shape=parts[2], position=Position(place.x, place.y, at.angle),
         width=_number(node, "size", 1), height=_number(node, "size", 2), net=net,
         outline=[_turned(place, float(p[1]), float(p[2]), math.radians(at.angle)) for p in points],
+        name=_text(node, "pinfunction"), kind=_text(node, "pintype").partition("+")[0],
     )

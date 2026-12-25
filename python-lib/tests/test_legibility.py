@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import time
 from pathlib import Path
@@ -63,6 +64,12 @@ class TestAddBlock:
             ("U1", "1"): "GND", ("C1", "2"): "GND", ("C2", "2"): "GND",
         }
         assert draft.sentences == ["Add U1, C1 (10uF), C2 (22uF), connected as a block"]
+
+    def test_a_block_that_is_cut_in_two_can_have_loose_parts(self, empty):
+        loose = [part(f"r{n}", "Device:R", "10k") for n in range(60)]
+        with opened(drafts.make(str(empty), [block([*LDO["parts"], *loose], *LDO["connections"])])) as schematic:
+            assert len([symbol for symbol in schematic.get_symbols() if symbol.reference.startswith("R")]) == 60
+            assert pin_nets(schematic)["C2", "1"] == "+3V3"
 
     def test_several_blocks_find_their_own_place(self, empty):
         with opened(drafts.make(str(empty), [LDO, AMPLIFIER, CONTROLLER])) as schematic:
@@ -154,8 +161,25 @@ class TestAddBlock:
             drafts.make(str(empty), [{**LDO, **change}])
 
     def test_place_that_is_taken(self, empty):
-        with pytest.raises(EditError, match="Leave x and y out"):
-            drafts.make(str(empty), [{**LDO, "x": 60, "y": 60}, {**AMPLIFIER, "x": 60, "y": 60}])
+        draft = drafts.make(str(empty), [{**LDO, "x": 60, "y": 60}, {**AMPLIFIER, "x": 60, "y": 60}, {**CONTROLLER, "x": 200, "y": 60}])
+        assert draft.sentences[0] == "Add U1, C1 (10uF), C2 (22uF), connected as a block"
+        said = re.fullmatch(r"Add U2, .* as a block at ([\d.]+), ([\d.]+), because it has no room at 60, 60", draft.sentences[1])
+        # It goes to the closest place, not to the first free one of the page.
+        assert said and abs(float(said[1]) - 60) + abs(float(said[2]) - 60) < 80
+        assert draft.sentences[2].endswith("because it has no room at 200, 60")  # it would run off the page
+        with opened(draft) as schematic:
+            assert not check_legibility(schematic)
+            assert pin_nets(schematic)["C2", "1"] == "+3V3"
+
+    def test_a_frame_around_the_place_is_not_in_the_way(self, empty):
+        text = empty.read_text(encoding="utf-8").rstrip()
+        frame = '(rectangle (start 40 40) (end 180 150) (stroke (width 0) (type dash)) (fill (type none)))'
+        empty.write_text(f"{text[:-1]}{frame})", encoding="utf-8")
+        assert drafts.make(str(empty), [{**LDO, "x": 60, "y": 70}]).sentences[0].endswith("connected as a block")
+
+    def test_a_name_for_the_block_is_no_mistake(self, empty):
+        draft = drafts.make(str(empty), [{**LDO, "name": "supply"}])
+        assert draft.sentences == ["Add U1, C1 (10uF), C2 (22uF), connected as a block"]
 
 
 def _found(path: Path, edits: List[dict], changed: Any = None) -> List[str]:

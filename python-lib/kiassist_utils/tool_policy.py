@@ -69,9 +69,10 @@ RULES: Dict[str, ToolRule] = {
         "footprint_open", "footprint_get_details", "footprint_list_libraries",
         "pcb_open", "pcb_get_layer_stackup", "pcb_list_nets", "pcb_list_footprints",
         "pcb_get_footprint", "pcb_list_tracks", "pcb_list_vias", "pcb_run_drc", "pcb_nearby", "pcb_free_space",
+        "pcb_check_decoupling",
         "kicad_status", "kicad_get_project_info", "kicad_draft", "kicad_show", "kicad_picture",
         "project_get_context", "project_read_memory",
-        "library_search", "part_search", "part_lookup", "web_search", "web_read", "block_list", "block_draft",
+        "library_search", "part_search", "part_lookup", "web_search", "web_read", "block_list",
         "design_check", "design_power_tree", "design_pinout", "design_bom", "design_compare",
         "order_check", "simulate_circuit", "datasheet_read", "calculate",
         "design_firmware_pins", "design_bench_plan", "part_check_pins", "part_draw", "pcb_get_rules", "pcb_score_placement",
@@ -115,7 +116,7 @@ _UNKNOWN = ToolRule(Access.DELETE, "Run {_tool}", ("path", "file_path", "project
 
 
 #: Reads that make a draft or change what the user sees.  Their order counts.
-_ONE_BY_ONE = frozenset({"kicad_draft", "block_draft", "kicad_show", "part_draw"})
+_ONE_BY_ONE = frozenset({"kicad_draft", "kicad_show", "part_draw"})
 
 
 def side_by_side(name: str) -> bool:
