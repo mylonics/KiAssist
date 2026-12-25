@@ -73,12 +73,12 @@ th.number {
 
 .window {
   display: grid;
-  grid-template-columns: 176px minmax(0, 1fr);
+  grid-template-columns: 208px minmax(0, 1fr);
   height: 100%;
 }
 
 .window.with-log {
-  grid-template-columns: 176px minmax(0, 1fr) 360px;
+  grid-template-columns: 208px minmax(0, 1fr) 360px;
 }
 
 .window > main {

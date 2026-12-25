@@ -75,8 +75,13 @@ class Run:
         self.added: List[str] = []
         #: The model can look at pictures.
         self.sees = False
-        #: The chat as the model has it, once it is done with the reply.
+        #: The chat as the model has it.  It grows with every step.
         self.sent: List[Any] = []
+        #: What the model got besides the chat: its instructions and its tools.
+        self.instructions: Optional[str] = None
+        self.tools: Optional[List[Any]] = None
+        #: It answers a question beside another reply, and only reads.
+        self.side = False
         #: The search that the model's provider has for the web.
         self.search_web: Optional[Callable[[str], Any]] = None
         #: Drafts that were placed, by their ids.
@@ -102,6 +107,7 @@ class Run:
             return {
                 "stream_id": self.stream_id,
                 "session_id": self.session_id,
+                "side": self.side,
                 "provider": self.provider,
                 "model": self.model,
                 "user_text": self.user_text,

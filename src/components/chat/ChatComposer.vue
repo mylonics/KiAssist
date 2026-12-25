@@ -2,6 +2,7 @@
 /** Where messages are written: text with parts, nets and skills to pick from, files, what is selected in KiCad, and who answers. */
 import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { useAround } from '../../composables/useAround';
+import { useBeside } from '../../composables/useBeside';
 import { useChat } from '../../composables/useChat';
 import { useKiCad } from '../../composables/useKiCad';
 import { useObserved } from '../../composables/useObserved';
@@ -105,6 +106,14 @@ const cancel = () => chat.value.setDraft({ text: '', images: [] });
 function write(event: Event) {
   change({ text: (event.target as HTMLTextAreaElement).value });
   look();
+}
+
+const { possible: hasRoomBeside, openSide } = useBeside();
+/** Another side question is being answered. */
+const asking = computed(() => Boolean(chat.value.side && !chat.value.side.done));
+async function askBeside() {
+  const id = await chat.value.askBeside();
+  if (id) openSide(id);
 }
 
 const sending = ref(false);
@@ -213,6 +222,9 @@ function choose(event: Event) {
           {{ draft.replaces ? 'Send again' : chat.busy ? 'Add now' : 'Send' }}
         </button>
         <MenuButton v-if="chat.busy && !empty && !draft.replaces" up label="Or">
+          <button v-if="hasRoomBeside" type="button" :disabled="asking || Boolean(adding)" @click="askBeside">
+            Ask this beside the reply<small class="quiet">{{ asking ? 'After the answer to your other question' : 'Answered now, while the reply goes on. Changes nothing' }}</small>
+          </button>
           <button type="button" @click="chat.sendLater()">Send after this reply</button>
           <button v-if="!draft.images.length" type="button" title="Ctrl+Enter" @click="send('redirect')">Stop the reply and go on with this</button>
         </MenuButton>
@@ -222,6 +234,10 @@ function choose(event: Event) {
 </template>
 
 <style scoped>
+.tools small {
+  display: block;
+  font-size: 12px;
+}
 .file-of svg {
   display: none;
   width: 16px;
