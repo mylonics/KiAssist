@@ -154,12 +154,14 @@ class LibSymbol:
     name: str = ""
     is_power: bool = False
     pins: List[SymbolPin] = field(default_factory=list)  #: y points up, as in the library
+    unit_count: int = 1
 
     @classmethod
     def from_tree(cls, tree: List[SExpr]) -> "LibSymbol":
         symbol = cls(str(tree[1]) if len(tree) > 1 else "", _find(tree, "power") is not None)
         for part in _find_all(tree, "symbol"):
             unit, style = _unit_and_style(str(part[1]))
+            symbol.unit_count = max(symbol.unit_count, unit)
             for node in _find_all(part, "pin"):
                 symbol.pins.append(SymbolPin(
                     _text(_atom(node, "number", "")), _text(_atom(node, "name", "")),

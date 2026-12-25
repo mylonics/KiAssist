@@ -89,6 +89,7 @@ class Part:
     places: Tuple[Place, ...] = ()  #: one for each unit
     #: KiCad's id of each unit, to select it.
     ids: Tuple[str, ...] = ()
+    unit_count: int = 1  #: how many units it has, whether they are placed or not
     in_bom: bool = True
     on_board: bool = True
     dnp: bool = False
@@ -103,6 +104,11 @@ class Part:
         wanted = [_plain(name) for name in names]
         fields = {_plain(name): text for name, text in self.fields.items()}
         return next((fields[name] for name in wanted if fields.get(name)), "")
+
+    def name_of_field(self, *names: str) -> str:
+        """Return how this part writes the first of *names* that it has a field for, or ``""``."""
+        written = {_plain(name): name for name in self.fields}
+        return next((written[_plain(name)] for name in names if _plain(name) in written), "")
 
     def pin(self, name_or_number: str) -> Optional[Pin]:
         """Return the pin with this number, or else with this name."""
@@ -204,7 +210,7 @@ def circuit_of(schematic: Any) -> Circuit:
                 description=symbol.description_field.text.value, keywords=definition.keywords,
                 fields={f.name: f.text.value for f in symbol.user_fields}, sheet=symbol.path.path_human_readable or "/",
                 in_bom=not attributes.exclude_from_bill_of_materials, on_board=not attributes.exclude_from_board,
-                dnp=attributes.do_not_populate,
+                dnp=attributes.do_not_populate, unit_count=max(definition.unit_count, 1),
             )
         part.ids += (symbol.id.value,)
         part.places += (Place(
@@ -311,12 +317,14 @@ def rough_circuit(design: Design) -> Circuit:
             for net, pins in sheet.get_connected_nets().items() for pin in pins
         }
         for symbol in placed:
+            definition = sheet.definition_of(symbol)
             fields = {entry.key: entry.value for entry in symbol.properties}
             part = parts.setdefault(symbol.reference, Part(
                 reference=symbol.reference, value=symbol.value, lib_id=symbol.lib_id, footprint=symbol.footprint,
                 datasheet=fields.get("Datasheet", "").strip("~"), description=fields.get("Description", ""),
                 fields={key: text for key, text in fields.items() if key not in _FIXED_FIELDS and not key.startswith("ki_")},
                 sheet=name, in_bom=symbol.in_bom, on_board=symbol.on_board, dnp=symbol.dnp,
+                unit_count=definition.unit_count if definition else 1,
             ))
             at = symbol.position
             part.places += (Place(name, at.x, at.y, round(at.angle), symbol.unit),)

@@ -158,6 +158,7 @@ def test_agrees_with_kicad(project):
     for reference, part in kicad.parts.items():
         other = rough.parts[reference]
         assert (part.value, part.footprint, part.sheet, part.places) == (other.value, other.footprint, other.sheet, other.places)
+        assert part.unit_count == other.unit_count
         assert [(pin.id, pin.kind, pin.net) for pin in part.pins] == [(pin.id, pin.kind, pin.net) for pin in other.pins]
     assert set(kicad.parts) == set(rough.parts) and "note" not in call("schematic_get_nets", path=str(project))
 

@@ -246,7 +246,20 @@ function parseFill(node: SExpr[]): string {
 // Parse symbol S-expression
 // -----------------------------------------------------------------------
 
-function parseSymbol(src: string): { elements: RElement[]; bbox: { x1: number; y1: number; x2: number; y2: number } } {
+/** What a sub-symbol draws: its unit, 0 for all units, and its body style. */
+function unitOf(node: SExpr[]): { unit: number; style: number } {
+  // Names follow parentName_unitNumber_styleNumber
+  const match = str(node[1]).match(/_(\d+)_(\d+)$/);
+  return match ? { unit: parseInt(match[1], 10), style: parseInt(match[2], 10) } : { unit: 0, style: 0 };
+}
+
+function unitsIn(symRoot: SExpr[]): number[] {
+  const units = findAll(symRoot, 'symbol').map(node => unitOf(node).unit).filter(unit => unit > 0);
+  return [...new Set(units)].sort((a, b) => a - b);
+}
+
+/** Draw one unit of a symbol, since KiCad places them one by one. */
+function parseSymbol(src: string, unit = 1): { units: number[]; elements: RElement[]; bbox: { x1: number; y1: number; x2: number; y2: number } } {
   const elements: RElement[] = [];
   const tree = parseSexpr(src);
 
@@ -260,7 +273,9 @@ function parseSymbol(src: string): { elements: RElement[]; bbox: { x1: number; y
     }
     if (node[0] === 'symbol') { symRoot = node; break; }
   }
-  if (!symRoot) return { elements, bbox: { x1: -5, y1: -5, x2: 5, y2: 5 } };
+  if (!symRoot) return { units: [], elements, bbox: { x1: -5, y1: -5, x2: 5, y2: 5 } };
+  const units = unitsIn(symRoot);
+  const wanted = units.includes(unit) ? unit : units[0];
 
   // Read symbol-level flags
   const pinNamesNode = find(symRoot, 'pin_names');
@@ -311,16 +326,11 @@ function parseSymbol(src: string): { elements: RElement[]; bbox: { x1: number; y
     });
   }
 
-  // Collect sub-symbols (units)
-  const units = findAll(symRoot, 'symbol');
-
-  for (const unit of units) {
+  for (const unit of findAll(symRoot, 'symbol')) {
     // Filter out alternate body styles (DeMorgan): render style 0 (shared)
     // and style 1 (normal); skip style 2+ (DeMorgan alternate).
-    // Sub-symbol names follow: parentName_unitNumber_styleNumber
-    const unitName = str(unit[1]);
-    const styleMatch = unitName.match(/_(\d+)_(\d+)$/);
-    if (styleMatch && parseInt(styleMatch[2], 10) > 1) continue;
+    const part = unitOf(unit);
+    if (part.style > 1 || (part.unit !== 0 && part.unit !== wanted)) continue;
     // Polylines
     for (const poly of findAll(unit, 'polyline')) {
       const ptsNode = find(poly, 'pts');
@@ -553,7 +563,7 @@ function parseSymbol(src: string): { elements: RElement[]; bbox: { x1: number; y
   // Sort by layer
   elements.sort((a, b) => (a.layer ?? 0) - (b.layer ?? 0));
   const bbox = computeBbox(elements);
-  return { elements, bbox };
+  return { units, elements, bbox };
 }
 
 // -----------------------------------------------------------------------
@@ -958,17 +968,22 @@ function computeBbox(elements: RElement[]): { x1: number; y1: number; x2: number
 // Computed rendering data
 // -----------------------------------------------------------------------
 
+/** The unit of the symbol that is shown, such as one amplifier of a dual one. */
+const shownUnit = ref(1);
+watch(() => props.sexpr, () => { shownUnit.value = 1; });
+
 const renderData = computed(() => {
   if (!props.sexpr?.trim()) return null;
   try {
     const result = props.type === 'symbol'
-      ? parseSymbol(props.sexpr)
-      : parseFootprint(props.sexpr);
+      ? parseSymbol(props.sexpr, shownUnit.value)
+      : { units: [], ...parseFootprint(props.sexpr) };
     const padFrac = 0.12;
     const w = result.bbox.x2 - result.bbox.x1;
     const h = result.bbox.y2 - result.bbox.y1;
     const pad = Math.max(w * padFrac, h * padFrac, 0.5);
     return {
+      units: result.units,
       elements: result.elements,
       bbox: result.bbox,
       viewBox: `${result.bbox.x1 - pad} ${result.bbox.y1 - pad} ${w + pad * 2} ${h + pad * 2}`,
@@ -983,7 +998,7 @@ const compareData = computed(() => {
   if (!props.compareSexpr?.trim()) return null;
   try {
     return props.type === 'symbol'
-      ? parseSymbol(props.compareSexpr)
+      ? parseSymbol(props.compareSexpr, shownUnit.value)
       : parseFootprint(props.compareSexpr);
   } catch {
     return null;
@@ -1048,6 +1063,13 @@ const mergedViewData = computed(() => {
 // SVG text helpers
 // -----------------------------------------------------------------------
 
+/** KiCad counts units with letters: A to Z, then AA. */
+function unitLetter(unit: number): string {
+  let left = unit, letters = '';
+  for (; left > 0; left = Math.floor((left - 1) / 26)) letters = String.fromCharCode(65 + ((left - 1) % 26)) + letters;
+  return letters;
+}
+
 function textAnchor(anchor: string): string {
   if (anchor.startsWith('start')) return 'start';
   if (anchor.startsWith('end')) return 'end';
@@ -1082,7 +1104,7 @@ const MAX_ZOOM = 20;
 const ZOOM_FACTOR = 1.15;
 
 // Reset zoom when the data changes
-watch([() => props.sexpr, () => props.compareSexpr], () => {
+watch([() => props.sexpr, () => props.compareSexpr, shownUnit], () => {
   zoomLevel.value = 1;
   panOffset.x = 0;
   panOffset.y = 0;
@@ -1290,11 +1312,21 @@ const zoomedViewBox = computed(() => {
         <text :x="mergedViewData.compareLabelX" :y="mergedViewData.labelY" text-anchor="middle" dominant-baseline="auto" :font-size="mergedViewData.labelSize" fill="#80ffa0" font-weight="bold" font-family="sans-serif" style="pointer-events: none">{{ compareLabel || 'Selected' }}</text>
       </template>
     </svg>
+    <div v-if="renderData && renderData.units.length > 1" class="preview-units" role="group" aria-label="Unit of the symbol">
+      <button
+        v-for="unit in renderData.units"
+        :key="unit"
+        :aria-pressed="unit === shownUnit"
+        :title="`Unit ${unitLetter(unit)}`"
+        @click="shownUnit = unit"
+      >{{ unitLetter(unit) }}</button>
+    </div>
   </div>
 </template>
 
 <style scoped>
 .kicad-preview {
+  position: relative;
   width: 100%;
   aspect-ratio: 4 / 3;
   border-radius: var(--radius-sm, 4px);
@@ -1321,6 +1353,38 @@ const zoomedViewBox = computed(() => {
 
 .preview-svg.is-panning {
   cursor: grabbing;
+}
+
+.preview-units {
+  position: absolute;
+  left: 0.4rem;
+  bottom: 0.4rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem;
+}
+
+/* On the paper of the preview, which is light in both themes. */
+.preview-units button {
+  min-width: 1.6rem;
+  padding: 0.15rem 0.4rem;
+  border: 1px solid #b8b4a4;
+  border-radius: var(--radius-sm, 4px);
+  background: #fffef9;
+  color: #33322c;
+  font: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.preview-units button:hover {
+  background: #ebe8da;
+}
+
+.preview-units button[aria-pressed='true'] {
+  border-color: #33322c;
+  background: #33322c;
+  color: #fffef9;
 }
 
 .preview-empty {

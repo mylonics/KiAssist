@@ -59,6 +59,9 @@ button {
   background: var(--accent-color);
   color: #fff;
 }
+.button.primary:hover:not(:disabled) {
+  background: var(--accent-hover, var(--accent-color));
+}
 .button.small {
   padding: 0.125rem 0.5rem;
 }

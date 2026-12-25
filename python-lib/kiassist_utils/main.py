@@ -16,7 +16,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 import webview
 
 from .api_key import ApiKeyStore
@@ -30,11 +30,11 @@ from .chat_tools import (
     make_plan, make_question, open_steps, update_plan,
 )
 from .local_llm import LocalModelManager
-from .design_api import DesignCalls
 from .kicad.design import fingerprint
 from .kicad import router_install, selection as kicad_selection, setup as kicad_setup
 from .kicad.drafts import drafts
 from .kicad.session import KiCadError, running_editors
+from .part_api import PartCalls
 from .recent_projects import RecentProjectsStore, validate_kicad_project_path, find_file_in_dir
 from .requirements_wizard import (
     get_default_questions,
@@ -72,6 +72,10 @@ from .tool_catalog import (
 )
 from .tool_policy import Access, CallReview, outside_read, path_problem, review
 from .tool_runner import ToolRunner
+
+if TYPE_CHECKING:
+    from .importer.models import ImportedComponent, ImportResult
+    from .importer.part_library import Target
 
 logger = logging.getLogger(__name__)
 
@@ -376,7 +380,7 @@ async def _iterate_with_cancel(agen: Any, cancel: threading.Event, poll: float =
             await it.aclose()
 
 
-class KiAssistAPI(DesignCalls):
+class KiAssistAPI(PartCalls):
     """The backend.  Windows call its public methods through :mod:`.server`."""
 
     #: Set by :func:`main`.  Without it there is no dock.
@@ -453,6 +457,7 @@ class KiAssistAPI(DesignCalls):
         self._run: Optional[Run] = None
         self._tool_runner = ToolRunner()
         self._start_design_calls()
+        self._start_part_calls()
         # Chat sessions in which the user allowed edits without asking.
         self._edits_allowed: set[str] = set()
         #: What the user let the assistant read: files outside the project, datasheets from unknown sites.
@@ -4491,20 +4496,14 @@ class KiAssistAPI(DesignCalls):
             ``error`` keys.
         """
         try:
-            from .importer import import_lcsc, commit_import
+            from .importer import import_lcsc
             with tempfile.TemporaryDirectory(prefix="kiassist_lcsc_") as tmp_dir:
                 result = import_lcsc(lcsc_id, output_dir=tmp_dir)
                 if not result.success:
                     return {"success": False, "error": result.error, "warnings": result.warnings}
 
                 if target_sym_lib or target_fp_lib_dir:
-                    result = commit_import(
-                        result.component,
-                        target_sym_lib=target_sym_lib or None,
-                        target_fp_lib_dir=target_fp_lib_dir or None,
-                        models_dir=models_dir or None,
-                        overwrite=overwrite,
-                    )
+                    result = self._commit_import(result.component, target_sym_lib, target_fp_lib_dir, models_dir, overwrite)
                     return self._import_result_to_dict(result)
                 else:
                     # Preview-only: the temp dir will be deleted when the context
@@ -4615,20 +4614,14 @@ class KiAssistAPI(DesignCalls):
             Dict with ``success``, ``component`` summary, ``warnings``, ``error``.
         """
         try:
-            from .importer import import_zip, commit_import
+            from .importer import import_zip
             with tempfile.TemporaryDirectory(prefix="kiassist_zip_") as tmp_dir:
                 result = import_zip(zip_path, output_dir=tmp_dir)
                 if not result.success:
                     return {"success": False, "error": result.error, "warnings": result.warnings}
 
                 if target_sym_lib or target_fp_lib_dir:
-                    result = commit_import(
-                        result.component,
-                        target_sym_lib=target_sym_lib or None,
-                        target_fp_lib_dir=target_fp_lib_dir or None,
-                        models_dir=models_dir or None,
-                        overwrite=overwrite,
-                    )
+                    result = self._commit_import(result.component, target_sym_lib, target_fp_lib_dir, models_dir, overwrite)
 
             return self._import_result_to_dict(result)
         except Exception as exc:
@@ -4729,9 +4722,8 @@ class KiAssistAPI(DesignCalls):
             (base64 string), and optional ``error``.
         """
         try:
-            import re, base64
             from .kicad_parser.footprint import bare_footprint
-            from .kicad_parser.library import _default_env
+            from .kicad_parser.library import find_model
             disc = self._library_index.get_discovery()
             lib_path = disc.resolve_footprint_library(library_name)
             if not lib_path:
@@ -4746,18 +4738,9 @@ class KiAssistAPI(DesignCalls):
             model_transform = None
             model_match = re.search(r'\(model\s+"([^"]+)"', sexpr)
             if model_match:
-                model_path_raw = model_match.group(1)
-                # Expand ${VAR} using KiCad env variables
-                env = _default_env()
-                if self._project_dir:
-                    env = {**env, "KIPRJMOD": self._project_dir}
-                resolved = model_path_raw
-                for var, val in env.items():
-                    resolved = resolved.replace(f"${{{var}}}", val)
-                model_file = Path(resolved)
-                if model_file.exists():
-                    raw_bytes = model_file.read_bytes()
-                    step_data = base64.b64encode(raw_bytes).decode("ascii")
+                model_file = find_model(model_match.group(1), Path(lib_path), self._project_dir)
+                if model_file:
+                    step_data = base64.b64encode(model_file.read_bytes()).decode("ascii")
 
                 # Extract offset / scale / rotate from the (model …) block
                 def _parse_xyz(tag: str) -> Optional[Dict[str, float]]:
@@ -4812,7 +4795,7 @@ class KiAssistAPI(DesignCalls):
             if not path.exists():
                 return {"success": False, "error": f"Library file not found: {path}"}
             sym_lib = SymbolLibrary.load(path)
-            sym = sym_lib.find_by_name(symbol_name)
+            sym = sym_lib.standalone(symbol_name)
             if sym is None:
                 return {"success": False, "error": f"Symbol '{symbol_name}' not found in '{library_name}'"}
             sexpr = serialize(sym.to_tree())
@@ -4854,7 +4837,7 @@ class KiAssistAPI(DesignCalls):
             if not path.exists():
                 return {"success": False, "error": f"Library file not found: {path}"}
             sym_lib = SymbolLibrary.load(path)
-            base_sym = sym_lib.find_by_name(symbol_name)
+            base_sym = sym_lib.standalone(symbol_name)
             if base_sym is None:
                 return {"success": False, "error": f"Symbol '{symbol_name}' not found in '{library_name}'"}
             base_sexpr = serialize(base_sym.to_tree())
@@ -4964,20 +4947,14 @@ class KiAssistAPI(DesignCalls):
             Dict with ``success``, ``component`` summary, ``warnings``, ``error``.
         """
         try:
-            from .importer import import_from_symbol_lib, commit_import
+            from .importer import import_from_symbol_lib
             project_dir = self._project_dir
             result = import_from_symbol_lib(symbol_name, library_name, project_dir=project_dir)
             if not result.success:
                 return {"success": False, "error": result.error, "warnings": []}
 
             if target_sym_lib or target_fp_lib_dir:
-                result = commit_import(
-                    result.component,
-                    target_sym_lib=target_sym_lib or None,
-                    target_fp_lib_dir=target_fp_lib_dir or None,
-                    models_dir=models_dir or None,
-                    overwrite=overwrite,
-                )
+                result = self._commit_import(result.component, target_sym_lib, target_fp_lib_dir, models_dir, overwrite)
 
             return self._import_result_to_dict(result)
         except Exception as exc:
@@ -5274,7 +5251,7 @@ class KiAssistAPI(DesignCalls):
             return {"success": False, "error": "No files specified", "warnings": []}
 
         try:
-            from .importer import import_zip, import_raw_file, RAW_FILE_EXTS, commit_import
+            from .importer import import_zip, import_raw_file, RAW_FILE_EXTS
             from .importer.models import ImportedComponent, FieldSet, ImportMethod
 
             all_warnings: list[str] = []
@@ -5376,13 +5353,7 @@ class KiAssistAPI(DesignCalls):
                 )
 
                 if target_sym_lib or target_fp_lib_dir:
-                    merged_result = commit_import(
-                        merged_component,
-                        target_sym_lib=target_sym_lib or None,
-                        target_fp_lib_dir=target_fp_lib_dir or None,
-                        models_dir=models_dir or None,
-                        overwrite=overwrite,
-                    )
+                    merged_result = self._commit_import(merged_component, target_sym_lib, target_fp_lib_dir, models_dir, overwrite)
                     return self._import_result_to_dict(merged_result)
                 else:
                     result_dict = self._import_result_to_dict(merged_result)
@@ -5576,7 +5547,7 @@ class KiAssistAPI(DesignCalls):
                     "error": f"Library '{base_library}' not found",
                 }
             sym_lib = SymbolLibrary.load(base_lib_path)
-            base_sym = sym_lib.find_by_name(base_symbol_name)
+            base_sym = sym_lib.standalone(base_symbol_name)
             if base_sym is None:
                 return {
                     "success": False,
@@ -5776,12 +5747,16 @@ class KiAssistAPI(DesignCalls):
         Returns:
             Dict with ``success``, ``sym_lib``, ``fp_lib``, ``models_dir``.
         """
-        config = self._get_config()
+        from .importer.part_library import project_target
+
+        config, project = self._get_config(), self._project_dir
         return {
             "success": True,
             "sym_lib": config.get(self._CFG_LAST_SYM_LIB, ""),
             "fp_lib": config.get(self._CFG_LAST_FP_LIB, ""),
             "models_dir": config.get(self._CFG_LAST_MODELS_DIR, ""),
+            "project": Path(project).name if project else "",
+            "project_library": project_target(project).symbols.nickname if project else "",
         }
 
     def importer_set_library_defaults(
@@ -5901,6 +5876,37 @@ class KiAssistAPI(DesignCalls):
         except Exception as exc:
             return {"success": False, "error": str(exc)}
 
+    def _part_target(
+        self, sym_lib: str, fp_lib: str, models_dir: str, into_project: bool,
+    ) -> "Target":
+        """Return the libraries that a part goes into, see :mod:`.importer.part_library`."""
+        from .importer.part_library import named_target, project_target
+        from .kicad_parser.library import LibraryDiscovery
+
+        if into_project:
+            if not self._project_dir:
+                raise KiCadError("No project is open. Open one, or choose the libraries for this part.")
+            return project_target(self._project_dir)
+        # The lists on disk may have changed since the index was made.
+        return named_target(
+            LibraryDiscovery(project_dir=self._project_dir), self._project_dir,
+            symbols=sym_lib, footprints=fp_lib, models_dir=models_dir,
+        )
+
+    def _commit_import(
+        self, part: "ImportedComponent", symbols: str, footprints: str, models_dir: str, overwrite: bool,
+    ) -> "ImportResult":
+        from .importer import commit_import
+
+        result = commit_import(part, symbols, footprints, models_dir, overwrite, project_dir=self._project_dir)
+        self._libraries_changed()
+        return result
+
+    def _libraries_changed(self) -> None:
+        """Let a part that was just saved be found, and its library be chosen."""
+        self._library_index.forget_libraries()
+        self._start_library_index(rebuild=True)
+
     def importer_check_library_existing(
         self,
         component_name: str,
@@ -5912,6 +5918,7 @@ class KiAssistAPI(DesignCalls):
         has_symbol: bool = False,
         has_footprint: bool = False,
         has_model: bool = False,
+        into_project: bool = False,
     ) -> Dict[str, Any]:
         """Check whether a symbol, footprint, or 3D model already exists in the
         target libraries.
@@ -5929,6 +5936,7 @@ class KiAssistAPI(DesignCalls):
             has_symbol: Whether the component has a symbol to save.
             has_footprint: Whether the component has a footprint to save.
             has_model: Whether the component has a 3D model to save.
+            into_project: Look in the libraries of the open project instead.
 
         Returns:
             Dict with ``success``, ``symbol_exists``, ``footprint_exists``,
@@ -5936,74 +5944,20 @@ class KiAssistAPI(DesignCalls):
             ``model_name`` strings for display.
         """
         try:
-            from .kicad_parser.symbol_lib import SymbolLibrary
-            from .importer.library_writer import _safe_sym_name
+            from .importer.part_library import look_up
 
-            project_dir = self._project_dir
-            disc = self._library_index.get_discovery()
-            env = {"KIPRJMOD": project_dir} if project_dir else None
-
-            safe_name = _safe_sym_name(component_name)
-
-            result: Dict[str, Any] = {
+            there = look_up(component_name, self._part_target(
+                sym_lib_path or sym_lib_nickname, fp_lib_path or fp_lib_nickname, models_dir, into_project,
+            ))
+            return {
                 "success": True,
-                "symbol_exists": False,
-                "footprint_exists": False,
-                "model_exists": False,
-                "symbol_name": safe_name,
-                "footprint_name": safe_name,
-                "model_name": safe_name.replace(" ", "_") + ".step",
+                "symbol_exists": has_symbol and there.symbol,
+                "footprint_exists": has_footprint and there.footprint,
+                "model_exists": has_model and there.model,
+                "symbol_name": there.name,
+                "footprint_name": there.name,
+                "model_name": there.name + ".step",
             }
-
-            # Resolve symbol library path
-            resolved_sym_path = sym_lib_path
-            if not resolved_sym_path and sym_lib_nickname:
-                for entry in disc.list_symbol_libraries():
-                    if entry.nickname == sym_lib_nickname:
-                        p = entry.resolved_path(env=env)
-                        if p:
-                            resolved_sym_path = str(p)
-                        break
-
-            # Check symbol existence
-            if has_symbol and resolved_sym_path:
-                sym_path = Path(resolved_sym_path)
-                if sym_path.exists():
-                    try:
-                        lib = SymbolLibrary.load(sym_path)
-                        if lib.find_by_name(safe_name) is not None:
-                            result["symbol_exists"] = True
-                    except Exception:
-                        pass
-
-            # Resolve footprint library path
-            resolved_fp_path = fp_lib_path
-            if not resolved_fp_path and fp_lib_nickname:
-                for entry in disc.list_footprint_libraries():
-                    if entry.nickname == fp_lib_nickname:
-                        p = entry.resolved_path(env=env)
-                        if p:
-                            resolved_fp_path = str(p)
-                        break
-
-            # Check footprint existence
-            if has_footprint and resolved_fp_path:
-                fp_dir = Path(resolved_fp_path)
-                fp_file = fp_dir / f"{safe_name}.kicad_mod"
-                if fp_file.exists():
-                    result["footprint_exists"] = True
-
-            # Check 3D model existence
-            if has_model and resolved_fp_path:
-                if models_dir:
-                    m_dir = Path(models_dir)
-                else:
-                    m_dir = Path(resolved_fp_path) / "3dmodels"
-                model_file = m_dir / (safe_name.replace(" ", "_") + ".step")
-                if model_file.exists():
-                    result["model_exists"] = True
-
-            return result
         except Exception as exc:
             return {"success": False, "error": str(exc)}
 
@@ -6024,11 +5978,12 @@ class KiAssistAPI(DesignCalls):
         skip_model: bool = False,
         save_as_default: bool = True,
         allow_pin_mismatch: bool = False,
+        into_project: bool = False,
     ) -> Dict[str, Any]:
         """Save an imported component to symbol and footprint libraries.
 
-        Resolves library nicknames to paths, writes the symbol/footprint/3D
-        model files, links them together, and optionally persists the
+        Writes the symbol, footprint and 3D model, links them together, makes
+        sure that KiCad knows the libraries, and optionally persists the
         library selections as defaults.
 
         Args:
@@ -6043,225 +5998,89 @@ class KiAssistAPI(DesignCalls):
             overwrite_symbol: Replace existing symbol if True.
             overwrite_footprint: Replace existing footprint if True.
             overwrite_model: Replace existing 3D model if True.
-            skip_symbol: If True, do not write the symbol at all (ignore).
-            skip_footprint: If True, do not write the footprint at all (ignore).
-            skip_model: If True, do not copy the 3D model at all (ignore).
+            skip_symbol: Use the symbol that is there already.
+            skip_footprint: Use the footprint that is there already.
+            skip_model: Use the 3D model that is there already.
             save_as_default: Persist these library selections for next time.
             allow_pin_mismatch: Save even though the symbol has pins that the
                 footprint has no pad for.
+            into_project: Save into the open project's own libraries instead.
 
         Returns:
             Dict with ``success``, ``warnings``, ``symbol_name``,
-            ``symbol_path``, ``footprint_path``, ``model_paths``,
-            ``footprint_ref`` (lib:name for linking).  Nothing is written when
-            the symbol and footprint do not match; the result then has
-            ``code="pin_mismatch"``.
+            ``symbol_path``, ``symbol_ref``, ``footprint_path``,
+            ``model_paths``, ``footprint_ref`` (lib:name for linking).
+            Nothing is written when the symbol and footprint do not match; the
+            result then has ``code="pin_mismatch"``.
         """
+        from .importer.part_library import PinMismatch, save_part
+
+        def existing(replace: bool, keep: bool) -> str:
+            return "keep" if keep else "replace" if overwrite or replace else "add"
+
         try:
-            from .importer.models import ImportedComponent, FieldSet, ImportMethod
-            from .importer.library_writer import (
-                write_symbol_to_library,
-                write_footprint_to_library,
-                _apply_fields_to_symbol,
+            target = self._part_target(
+                sym_lib_path or sym_lib_nickname, fp_lib_path or fp_lib_nickname, models_dir, into_project,
             )
-
-            warnings: list[str] = []
-
-            # Resolve library paths from nicknames
-            project_dir = self._project_dir
-
-            disc = self._library_index.get_discovery()
-            env = {"KIPRJMOD": project_dir} if project_dir else None
-
-            # Symbol library path resolution
-            resolved_sym_path = sym_lib_path
-            sym_nickname_used = sym_lib_nickname
-            if not resolved_sym_path and sym_lib_nickname:
-                for entry in disc.list_symbol_libraries():
-                    if entry.nickname == sym_lib_nickname:
-                        p = entry.resolved_path(env=env)
-                        if p:
-                            resolved_sym_path = str(p)
-                        else:
-                            # Use the URI as-is for unresolvable entries
-                            resolved_sym_path = entry.uri
-                        break
-                if not resolved_sym_path:
-                    return {"success": False, "error": f"Symbol library '{sym_lib_nickname}' not found"}
-
-            # Footprint library path resolution
-            resolved_fp_path = fp_lib_path
-            fp_nickname_used = fp_lib_nickname
-            if not resolved_fp_path and fp_lib_nickname:
-                for entry in disc.list_footprint_libraries():
-                    if entry.nickname == fp_lib_nickname:
-                        p = entry.resolved_path(env=env)
-                        if p:
-                            resolved_fp_path = str(p)
-                        else:
-                            resolved_fp_path = entry.uri
-                        break
-                if not resolved_fp_path:
-                    return {"success": False, "error": f"Footprint library '{fp_lib_nickname}' not found"}
-
-            # Reconstruct ImportedComponent from the dict
-            cd = component_data
-            fields = cd.get("fields", {})
-            fs = FieldSet(
-                mpn=fields.get("mpn", ""),
-                manufacturer=fields.get("manufacturer", ""),
-                digikey_pn=fields.get("digikey_pn", ""),
-                mouser_pn=fields.get("mouser_pn", ""),
-                lcsc_pn=fields.get("lcsc_pn", ""),
-                value=fields.get("value", ""),
-                reference=fields.get("reference", ""),
-                footprint=fields.get("footprint", ""),
-                datasheet=fields.get("datasheet", ""),
-                description=fields.get("description", ""),
-                package=fields.get("package", ""),
-                extra=fields.get("extra", {}),
-            )
-
-            import base64
-            step_data_b64 = cd.get("step_data", "")
-            step_data = base64.b64decode(step_data_b64) if step_data_b64 else None
-
-            comp = ImportedComponent(
-                name=cd.get("name", "Component"),
-                fields=fs,
-                symbol_sexpr=cd.get("symbol_sexpr", ""),
-                footprint_sexpr=cd.get("footprint_sexpr", ""),
-                step_data=step_data,
-                import_method=ImportMethod(cd.get("import_method", "zip")),
-                source_info=cd.get("source_info", ""),
-            )
-
-            # A symbol wired to another part's footprint gives a board that is
-            # wrong without any check noticing, so compare them before writing.
-            footprint_text = "" if skip_footprint else comp.footprint_sexpr
-            if not footprint_text and ":" in comp.fields.footprint:
-                lib_name, fp_name = comp.fields.footprint.split(":", 1)
-                existing = self.importer_get_footprint_sexpr(lib_name, fp_name)
-                footprint_text = existing.get("sexpr", "")
-            if comp.symbol_sexpr and footprint_text and not skip_symbol:
-                from .importer.pin_pads import check_pins_and_pads
-                match = check_pins_and_pads(comp.symbol_sexpr, footprint_text)
-                if match is not None:
-                    if not match.matches and not allow_pin_mismatch:
-                        return {
-                            "success": False,
-                            "code": "pin_mismatch",
-                            "error": match.error(),
-                            "pins_without_pad": list(match.pins_without_pad),
-                            "pads_without_pin": list(match.pads_without_pin),
-                            "warnings": [],
-                        }
-                    if note := match.error() or match.warning():
-                        warnings.append(note)
-
-            # Handle 3D model files from step_data
-            import tempfile
-            model_tmp_dir = None
-            if comp.step_data:
-                model_tmp_dir = tempfile.mkdtemp(prefix="kiassist_models_")
-                model_name = comp.name.replace(" ", "_") + ".step"
-                model_path = Path(model_tmp_dir) / model_name
-                model_path.write_bytes(comp.step_data)
-                comp.model_paths = [model_path]
-
-            result_data: Dict[str, Any] = {
+            with tempfile.TemporaryDirectory(prefix="kiassist_models_") as tmp_dir:
+                saved = save_part(
+                    self._component_from_dict(component_data, tmp_dir), target,
+                    symbol=existing(overwrite_symbol, skip_symbol),
+                    footprint=existing(overwrite_footprint, skip_footprint),
+                    model=existing(overwrite_model, skip_model),
+                    allow_pin_mismatch=allow_pin_mismatch,
+                )
+            self._libraries_changed()
+            if save_as_default and not into_project:
+                self.importer_set_library_defaults(
+                    sym_lib_nickname or sym_lib_path, fp_lib_nickname or fp_lib_path, models_dir,
+                )
+            return {
                 "success": True,
-                "warnings": warnings,
-                "symbol_name": "",
-                "symbol_path": "",
-                "footprint_path": "",
-                "model_paths": [],
-                "footprint_ref": "",
+                "warnings": saved.warnings,
+                "symbol_name": saved.symbol_name if saved.symbol_path else "",
+                "symbol_path": saved.symbol_path,
+                "symbol_ref": saved.symbol,
+                "footprint_path": saved.footprint_path,
+                "model_paths": saved.model_paths,
+                "footprint_ref": saved.footprint,
             }
-
-            # Write footprint FIRST so we can build the correct footprint reference
-            fp_ref = ""
-            # If the component already has a footprint reference (e.g. user
-            # selected a pre-existing library footprint), use it directly
-            # without writing/copying anything.
-            if comp.fields.footprint and not comp.footprint_sexpr:
-                fp_ref = comp.fields.footprint
-                result_data["footprint_ref"] = fp_ref
-            eff_overwrite_fp = overwrite or overwrite_footprint
-            eff_overwrite_model = overwrite or overwrite_model
-            if resolved_fp_path and comp.footprint_sexpr and not skip_footprint:
-                try:
-                    ok, fp_file_path, copied_models = write_footprint_to_library(
-                        comp,
-                        resolved_fp_path,
-                        models_dir=models_dir or None,
-                        overwrite=eff_overwrite_fp,
-                        overwrite_models=eff_overwrite_model,
-                        skip_models=skip_model,
-                    )
-                    if ok:
-                        result_data["footprint_path"] = fp_file_path
-                        result_data["model_paths"] = [str(p) for p in copied_models]
-                        # Build the KiCad footprint reference (libraryname:footprintname)
-                        fp_stem = Path(fp_file_path).stem
-                        if fp_nickname_used:
-                            fp_ref = f"{fp_nickname_used}:{fp_stem}"
-                        else:
-                            fp_ref = f"{Path(resolved_fp_path).stem}:{fp_stem}"
-                        result_data["footprint_ref"] = fp_ref
-                        # Update the component fields to link footprint
-                        comp.fields.footprint = fp_ref
-                    else:
-                        raise RuntimeError(fp_file_path)
-                except Exception as exc:
-                    # Without its footprint the symbol would point nowhere.
-                    return {
-                        "success": False,
-                        "error": f"The footprint could not be saved, so the symbol was not saved either: {exc}",
-                        "warnings": warnings,
-                    }
-
-            # Write symbol (with updated footprint link)
-            eff_overwrite_sym = overwrite or overwrite_symbol
-            if resolved_sym_path and comp.symbol_sexpr and not skip_symbol:
-                try:
-                    ok, sym_name = write_symbol_to_library(
-                        comp, resolved_sym_path, overwrite=eff_overwrite_sym
-                    )
-                    if ok:
-                        result_data["symbol_name"] = sym_name
-                        result_data["symbol_path"] = resolved_sym_path
-                    else:
-                        raise RuntimeError(sym_name)
-                except Exception as exc:
-                    saved = " The footprint was saved." if result_data["footprint_path"] else ""
-                    return {
-                        **result_data,
-                        "success": False,
-                        "error": f"The symbol could not be saved: {exc}.{saved}",
-                    }
-
-            result_data["warnings"] = warnings
-
-            # Persist library selections as defaults
-            if save_as_default:
-                self._save_config_field(
-                    self._CFG_LAST_SYM_LIB,
-                    sym_lib_nickname or sym_lib_path,
-                )
-                self._save_config_field(
-                    self._CFG_LAST_FP_LIB,
-                    fp_lib_nickname or fp_lib_path,
-                )
-                if models_dir:
-                    self._save_config_field(self._CFG_LAST_MODELS_DIR, models_dir)
-
-            return result_data
-
-        except Exception as exc:
-            import traceback
-            traceback.print_exc()
+        except PinMismatch as exc:
+            return {
+                "success": False,
+                "code": "pin_mismatch",
+                "error": str(exc),
+                "pins_without_pad": list(exc.match.pins_without_pad),
+                "pads_without_pin": list(exc.match.pads_without_pin),
+                "warnings": [],
+            }
+        except KiCadError as exc:
             return {"success": False, "error": str(exc), "warnings": []}
+        except Exception as exc:
+            logger.error("Could not save the part: %s", exc, exc_info=True)
+            return {"success": False, "error": str(exc), "warnings": []}
+
+    @staticmethod
+    def _component_from_dict(data: Dict[str, Any], folder: str) -> "ImportedComponent":
+        """Rebuild what :meth:`_import_result_to_dict` sent, with the 3D model as a file in *folder*."""
+        from .importer.models import FieldSet, ImportedComponent, ImportMethod
+
+        fields = data.get("fields") or {}
+        names = FieldSet.__dataclass_fields__
+        part = ImportedComponent(
+            name=data.get("name") or "Component",
+            fields=FieldSet(**{key: value for key, value in fields.items() if key in names and value is not None}),
+            symbol_sexpr=data.get("symbol_sexpr") or "",
+            footprint_sexpr=data.get("footprint_sexpr") or "",
+            step_data=base64.b64decode(data.get("step_data") or "") or None,
+            import_method=ImportMethod(data.get("import_method") or "zip"),
+            source_info=data.get("source_info") or "",
+        )
+        if part.step_data:
+            model = Path(folder, "model.step")
+            model.write_bytes(part.step_data)
+            part.model_paths = [model]
+        return part
 
     @staticmethod
     def _import_result_to_dict(result) -> Dict[str, Any]:
@@ -6729,7 +6548,7 @@ class KiAssistAPI(DesignCalls):
         try:
             from .kicad_parser.analyzer import LibraryAnalyzer
 
-            analyzer = LibraryAnalyzer()
+            analyzer = LibraryAnalyzer(self._project_dir)
             report = analyzer.analyze_symbol_library(path)
             return {"success": True, **report.to_dict()}
         except Exception as exc:
@@ -6753,7 +6572,7 @@ class KiAssistAPI(DesignCalls):
         try:
             from .kicad_parser.analyzer import LibraryAnalyzer
 
-            analyzer = LibraryAnalyzer()
+            analyzer = LibraryAnalyzer(self._project_dir)
             p = Path(path)
 
             if p.is_dir():
@@ -6797,7 +6616,7 @@ class KiAssistAPI(DesignCalls):
         try:
             from .kicad_parser.analyzer import LibraryAnalyzer
 
-            analyzer = LibraryAnalyzer()
+            analyzer = LibraryAnalyzer(self._project_dir)
             out = output_path if output_path else None
             fixes = analyzer.fix_symbol_library(input_path, out)
 
@@ -6828,7 +6647,7 @@ class KiAssistAPI(DesignCalls):
         try:
             from .kicad_parser.analyzer import LibraryAnalyzer
 
-            analyzer = LibraryAnalyzer()
+            analyzer = LibraryAnalyzer(self._project_dir)
             p = Path(input_path)
 
             if p.is_dir():
@@ -6870,7 +6689,7 @@ class KiAssistAPI(DesignCalls):
         try:
             from .kicad_parser.analyzer import LibraryAnalyzer
 
-            analyzer = LibraryAnalyzer()
+            analyzer = LibraryAnalyzer(self._project_dir)
             results = []
             for lib in libraries:
                 nickname = lib.get("nickname", "")
@@ -6955,7 +6774,7 @@ class KiAssistAPI(DesignCalls):
         try:
             from .kicad_parser.analyzer import LibraryAnalyzer
 
-            analyzer = LibraryAnalyzer()
+            analyzer = LibraryAnalyzer(self._project_dir)
             results = []
             total_fixed = 0
             for lib in libraries:

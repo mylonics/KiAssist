@@ -1723,3 +1723,51 @@ class TestFixSymbolLibraryFragmented:
         lib = SymbolLibrary.load(out)
         assert len(lib.symbols) == 1
         assert lib.symbols[0].name == "SW1"
+
+
+class TestLost3dModels:
+    """KiAssist saved footprints whose 3D model KiCad did not find."""
+
+    @pytest.fixture
+    def library(self, tmp_path):
+        library = tmp_path / "my.pretty"
+        (library / "3dmodels").mkdir(parents=True)
+        (library / "3dmodels" / "X1.step").write_text("ISO-10303-21;")
+        return library
+
+    @staticmethod
+    def _footprint(library, *models):
+        named = "".join(f'(model "{model}" (offset (xyz 0 0 1)))' for model in models)
+        file = library / "X1.kicad_mod"
+        file.write_text(f'(footprint "X1" (version 20241229) (generator "t") (layer "F.Cu") {named})')
+        return file
+
+    @staticmethod
+    def _found(analyzer, file):
+        return [i for i in analyzer.analyze_footprint(file).issues if "does not find" in i.message]
+
+    @pytest.mark.parametrize("name", [
+        "${FOOTPRINTLIB_DIR}/3dmodels/X1.step", "C:\\\\Users\\\\me\\\\X1.STEP", "/gone/X1.wrl", "X1.step",
+    ])
+    def test_found_and_repaired(self, library, name):
+        file, analyzer = self._footprint(library, name), LibraryAnalyzer()
+        [issue] = self._found(analyzer, file)
+        assert issue.fixable and "but the library has it as 3dmodels/X1.step" in issue.message
+        assert analyzer.fix_footprint(file) >= 1
+        assert '"3dmodels/X1.step"' in file.read_text() and "(xyz 0 0 1)" in file.read_text()
+        assert self._found(analyzer, file) == []
+
+    def test_what_cannot_be_repaired_is_left(self, library):
+        file, analyzer = self._footprint(library, "/gone/X2.step", "3dmodels/X1.step", "kicad-embed://a.step"), LibraryAnalyzer()
+        [issue] = self._found(analyzer, file)
+        assert not issue.fixable and issue.message.endswith("/gone/X2.step")
+        analyzer.fix_footprint(file)
+        assert "/gone/X2.step" in file.read_text()
+
+    def test_models_of_the_project(self, library, tmp_path):
+        file = self._footprint(library, "${KIPRJMOD}/3d/X9.step")
+        assert self._found(LibraryAnalyzer(), file) == []  # nobody said which project
+        assert len(self._found(LibraryAnalyzer(tmp_path), file)) == 1
+        (tmp_path / "3d").mkdir()
+        (tmp_path / "3d" / "X9.step").write_text("")
+        assert self._found(LibraryAnalyzer(tmp_path), file) == []

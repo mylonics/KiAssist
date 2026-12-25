@@ -288,6 +288,10 @@ class LibraryIndex:
             self._discovery = LibraryDiscovery(project_dir=self._project_dir)
         return self._discovery
 
+    def forget_libraries(self) -> None:
+        """Read KiCad's lists of libraries again the next time that they are needed."""
+        self._discovery = None
+
     def list_symbol_libraries(self) -> List[Dict[str, str]]:
         """Return symbol library nicknames and URIs from the cached discovery."""
         disc = self.get_discovery()

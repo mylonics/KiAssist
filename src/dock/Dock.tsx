@@ -8,6 +8,7 @@ import { Chats } from './Chats';
 import { Check } from './Check';
 import { Composer, Waiting } from './Composer';
 import { Entry, Question, Reply, Thoughts, Working } from './Message';
+import { PartActions, Parts } from './Parts';
 import { nameOf, useDock } from './store';
 
 /** Follow the end of the chat, unless the user scrolled up.  Other views start at the top. */
@@ -38,15 +39,15 @@ function useFollow(change: unknown, isChat: boolean) {
   return { area, onScroll, jump: () => { follow.current = true; } };
 }
 
-const VIEWS = [['chat', 'Chat'], ['check', 'Check'], ['chats', 'Earlier chats']] as const;
+const VIEWS = [['chat', 'Chat'], ['parts', 'Parts'], ['check', 'Check']] as const;
 
 function Tabs() {
   const dock = useDock();
   const errors = dock.check?.findings.filter(finding => finding.severity === 'error').length ?? 0;
   const hints = {
     chat: dock.view !== 'chat' && (dock.run?.approval || dock.run?.question) ? 'waits for you' : '',
+    parts: '',
     check: dock.check?.running ? '…' : errors ? String(errors) : '',
-    chats: '',
   };
   return (
     <nav className="tabs">
@@ -55,6 +56,9 @@ function Tabs() {
           {label}{hints[view] && <span className="badge">{hints[view]}</span>}
         </button>
       ))}
+      {(dock.view === 'chat' || dock.view === 'chats') && (
+        <button type="button" className="end" aria-pressed={dock.view === 'chats'} onClick={() => dock.show('chats')}>Earlier chats</button>
+      )}
     </nav>
   );
 }
@@ -84,7 +88,8 @@ function Header() {
 function Notice() {
   const dock = useDock();
   if (!dock.connected) return <p className="notice" role="status">KiAssist is not running. Start it, and this goes on by itself.</p>;
-  if (dock.provider && !dock.provider.ready) {
+  // Finding and placing parts needs no model.
+  if (dock.provider && !dock.provider.ready && dock.view !== 'parts') {
     return (
       <p className="notice">
         {dock.provider.not_ready_reason || 'No AI model is set up.'}{' '}
@@ -165,10 +170,14 @@ export function Dock() {
       <Header />
       <main ref={area} onScroll={onScroll}>
         <div>
-          {dock.view === 'chat' ? <Chat history={history} /> : dock.view === 'check' ? <Check /> : <Chats />}
+          {dock.view === 'chat' && <Chat history={history} />}
+          {dock.view === 'parts' && <Parts />}
+          {dock.view === 'check' && <Check />}
+          {dock.view === 'chats' && <Chats />}
         </div>
       </main>
       <Notice />
+      {dock.view === 'parts' && <PartActions />}
       {dock.view === 'chat' && (
         <div>
           {run?.plan?.agreed && <PlanProgress plan={run.plan} />}

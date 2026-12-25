@@ -34,7 +34,7 @@ from .placement import compare_placements, score_of
 from .legibility import check_legibility
 from .requirements_check import Requirements, check_requirements
 from .schematic_edits import EditError, PinNets, SchematicEditor, joined_nets, pin_nets
-from .session import KiCadError, connect, libraries_ready, open_document, windowless
+from .session import KiCadError, connect, in_plain_words, libraries_ready, open_document, windowless
 
 logger = logging.getLogger(__name__)
 
@@ -266,7 +266,7 @@ def _plain_errors(method: Any) -> Any:
         try:
             return method(*args, **kwargs)
         except KipyError as exc:
-            raise KiCadError(f"KiCad reported a problem: {getattr(exc, 'raw_message', '') or exc}") from exc
+            raise KiCadError(in_plain_words(exc)) from exc
 
     return wrapped
 
@@ -529,6 +529,8 @@ class DraftStore:
     @_plain_errors
     def place(self, draft_id: str) -> Dict[str, Any]:
         """Put a draft into the design."""
+        from kipy.errors import KiCadError as KipyError
+
         with self._lock:
             draft = self.get(draft_id)
             if draft.state != "draft":
@@ -568,7 +570,12 @@ class DraftStore:
                         if draft.rules:
                             apply_rules(document, *reversed(draft.rules))
                         raise
-                    draft.placed = read_items(document, draft.changes)
+                    try:
+                        draft.placed = read_items(document, draft.changes)
+                    except KipyError as exc:
+                        # It is in the design all the same.  KiCad only says no more while a part hangs on its cursor.
+                        logger.debug("Could not read what was placed: %s", exc)
+                        draft.placed = [*draft.changes.created, *(after for _, after in draft.changes.updated)]
             draft.state = "open"
             saved_drafts.save(draft)
             result = self._placed(

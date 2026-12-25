@@ -35,6 +35,7 @@ from .sexpr import QStr, SExpr, parse, parse_lenient, serialize
 from .models import Effects, Position, Property
 from .symbol_lib import NEW_LIBRARY_FORMAT, SYMBOL_FORMAT, Pin, SymbolDef, SymbolLibrary
 from .footprint import FOOTPRINT_FORMAT, Footprint
+from .library import model_in_library, model_is_lost
 from ._helpers import _atom, _drop, _find, _find_all
 
 
@@ -1121,6 +1122,15 @@ class _SymbolChecks:
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+def _lost_models(fp: Footprint, folder: Path, project_dir: Optional[Path]) -> List[str]:
+    names = [str(model[1]) for model in fp.models if len(model) > 1]
+    # Without the project nobody can say what is in it.
+    return [
+        name for name in names
+        if (project_dir or "${KIPRJMOD}" not in name) and model_is_lost(name, folder, project_dir)
+    ]
+
+
 class _FootprintChecks:
     """Collection of check methods for footprints."""
 
@@ -1373,6 +1383,21 @@ class _FootprintChecks:
                 entity=fp.name,
                 message="No 3D model assigned",
                 fixable=False,
+            ))
+
+    @staticmethod
+    def check_lost_models(fp: Footprint, report: AnalysisReport, folder: Path, project_dir: Optional[Path]) -> None:
+        """Find 3D models that KiCad does not find from a footprint in *folder*."""
+        for name in _lost_models(fp, folder, project_dir):
+            there = model_in_library(name, folder)
+            report.issues.append(Issue(
+                severity=Severity.WARNING,
+                category=IssueCategory.MODEL,
+                entity=fp.name,
+                message=f"KiCad does not find the 3D model {name}" + (f", but the library has it as {there}" if there else ""),
+                fixable=bool(there),
+                fix_action="relink_3d_model" if there else "",
+                details={"model": name},
             ))
 
     @staticmethod
@@ -1720,6 +1745,17 @@ class _FootprintFixer:
                         seen.add(uid)
         return count
 
+    @staticmethod
+    def relink_models(fp: Footprint, folder: Path, project_dir: Optional[Path]) -> int:
+        """Name the 3D models that are in the library the way KiCad finds them. Returns count fixed."""
+        found = {name: model_in_library(name, folder) for name in _lost_models(fp, folder, project_dir)}
+        count = 0
+        for model in fp.models:
+            if len(model) > 1 and (there := found.get(str(model[1]))):
+                model[1] = QStr(there)
+                count += 1
+        return count
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Main analyzer class
@@ -1763,7 +1799,14 @@ class LibraryAnalyzer:
 
         # Dry-run mode (report what would be fixed without writing):
         n = analyzer.fix_symbol_library("mylib.kicad_sym", dry_run=True)
+
+    Args:
+        project_dir: The project whose footprints are looked at.  Their 3D
+                     models may be named from there.
     """
+
+    def __init__(self, project_dir: Optional[str | os.PathLike] = None) -> None:
+        self._project_dir = Path(project_dir) if project_dir else None
 
     # ── Symbol library analysis ────────────────────────────────────────
 
@@ -2069,6 +2112,7 @@ class LibraryAnalyzer:
             return report
 
         self._run_footprint_checks(fp, report)
+        _FootprintChecks.check_lost_models(fp, report, Path(path).parent, self._project_dir)
         return report
 
     def analyze_footprint_text(self, text: str, name: str = "<in-memory>") -> AnalysisReport:
@@ -2181,6 +2225,7 @@ class LibraryAnalyzer:
 
         # Phase 2: semantic fixes
         semantic_fixed = self._apply_footprint_fixes(fp)
+        semantic_fixed += _FootprintFixer.relink_models(fp, Path(input_path).parent, self._project_dir)
         total_fixed = raw_fix_count + semantic_fixed
 
         if not dry_run:

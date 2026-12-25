@@ -1824,6 +1824,7 @@ def part_import(
     mpn: str = "",
     spn: str = "",
     lcsc: str = "",
+    project_path: Optional[str] = None,
     target_sym_lib: Optional[str] = None,
     target_fp_lib_dir: Optional[str] = None,
     overwrite: bool = False,
@@ -1831,28 +1832,31 @@ def part_import(
     """Import a part's symbol, footprint, and 3D model into KiCad libraries.
 
     Resolves the part via Octopart / JLCPCB / EasyEDA, downloads the CAD
-    data, and writes the result into the target symbol library
-    (``.kicad_sym``) and footprint library directory (``.pretty/``).
+    data, and saves it so that KiCad knows it.
 
-    At least one of ``mpn``, ``spn``, ``lcsc`` must be supplied.  When
-    ``target_sym_lib`` / ``target_fp_lib_dir`` are omitted, only the
-    in-memory lookup result is returned (no files written) — useful when
-    the caller wants to inspect the data before deciding where to land it.
+    At least one of ``mpn``, ``spn``, ``lcsc`` must be supplied.  Give
+    ``project_path`` to save the part into the libraries of that project,
+    which is the right place unless the user names another.  Without
+    ``project_path`` and targets nothing is saved, only looked up.
 
     Args:
         mpn:               Manufacturer Part Number.
         spn:               Supplier Part Number (Digi-Key, Mouser, etc.).
         lcsc:              LCSC / EasyEDA part number (``"C8734"`` style).
-        target_sym_lib:    Path to a ``.kicad_sym`` file (created if absent).
-        target_fp_lib_dir: Path to a ``.pretty`` directory (created if absent).
+        project_path:      The ``.kicad_pro`` file or project folder.
+        target_sym_lib:    Path to a ``.kicad_sym`` file (created if absent),
+                           for a library the user named.
+        target_fp_lib_dir: Path to a ``.pretty`` directory (created if absent),
+                           for a library the user named.
         overwrite:         When ``True``, replace existing entries with the
-                           same name; otherwise the new entry is renamed
-                           with a numeric suffix.
+                           same name.  Otherwise a part that the project has
+                           is left as it is, and in a named library the new
+                           entry gets a number.
 
     Returns:
         Dict with ``success`` (bool), ``warnings`` (list[str]), ``mpn``,
-        ``manufacturer``, ``lib_id`` (when written), ``symbol_path``,
-        ``footprint_path``, and ``model_paths``.
+        ``manufacturer``, ``lib_id`` to place (when saved), ``already_there``,
+        ``symbol_path``, ``footprint``, ``footprint_path``, and ``model_paths``.
     """
     mpn = (mpn or "").strip()
     spn = (spn or "").strip()
@@ -1872,11 +1876,18 @@ def part_import(
             return _err(
                 f"Path traversal not allowed: {target_fp_lib_dir}"
             )
+    project = Path(project_path) if project_path else None
+    if project:
+        project = project.parent if project.suffix else project
+        if not project.is_dir():
+            return _err(f"Project not found: {project_path}")
 
     try:
+        from .importer.part_library import PinMismatch, look_up, named_target, project_target, save_part
         from .importer.part_lookup import import_by_part
-        from .importer.library_writer import commit_import
         from .importer.pin_pads import check_pins_and_pads
+        from .kicad.session import KiCadError
+        from .kicad_parser.library import LibraryDiscovery
     except ImportError as exc:
         return _err(f"importer module unavailable: {exc}")
 
@@ -1913,32 +1924,36 @@ def part_import(
         "lcsc_pn": component.fields.lcsc_pn,
         "name": component.name,
     }
-    if component.symbol_sexpr and component.footprint_sexpr:
-        match = check_pins_and_pads(component.symbol_sexpr, component.footprint_sexpr)
-        if match is not None and (note := match.error() or match.warning()):
-            payload["warnings"].append(note)
+    if not (project or target_sym_lib or target_fp_lib_dir):
+        if component.symbol_sexpr and component.footprint_sexpr:
+            match = check_pins_and_pads(component.symbol_sexpr, component.footprint_sexpr)
+            if match is not None and (note := match.error() or match.warning()):
+                payload["warnings"].append(note)
+        return _ok(payload)
 
-    # If the caller asked us to write to a library, commit now.
-    if target_sym_lib or target_fp_lib_dir:
-        try:
-            commit_result = commit_import(
-                component,
-                target_sym_lib=target_sym_lib,
-                target_fp_lib_dir=target_fp_lib_dir,
-                overwrite=overwrite,
+    try:
+        if target_sym_lib or target_fp_lib_dir:
+            target = named_target(
+                LibraryDiscovery(project_dir=project), project,
+                symbols=target_sym_lib or "", footprints=target_fp_lib_dir or "",
             )
-        except Exception as exc:  # noqa: BLE001
-            return _err(f"part_import write failed: {exc}")
-        payload["warnings"].extend(commit_result.warnings)
-        if component.symbol_path:
-            payload["symbol_path"] = str(component.symbol_path)
-            lib_stem = Path(component.symbol_path).stem
-            payload["lib_id"] = f"{lib_stem}:{component.name}"
-        if component.footprint_path:
-            payload["footprint_path"] = str(component.footprint_path)
-        if component.model_paths:
-            payload["model_paths"] = [str(p) for p in component.model_paths]
-
+        else:
+            target = project_target(project)
+            if not overwrite and (there := look_up(component.name, target)).symbol:
+                payload["lib_id"] = f"{target.symbols.nickname}:{there.name}"
+                payload["already_there"] = True
+                return _ok(payload)
+        how = "replace" if overwrite else "add"
+        saved = save_part(component, target, symbol=how, footprint=how, model=how)
+    except PinMismatch as exc:
+        return _err(f"{exc} Nothing was saved. The user can save it anyway in KiAssist's importer.")
+    except (KiCadError, OSError) as exc:
+        return _err(f"part_import could not save the part: {exc}")
+    payload["warnings"].extend(saved.warnings)
+    payload.update({key: value for key, value in {
+        "lib_id": saved.symbol, "symbol_path": saved.symbol_path, "footprint": saved.footprint,
+        "footprint_path": saved.footprint_path, "model_paths": saved.model_paths,
+    }.items() if value})
     return _ok(payload)
 
 
