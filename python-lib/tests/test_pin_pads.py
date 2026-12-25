@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
+from kiassist_utils.importer.models import FieldSet, ImportedComponent
+from kiassist_utils.importer.part_library import Library, PinMismatch, Target, save_part
 from kiassist_utils.importer.pin_pads import (
     check_pins_and_pads,
     footprint_pad_numbers,
     symbol_pin_numbers,
 )
-from tests.test_chat_streaming import api  # noqa: F401
+from kiassist_utils.kicad.session import KiCadError
 
 
 def _symbol(*numbers: str, name: str = "U") -> str:
@@ -56,42 +56,34 @@ def test_nothing_to_compare():
     assert check_pins_and_pads('(symbol "A" (extends "B"))', _footprint("1")) is None
 
 
-class TestCommit:
+class TestSaving:
     @pytest.fixture
-    def save(self, api, tmp_path):  # noqa: F811
+    def save(self, tmp_path):
         def run(symbol: str, footprint: str, **options):
-            return api.importer_commit_to_library(
-                {"name": "Part", "import_method": "zip", "fields": {"reference": "U"},
-                 "symbol_sexpr": symbol, "footprint_sexpr": footprint},
-                sym_lib_path=str(tmp_path / "my.kicad_sym"),
-                fp_lib_path=str(tmp_path / "my.pretty"),
-                save_as_default=False,
-                **options,
-            )
+            part = ImportedComponent("Part", FieldSet(reference="U"), symbol_sexpr=symbol, footprint_sexpr=footprint)
+            target = Target(Library("my", tmp_path / "my.kicad_sym"), Library("my", tmp_path / "my.pretty"))
+            return save_part(part, target, **options)
         return run
 
     def test_mixed_parts_are_not_saved(self, save, tmp_path):
-        result = save(_symbol("1", "2", "3"), _footprint("1", "2"))
-        assert result["success"] is False and result["code"] == "pin_mismatch"
-        assert result["pins_without_pad"] == ["3"]
+        with pytest.raises(PinMismatch) as stopped:
+            save(_symbol("1", "2", "3"), _footprint("1", "2"))
+        assert stopped.value.match.pins_without_pad == ("3",)
         assert not (tmp_path / "my.kicad_sym").exists() and not (tmp_path / "my.pretty").exists()
 
     def test_user_can_save_anyway(self, save, tmp_path):
-        result = save(_symbol("1", "2", "3"), _footprint("1", "2"), allow_pin_mismatch=True)
-        assert result["success"] is True
-        assert "do not match" in result["warnings"][0]
-        assert (tmp_path / "my.kicad_sym").exists()
+        saved = save(_symbol("1", "2", "3"), _footprint("1", "2"), allow_pin_mismatch=True)
+        assert "do not match" in saved.warnings[0] and (tmp_path / "my.kicad_sym").exists()
 
     def test_matching_part_is_saved_and_linked(self, save, tmp_path):
-        result = save(_symbol("1", "2"), _footprint("1", "2"))
-        assert result["success"] is True
+        saved = save(_symbol("1", "2"), _footprint("1", "2"))
         # Neither library is in KiCad's lists here, and these are not there to add to.
-        assert [("does not know" in w) for w in result["warnings"]] == [True, True]
-        assert result["footprint_ref"] == result["symbol_ref"] == "my:Part"
+        assert [("does not know" in w) for w in saved.warnings] == [True, True]
+        assert saved.footprint == saved.symbol == "my:Part"
         assert "my:Part" in (tmp_path / "my.kicad_sym").read_text()
 
     def test_failed_footprint_does_not_leave_an_unlinked_symbol(self, save, tmp_path):
         (tmp_path / "my.pretty").write_text("a file, not a folder")
-        result = save(_symbol("1", "2"), _footprint("1", "2"))
-        assert result["success"] is False and "footprint could not be saved" in result["error"]
+        with pytest.raises(KiCadError, match="footprint could not be saved"):
+            save(_symbol("1", "2"), _footprint("1", "2"))
         assert not (tmp_path / "my.kicad_sym").exists()

@@ -43,8 +43,8 @@ async function copyPins() {
 </script>
 
 <template>
-  <section>
-    <p v-if="outdated.supplies" class="notice">The design changed after this. <button class="link" @click="design.loadSupplies()">Read it again</button></p>
+  <section class="stack">
+    <p v-if="outdated.supplies" class="warning">The design changed after this. <button type="button" class="link" @click="design.loadSupplies()">Read it again</button></p>
     <template v-if="rails">
       <p v-if="!rails.length">No supplies were found.</p>
       <div v-else class="scroll">
@@ -52,25 +52,25 @@ async function copyPins() {
           <thead><tr><th>Supply</th><th>Made by</th><th>Used by</th><th>Capacitors</th></tr></thead>
           <tbody>
             <tr v-for="{ rail, depth } in tree" :key="rail.net">
-              <td :style="{ paddingLeft: `${depth * 1.25}rem` }">
+              <td :style="{ paddingLeft: `${depth * 18}px` }">
                 <span v-if="depth" class="quiet" aria-hidden="true">└ </span>
-                <button class="link" title="Show in KiCad" @click="design.show([], [rail.net])">{{ rail.net }}</button>
+                <button type="button" class="link" title="Show in KiCad" @click="design.show([], [rail.net])">{{ rail.net }}</button>
                 <div v-if="rail.volts !== null" class="quiet" :title="rail.volts_from">{{ rail.volts_certain ? '' : 'about ' }}{{ rail.volts }} V</div>
               </td>
               <td>
                 <div v-for="feed in rail.feeds" :key="feed.part" :title="feed.why">
-                  <button class="link" @click="design.show([feed.part])">{{ feed.part }}</button> {{ feed.value }}
+                  <button type="button" class="link" @click="design.show([feed.part])">{{ feed.part }}</button> {{ feed.value }}
                   <span class="quiet">{{ feed.kind }}<template v-if="feed.from.length"> from {{ feed.from.join(', ') }}</template>{{ feed.certain && feed.from_certain ? '' : ', not certain' }}</span>
                 </div>
                 <div v-if="rail.connectors.length">
                   <span class="quiet">Connector</span>
-                  <template v-for="part in rail.connectors" :key="part">{{ ' ' }}<button class="link" @click="design.show([part])">{{ part }}</button></template>
+                  <template v-for="part in rail.connectors" :key="part">{{ ' ' }}<button type="button" class="link" @click="design.show([part])">{{ part }}</button></template>
                 </div>
                 <span v-if="!rail.feeds.length && !rail.connectors.length">No source found</span>
               </td>
               <td>
                 <template v-for="load in rail.loads" :key="load.part">
-                  <button class="link" :title="`Pins ${load.pins.join(', ')}`" @click="design.show([load.part])">{{ load.part }}</button>{{ ' ' }}
+                  <button type="button" class="link" :title="`Pins ${load.pins.join(', ')}`" @click="design.show([load.part])">{{ load.part }}</button>{{ ' ' }}
                 </template>
                 <span v-if="!rail.loads.length" class="quiet">nothing</span>
               </td>
@@ -81,12 +81,12 @@ async function copyPins() {
       </div>
     </template>
 
-    <h3 class="second">Pins of a part</h3>
+    <h3>Pins of a part</h3>
     <form class="row" @submit.prevent="showPins">
-      <input v-model="wanted" class="field" list="design-parts" aria-label="Part" placeholder="U1" />
+      <input v-model="wanted" class="field short" list="design-parts" aria-label="Part" placeholder="U1">
       <datalist id="design-parts"><option v-for="part in parts" :key="part.reference" :value="part.reference">{{ part.value }}</option></datalist>
-      <button class="button" :disabled="busy || !wanted.trim()">Show pins</button>
-      <button v-if="pins.length" type="button" class="button" @click="copyPins">{{ copied ? 'Copied' : 'Copy as CSV' }}</button>
+      <button :disabled="busy || !wanted.trim()">Show pins</button>
+      <button v-if="pins.length" type="button" @click="copyPins">{{ copied ? 'Copied' : 'Copy as CSV' }}</button>
     </form>
     <div v-if="pins.length" class="scroll">
       <table :aria-label="`Pins of ${pinoutOf}`">
@@ -94,7 +94,7 @@ async function copyPins() {
         <tbody>
           <tr v-for="row in pins" :key="row.pin">
             <td>{{ row.pin }}</td><td>{{ row.name }}</td><td class="quiet">{{ row.kind }}</td>
-            <td><button v-if="row.net" class="link" title="Show in KiCad" @click="design.show([], [row.net])">{{ row.net }}</button></td>
+            <td><button v-if="row.net" type="button" class="link" title="Show in KiCad" @click="design.show([], [row.net])">{{ row.net }}</button></td>
             <td>{{ row.to }}</td>
           </tr>
         </tbody>
@@ -102,10 +102,3 @@ async function copyPins() {
     </div>
   </section>
 </template>
-
-<style scoped src="./design.css"></style>
-<style scoped>
-.second {
-  margin: 1rem 0 0;
-}
-</style>

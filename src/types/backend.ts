@@ -112,6 +112,8 @@ export interface DraftMark {
 /** One sheet or board. All lengths are millimetres from the page corner. */
 export interface DraftPicture {
   title: string;
+  /** Of a board, which KiCad draws on a dark background. */
+  board?: boolean;
   image: string;
   width: number;
   height: number;
@@ -277,6 +279,9 @@ export interface DesignNames extends ApiResult {
   nets: string[];
 }
 
+/** The pages of the dock that can be asked for. */
+export type DockView = 'chat' | 'parts' | 'board' | 'check';
+
 /** What happens in KiAssist, for every window. */
 export type BackendEvent =
   | { type: 'state'; project_path: string | null; session_id: string | null; edits_allowed: boolean; run: RunState | null; review: DesignReview }
@@ -286,6 +291,7 @@ export type BackendEvent =
   | { type: 'session'; session_id: string | null }
   | { type: 'edits_allowed'; session_id: string; allowed: boolean }
   | { type: 'draft'; draft_id: string }
+  | { type: 'dock_view'; view: DockView }
   | { type: 'kicad'; documents: KiCadDocument[]; selection: KiCadSelection | null; busy: boolean }
   | { type: 'run_started' | 'run_finished'; run: RunState }
   | { type: 'text' | 'thinking'; stream_id: string; text: string }
@@ -384,7 +390,16 @@ export interface SelectedPart {
   search: string;
 }
 
-/** A part that was fetched to be placed.  It is not saved yet. */
+/** A field on the symbol of a part. */
+export interface PartField {
+  name: string;
+  value: string;
+  /** False for one that the user's settings leave out. */
+  used: boolean;
+  about: string;
+}
+
+/** A part that is looked at.  It is not saved yet. */
 export interface LoadedPart {
   id: string;
   name: string;
@@ -396,20 +411,147 @@ export interface LoadedPart {
   description: string;
   datasheet: string;
   lcsc: string;
+  value: string;
+  /** Where it comes from: "EasyEDA", the name of a file, or its link in a library. */
+  source: string;
+  fields: PartField[];
+  /** "resistor", "capacitor", "inductor" or "diode" when it is drawn with KiCad's symbol and footprint for these. */
+  simple: string;
   has_symbol: boolean;
   has_footprint: boolean;
   has_model: boolean;
   /** One for each unit. */
   symbol_pictures: string[];
   footprint_picture: string;
+  symbol_from: string;
+  footprint_from: string;
+  /** What to go back to when another drawing was chosen. */
+  own_symbol: string;
+  own_footprint: string;
+  /** Names of the footprints that came with it, if there are several. */
+  footprints: string[];
+  /** The footprint in KiCad's libraries that is the same. */
+  kicad_footprint: string;
+  /** The footprint is one in a library, and is copied to the part only if `copy_footprint` says so. */
+  footprint_linked: boolean;
+  copy_footprint: boolean;
   pins: number;
   pads: number;
   /** What is wrong when the pins do not fit the pads. */
   mismatch: string;
   warnings: string[];
-  /** Name of the project's library that it goes into, or nothing without a project. */
+  /** KiCad's libraries have all of it, so it need not be saved; and whether that is usual for it. */
+  can_keep: boolean;
+  keep: boolean;
+  /** Name of the library that it goes into by the settings, or nothing without a project. */
   library: string;
   already_there: boolean;
+}
+
+/** One of several parts from the user's files. */
+export interface PartInBrief {
+  id: string;
+  name: string;
+  source: string;
+  /** Of "symbol", "footprint" and "3D model". */
+  missing: PartDrawing[];
+  description: string;
+  manufacturer: string;
+}
+
+export type PartDrawing = 'symbol' | 'footprint' | '3D model';
+
+/** How a part differs from the one in a library that has its name. */
+export interface PartComparison {
+  /** The one that is there, as `library:name`. */
+  there: string;
+  /** What the new one can add to it. */
+  adds: string[];
+  same_pins: boolean;
+  rows: { what: string; yours: string; this: string; problem: boolean }[];
+}
+
+/** What to do with a part of the same name that is there. */
+export type ExistingPart = 'use' | 'update' | 'replace' | 'both';
+
+export interface PartTargets extends ApiResult {
+  /** "project" or the id of a library. */
+  usual: string;
+  /** Name of the project's library for new parts, or nothing without a project. */
+  project: string;
+  libraries: { id: string; path: string }[];
+}
+
+export type SavedPart = ApiResult & { lib_id?: string; warnings?: string[]; comparison?: PartComparison };
+export type OpenedPart = ApiResult & { part?: LoadedPart };
+
+/** A resistor, capacitor or inductor that the words of a search describe. */
+export interface SimplePart {
+  kind: string;
+  value: string;
+  package: string;
+  specs: Record<string, string>;
+  /** Such as "10k, 1 %, 0603". */
+  text: string;
+  symbol: string;
+  footprint: string;
+}
+
+/** What is on this computer for the words of a search. */
+export interface OwnParts extends ApiResult {
+  /** What was looked for: the words, or the part number that a link leads to. */
+  words: string;
+  number: { mpn: string; lcsc: string };
+  in_design: PartSearch['in_design'];
+  in_libraries: PartSearch['in_libraries'];
+  in_kicad: { lib_id: string; description: string; footprint: string }[];
+  notes: string[];
+  simple: SimplePart[];
+}
+
+/** A site that has a symbol and footprint to download. */
+export interface CadSite {
+  site: string;
+  url: string;
+  has_symbol: boolean;
+  has_footprint: boolean;
+  has_model: boolean;
+}
+
+export interface PartModel extends ApiResult {
+  /** STEP file in base64. */
+  step?: string;
+  footprint?: string;
+  offset?: Point3;
+  scale?: Point3;
+  rotate?: Point3;
+  /** False when the footprint is one in a library, which is not changed from here. */
+  movable?: boolean;
+}
+
+export type Point3 = [number, number, number];
+
+export interface FieldRule {
+  name: string;
+  used: boolean;
+  /** What KiAssist calls it, or nothing for one of the user's own. */
+  known: string;
+  about: string;
+}
+
+/** Where new parts go, their fields, and the symbols of simple parts. */
+export interface NewPartSettings extends ApiResult {
+  goes: 'project' | 'library';
+  project_library: string;
+  libraries: { id: string; path: string }[];
+  /** The user's library for symbols, footprints and 3D models; nothing where KiAssist decides. */
+  symbols: string;
+  footprints: string;
+  models: string;
+  footprint_libraries: string[];
+  fields: FieldRule[];
+  simple: Record<string, string>;
+  usual_simple: Record<string, string>;
 }
 
 /** A file for KiCad's Remote Symbols panel. */
@@ -421,7 +563,7 @@ export interface PanelAsset {
   content: string;
 }
 
-export type PlacedPart = ApiResult & { reference?: string; near?: string; draft_id?: string; where?: 'KiCad' | 'file'; warnings?: string[] };
+export type PlacedPart = SavedPart & { reference?: string; near?: string; draft_id?: string; where?: 'KiCad' | 'file' };
 
 export interface BomLine {
   references: string[];
@@ -455,6 +597,33 @@ export interface Bom {
     checked: string;
     note: string;
   };
+}
+
+/** A part as the board page names it. */
+export interface BoardPart {
+  reference: string;
+  value: string;
+  /** Without its library. */
+  footprint: string;
+}
+
+/** What an update from the schematic would do to the board. */
+export interface BoardDifference {
+  new: BoardPart[];
+  /** In the schematic, but without a footprint. */
+  without_footprint: BoardPart[];
+  /** On the board, but not in the schematic. */
+  gone: BoardPart[];
+  changed: (BoardPart & { what: string[] })[];
+  same: number;
+}
+
+/** Footprints with the same pads as that of some parts. */
+export interface OtherFootprints {
+  references: string[];
+  /** The one they have, as `library:name`. */
+  footprint: string;
+  found: { link: string; name: string; library: string }[];
 }
 
 /** What stands in the way of ordering a board. */
@@ -504,6 +673,8 @@ export interface KiCadSetup extends ApiResult {
   running?: boolean;
   api_on?: boolean;
   dock_added?: boolean;
+  /** Whether the PCB Editor has KiAssist's button. */
+  button_added?: boolean;
   panel_address?: string;
 }
 
@@ -616,9 +787,9 @@ export interface ContextLifecycleQA {
 }
 
 export interface ContextLifecycleState extends ApiResult {
-  state?: string;
+  state?: 'idle' | 'extracting' | 'questioning' | 'refining' | 'generating' | 'done';
   raw_context?: string;
-  questions?: string[];
+  questions?: { question: string; suggestions: string[] }[];
   current_question_index?: number;
   answers?: ContextLifecycleQA[];
   requirements?: string;
@@ -869,84 +1040,50 @@ export interface ComponentSearchResult extends ApiResult {
   grounding?: string;
 }
 
-// Library Analyzer types
+/** A library in KiCad's list that does not come with KiCad. */
+export interface OwnLibrary {
+  id: string;
+  group: 'yours' | 'project';
+  /** Where its symbols and footprints are. */
+  symbols: string;
+  footprints: string;
+  /** Why KiCad, or KiAssist, cannot read some of it. */
+  problem: string;
+  readable: boolean;
+}
 
-export interface AnalyzerIssue {
-  severity: 'error' | 'warning' | 'info';
-  category: string;
-  entity: string;
+export interface LibraryProblem {
+  key: string;
+  kind: 'symbol' | 'footprint' | 'file';
+  part: string;
   message: string;
-  fixable: boolean;
-  fix_action: string;
-  details: Record<string, unknown>;
+  why: string;
+  repair: boolean;
 }
 
-export interface AnalyzerReport {
-  file_path: string;
-  file_type: string;
-  total: number;
-  errors: number;
-  warnings: number;
-  infos: number;
-  fixable: number;
-  issues: AnalyzerIssue[];
+/** What goes wrong in KiCad with the parts of a library. */
+export interface LibraryHealth {
+  id: string;
+  symbols: number;
+  footprints: number;
+  models: number;
+  problems: LibraryProblem[];
+  /** What does not change how the parts work. */
+  small: { what: string; parts: string[] }[];
+  /** The parts whose small things a repair takes care of. */
+  small_repairs: string[];
+  no_datasheet: string[];
+  from_kicad: boolean;
+  /** When the repair was that can be taken back, if there is one. */
+  undo: string;
 }
 
-export interface AnalyzerLibInfo {
-  nickname: string;
-  uri: string;
-  resolved_path: string;
-  is_default: boolean;
-}
-
-export interface AnalyzerScanResult extends ApiResult {
-  symbol_libraries: AnalyzerLibInfo[];
-  footprint_libraries: AnalyzerLibInfo[];
-}
-
-export interface AnalyzerReportResult extends ApiResult, AnalyzerReport {}
-
-export interface AnalyzerFootprintResult extends ApiResult {
-  reports: AnalyzerReport[];
-  total_issues: number;
-  total_errors: number;
-  total_warnings: number;
-  total_fixable: number;
-}
-
-export interface AnalyzerFixResult extends ApiResult {
-  fixes_applied: number;
-  report?: AnalyzerReport;
-  details?: Record<string, number>;
-}
-
-export interface AnalyzerLibEntry {
-  nickname: string;
-  path: string;
-  type: 'sym' | 'fp';
-}
-
-export interface AnalyzerBatchResult extends AnalyzerReport {
-  nickname: string;
-  type: 'sym' | 'fp';
-  file_count?: number;
-  error?: string;
-}
-
-export interface AnalyzerBatchScanResult extends ApiResult {
-  results: AnalyzerBatchResult[];
-}
-
-export interface AnalyzerBatchFixEntry {
-  nickname: string;
-  type: string;
-  fixes_applied: number;
-  error?: string;
-}
-
-export interface AnalyzerBatchFixResult extends ApiResult {
-  total_fixed: number;
-  results: AnalyzerBatchFixEntry[];
+export interface LibraryRepair {
+  id: string;
+  library: string;
+  notes: string[];
+  /** The lines that change, with `-`, `+` or a space before each. */
+  changes: { key: string; part: string; lines: string[]; more: number }[];
 }
 
 export interface BackendApi {
@@ -999,7 +1136,8 @@ export interface BackendApi {
   get_router: () => Promise<RouterStatus>;
   install_router: () => Promise<RouterStatus>;
   remove_router: () => Promise<RouterStatus>;
-  open_dock: () => Promise<ApiResult>;
+  change_board_button: (wanted: boolean) => Promise<KiCadSetup>;
+  open_dock: (view?: DockView) => Promise<ApiResult>;
   open_main_window: () => Promise<ApiResult>;
   get_draft: (draftId: string) => Promise<ApiResult & { draft?: DraftSummary }>;
   get_draft_before: (draftId: string) => Promise<ApiResult & { pictures?: DraftPicture[] }>;
@@ -1018,19 +1156,54 @@ export interface BackendApi {
   cancel_design_job: () => Promise<ApiResult>;
   get_power_tree: () => Promise<ApiResult & { tree?: { rails: PowerRail[]; without_source: string[] }; parts?: { reference: string; value: string }[] }>;
   get_pinout: (reference: string) => Promise<ApiResult & { pins?: PinoutRow[] }>;
+  compare_board: () => Promise<ApiResult & { has_board: boolean; difference?: BoardDifference }>;
+  draft_board_update: (deleteExtra?: boolean) => Promise<ApiResult & { draft?: DraftSummary }>;
+  /** Put a draft into the design that the user has seen. */
+  place_draft: (draftId: string) => Promise<ApiResult & { draft_id?: string; where?: string }>;
+  find_other_footprints: (references: string[], words?: string) => Promise<ApiResult & Partial<OtherFootprints>>;
+  draw_library_footprint: (link: string) => Promise<ApiResult & { picture?: string }>;
+  draft_other_footprint: (references: string[], link: string) => Promise<ApiResult & { draft?: DraftSummary; schematic_draft?: string }>;
+  place_other_footprint: (schematicDraft: string) => Promise<ApiResult & { draft_id?: string; where?: string }>;
   get_requirements: () => Promise<ApiResult & { requirements: { id: string; text: string }[] }>;
   remove_requirement: (id: string) => Promise<ApiResult>;
   find_parts: (
     words: string, maxPrice: number | null, quantity: number, order: PartOrder,
   ) => Promise<ApiResult & { cancelled?: boolean; parts?: PartSearch }>;
   describe_parts: (references: string[]) => Promise<ApiResult & { part?: SelectedPart | null }>;
-  load_part: (mpn: string, lcsc: string) => Promise<ApiResult & { cancelled?: boolean; part?: LoadedPart }>;
+  find_own_parts: (words: string) => Promise<OwnParts>;
+  find_cad_files: (mpn: string, manufacturer: string) => Promise<ApiResult & { sites?: CadSite[] }>;
+  find_drawings: (kind: 'symbol' | 'footprint', words: string, library?: string) => Promise<ApiResult & { found?: { link: string; description: string }[] }>;
+  load_part: (mpn: string, lcsc: string) => Promise<OpenedPart>;
+  load_simple_part: (kind: string, value: string, packageName: string, specs: Record<string, string>) => Promise<OpenedPart>;
+  load_library_part: (libId: string) => Promise<OpenedPart>;
+  open_drawn_part: (name: string) => Promise<OpenedPart>;
+  get_loaded_part: (partId: string) => Promise<OpenedPart>;
+  /** Each file is a part of its own, unless it has what the part `into` lacks. */
+  load_files: (files: { name: string; content: string }[], into: string) => Promise<OpenedPart & { parts?: PartInBrief[]; problems?: string[] }>;
+  change_part: (
+    partId: string, name: string | null, fields?: Record<string, string | null>, used?: Record<string, boolean>,
+  ) => Promise<OpenedPart>;
+  choose_symbol: (partId: string, link: string) => Promise<OpenedPart>;
+  choose_footprint: (partId: string, link: string) => Promise<OpenedPart>;
+  copy_footprint: (partId: string, copy: boolean) => Promise<OpenedPart>;
+  take_from_part: (partId: string, otherId: string, what: PartDrawing[]) => Promise<OpenedPart>;
+  get_part_model: (partId: string) => Promise<PartModel>;
+  place_part_model: (partId: string, offset: Point3, rotate: Point3) => Promise<OpenedPart>;
+  get_part_targets: () => Promise<PartTargets>;
+  new_part_library: (name: string) => Promise<ApiResult & { target?: string }>;
+  look_at_target: (partId: string, target: string) => Promise<ApiResult & {
+    library?: string; already_there?: boolean; comparison?: PartComparison | null;
+  }>;
+  get_new_part_settings: () => Promise<NewPartSettings>;
+  set_new_part_settings: (
+    changes: Partial<Pick<NewPartSettings, 'goes' | 'symbols' | 'footprints' | 'models' | 'simple'>> & { fields?: Omit<FieldRule, 'about'>[] },
+  ) => Promise<NewPartSettings>;
   /** `known` are the symbols of this kind that are in the schematic already, if KiCad can be asked. */
   get_panel_part: (partId: string, useExisting: boolean) => Promise<ApiResult & { assets?: PanelAsset[]; lib_id?: string; known?: string[] | null }>;
   panel_saved_part: (partId: string) => Promise<ApiResult>;
   look_for_placed: (libId: string, known: string[]) => Promise<ApiResult & { reference: string | null; busy: boolean }>;
-  save_loaded_part: (partId: string, replace: boolean, allowPinMismatch: boolean) => Promise<ApiResult & { lib_id?: string; warnings?: string[] }>;
-  place_loaded_part: (partId: string, near: string, existing: '' | 'use' | 'replace', allowPinMismatch: boolean) => Promise<PlacedPart>;
+  save_loaded_part: (partId: string, target: string, existing: ExistingPart | '', allowPinMismatch: boolean) => Promise<SavedPart>;
+  place_loaded_part: (partId: string, near: string, target: string, existing: ExistingPart | '', allowPinMismatch: boolean) => Promise<PlacedPart>;
   place_library_symbol: (libId: string, near: string) => Promise<PlacedPart>;
   place_missing_units: (reference: string) => Promise<PlacedPart>;
   use_part_for: (references: string[], mpn: string, manufacturer: string, lcsc: string, datasheet: string) => Promise<PlacedPart>;
@@ -1081,7 +1254,6 @@ export interface BackendApi {
   resume_session: (sessionId: string, projectPath?: string) => Promise<ResumeSessionResult>;
   get_active_session: () => Promise<ResumeSessionResult>;
   rewind_session: (messageId: string) => Promise<ApiResult & { removed?: number }>;
-  add_ui_note: (role: 'user' | 'assistant', content: string, meta?: SessionMessageMeta) => Promise<ApiResult & { id?: string }>;
   export_session: (sessionId: string, projectPath?: string) => Promise<ExportSessionResult>;
   save_session_export: (sessionId: string) => Promise<ApiResult & { path?: string }>;
   // Requirements Wizard API
@@ -1098,29 +1270,13 @@ export interface BackendApi {
   cancel_context_lifecycle: () => Promise<ContextLifecycleState>;
   // Web component search
   web_search_components: (query: string, model?: string) => Promise<ComponentSearchResult>;
-  // Library Analyzer / Scanner API
-  analyzer_scan_libraries: (libType?: string) => Promise<AnalyzerScanResult>;
-  analyzer_analyze_symbol_library: (path: string) => Promise<AnalyzerReportResult>;
-  analyzer_analyze_footprint_library: (path: string) => Promise<AnalyzerFootprintResult>;
-  analyzer_fix_symbol_library: (inputPath: string, outputPath?: string) => Promise<AnalyzerFixResult>;
-  analyzer_fix_footprint_library: (inputPath: string, outputPath?: string) => Promise<AnalyzerFixResult>;
-  analyzer_batch_scan: (libraries: AnalyzerLibEntry[]) => Promise<AnalyzerBatchScanResult>;
-  analyzer_batch_fix: (libraries: AnalyzerLibEntry[]) => Promise<AnalyzerBatchFixResult>;
-  // Symbol field defaults
-  get_symbol_field_defaults: () => Promise<ApiResult & { fields?: Array<{ key: string; enabled: string | boolean; description?: string }> }>;
-  set_symbol_field_defaults: (fields: Array<{ key: string; enabled: string }>) => Promise<ApiResult>;
-  // Importer API
-  importer_lcsc_available: () => Promise<{ available: boolean }>;
-  importer_get_sym_libraries: () => Promise<ApiResult & { libraries?: Array<{ nickname: string; uri: string }> }>;
-  importer_get_fp_libraries: () => Promise<ApiResult & { libraries?: Array<{ nickname: string; uri: string }> }>;
-  importer_get_library_defaults: () => Promise<ApiResult & { sym_lib?: string; fp_lib?: string; models_dir?: string; project?: string; project_library?: string }>;
-  importer_browse_sym_library: () => Promise<ApiResult & { path?: string }>;
-  importer_browse_fp_library: () => Promise<ApiResult & { path?: string }>;
-  importer_browse_models_dir: () => Promise<ApiResult & { path?: string }>;
-  importer_browse_zips: () => Promise<ApiResult & { paths?: string[] }>;
-  importer_reload_libraries: () => Promise<ApiResult & { status?: unknown }>;
-  importer_import_progress: () => Promise<{ status?: string }>;
-  importer_library_index_status: () => Promise<{ ready: boolean; building: boolean; symbol_count: number; footprint_count: number; build_time: number; from_cache: boolean }>;
+  // Libraries
+  list_libraries: () => Promise<ApiResult & { libraries: OwnLibrary[]; from_kicad: string[] }>;
+  check_library: (name: string) => Promise<ApiResult & { health?: LibraryHealth }>;
+  /** Works it out without changing anything; for all parts when none are named. */
+  show_library_repair: (name: string, parts: string[]) => Promise<ApiResult & { repair?: LibraryRepair }>;
+  make_library_repair: (repairId: string) => Promise<ApiResult & { copy?: string }>;
+  undo_library_repair: (name: string) => Promise<ApiResult>;
   // Project context
   get_raw_project_context: () => Promise<ApiResult & { context?: string }>;
   get_synthesized_project_context: () => Promise<ApiResult & { context?: string }>;

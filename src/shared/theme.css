@@ -1,0 +1,221 @@
+@import 'highlight.js/styles/github.css';
+@import 'highlight.js/styles/github-dark.css' (prefers-color-scheme: dark);
+
+/* Colours, sizes and controls of all of KiAssist's windows. */
+:root {
+  color-scheme: light dark;
+  --bg: #fff;
+  --raised: #f4f5f8;
+  --ink: #1b1d22;
+  --muted: #5c6370;
+  --line: #d9dce3;
+  --accent: #2f49b0;
+  --on-accent: #fff;
+  --tint: #e8ecfb;
+  --good: #1c7a3e;
+  --bad: #b3341f;
+  --warn: #8f5206;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1e2026;
+    --raised: #282b33;
+    --ink: #e8eaef;
+    --muted: #a4abb8;
+    --line: #3a3e49;
+    --accent: #9db0ff;
+    --on-accent: #14182a;
+    --tint: #2b335a;
+    --good: #6fcf8f;
+    --bad: #ff9a85;
+    --warn: #f0b45c;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 13px/1.5 system-ui, -apple-system, 'Segoe UI', sans-serif;
+}
+
+h2,
+h3,
+h4,
+p,
+ul,
+ol,
+dl,
+dd,
+figure {
+  margin: 0;
+  padding: 0;
+}
+
+h2,
+h3 {
+  font-size: 14px;
+  line-height: 1.3;
+}
+
+ul,
+ol {
+  list-style: none;
+}
+
+button,
+select,
+input,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  background: var(--raised);
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+button.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+button.primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 88%, var(--ink));
+}
+
+a {
+  color: var(--accent);
+}
+
+button.link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  text-align: start;
+}
+
+button.link:hover:not(:disabled) {
+  background: none;
+  text-decoration: underline;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+code,
+pre {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+
+pre {
+  max-height: 220px;
+  margin: 4px 0;
+  padding: 6px 8px;
+  overflow: auto;
+  border-radius: 6px;
+  background: var(--raised);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.quiet {
+  color: var(--muted);
+}
+
+.problem {
+  color: var(--bad);
+}
+
+.row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.field {
+  flex: 1 1 100%;
+  width: 100%;
+  padding: 5px 8px;
+  resize: vertical;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: inherit;
+  font: inherit;
+}
+
+.field::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+.warning {
+  padding-inline-start: 8px;
+  border-inline-start: 3px solid var(--warn);
+  overflow-wrap: anywhere;
+}
+
+fieldset {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+legend {
+  margin-bottom: 3px;
+  padding: 0;
+  font-weight: 600;
+}
+
+.option {
+  display: flex;
+  gap: 7px;
+  align-items: baseline;
+  cursor: pointer;
+}
+
+.option input {
+  flex: none;
+  accent-color: var(--accent);
+}
+
+/* What KiCad draws sheets and symbols on, and boards and footprints, in light and dark. */
+.paper {
+  background: #fff;
+}
+
+.copper {
+  background: #001023;
+}

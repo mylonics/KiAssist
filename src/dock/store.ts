@@ -1,22 +1,8 @@
-/** Everything the dock shows: the chat, the running reply, and KiCad. */
-import { backend, onEvent, place, watchKiCad } from '../shared/backend';
-import { clickedName, knownNames, NO_NAMES, type KnownNames } from '../shared/names';
-import { applyEvent } from '../shared/runs';
-import type {
-  ApprovalDecision, BackendEvent, DesignReview, KiCadDocument, KiCadSelection, PictureComment, ProviderInfo, RunAnswer,
-  RunState, SessionInfo, SessionMessage,
-} from '../types/backend';
-import { Observable, useObservable } from './observable';
-
-/** A message that is written but not sent. */
-export interface Draft {
-  text: string;
-  images: string[];
-  /** The earlier message that this one takes the place of. */
-  replaces?: string;
-}
-
-export const EMPTY: Draft = { text: '', images: [] };
+/** Everything the dock shows: the chat, the check of the design, and KiCad. */
+import { backend, place, startView, watchKiCad } from '../shared/backend';
+import { ChatWork } from '../shared/chatWork';
+import type { BackendEvent, DesignReview, DockView, KiCadDocument, ProviderInfo } from '../types/backend';
+import { useObservable } from './observable';
 
 function folderOf(path: string): string {
   const clean = path.replace(/\\/g, '/').replace(/\/+$/, '');
@@ -28,46 +14,19 @@ export function nameOf(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop()?.replace(/\.kicad_(pro|sch|pcb)$/, '') ?? path;
 }
 
-class DockStore extends Observable {
-  /** False until the backend was reached, and again when it is gone. */
-  connected = false;
-  history: SessionMessage[] = [];
-  run: RunState | null = null;
-  /** When the current activity began. */
-  activitySince = 0;
-  project: string | null = null;
-  editsAllowed = false;
+class DockStore extends ChatWork {
   documents: KiCadDocument[] = [];
-  selection: KiCadSelection | null = null;
-  /** The user does not want to send the current selection along. */
-  selectionDropped = false;
   provider: ProviderInfo | null = null;
   model = '';
-  problem = '';
-  /** What the message box holds. */
-  draft: Draft = EMPTY;
-  /** Messages to send one by one once the reply is finished. */
-  queue: Draft[] = [];
-  view: 'chat' | 'parts' | 'check' | 'chats' = 'chat';
-  sessions: SessionInfo[] = [];
-  sessionId: string | null = null;
+  view: DockView | 'chats' = startView || 'chat';
   /** The last check of the design. */
   check: DesignReview | null = null;
   /** The design changed after the check. */
   checkOutdated = false;
-  names: KnownNames = NO_NAMES;
-
-  /** What was added to the running reply from this window, by id. */
-  private corrections = new Map<string, Draft>();
-  private loads = 0;
 
   start() {
     watchKiCad();
-    onEvent(event => { this.handle(event); this.changed(); });
-  }
-
-  get busy(): boolean {
-    return Boolean(this.run && !this.run.done);
+    super.start();
   }
 
   /** What to call the project. */
@@ -78,6 +37,11 @@ class DockStore extends Observable {
     return open?.project_name || nameOf(this.project);
   }
 
+  /** KiCad's PCB Editor is open, or the user is on the page about the board already. */
+  get hasBoardPage(): boolean {
+    return this.view === 'board' || (place !== 'panel' && this.documents.some(document => document.kind === 'board'));
+  }
+
   /** A design that is open in KiCad but belongs to another project. */
   get otherProject(): KiCadDocument | null {
     const current = this.project ? folderOf(this.project) : '';
@@ -85,93 +49,34 @@ class DockStore extends Observable {
     return this.documents[0] ?? null;
   }
 
-  private handle(event: BackendEvent) {
+  protected handle(event: BackendEvent) {
+    super.handle(event);
     switch (event.type) {
-      case 'disconnected':
-        this.connected = false;
-        break;
       case 'state':
-        this.connected = true;
-        this.project = event.project_path;
-        this.sessionId = event.session_id;
-        this.editsAllowed = event.edits_allowed;
         this.check = event.review;
-        this.setRun(event.run?.done ? null : event.run);
-        void this.loadNames();
-        void this.loadHistory();
         void this.loadModel();
-        break;
-      case 'project':
-        this.project = event.path;
-        this.queue = [];
-        this.names = NO_NAMES;
-        void this.loadNames();
-        this.setRun(null);
-        void this.loadHistory();
         break;
       case 'providers':
+      case 'run_started':
         void this.loadModel();
         break;
-      case 'session':
-        this.sessionId = event.session_id;
-        this.queue = [];
-        this.setRun(null);
-        void this.loadHistory();
-        break;
-      case 'edits_allowed':
-        this.editsAllowed = event.allowed;
-        break;
       case 'kicad':
-        if (JSON.stringify(event.selection) !== JSON.stringify(this.selection)) this.selectionDropped = false;
         this.documents = event.documents;
-        this.selection = event.selection;
         // The first design that is open is most likely the one to work on.
         if (!this.project && !this.busy && this.documents.length) void this.useProject(this.documents[0]);
         break;
-      case 'run_started':
-        this.setRun(event.run);
-        if (event.run.replaces) void this.loadHistory();
-        void this.loadModel();
-        break;
-      case 'run_finished':
-        this.setRun(event.run);
-        this.keepCorrections(event.run);
-        void this.loadHistory(event.run);
-        void this.loadNames();
-        void this.lookAtCheck();
-        if (event.run.cancelled || event.run.error) this.queue = [];
-        else void this.sendNext();
+      case 'dock_view': // the button in the PCB Editor was pressed again
+        if (place === 'window') this.show(event.view);
         break;
       case 'review':
         this.check = event.review;
         this.checkOutdated = false;
         break;
+      case 'run_finished':
       case 'draft':
         void this.lookAtCheck();
         break;
-      default:
-        if (!this.run) return;
-        if (event.type === 'activity') this.activitySince = Date.now();
-        applyEvent(this.run, event);
-        this.run = { ...this.run, parts: [...this.run.parts], tool_history: [...this.run.tool_history] };
     }
-  }
-
-  private setRun(run: RunState | null) {
-    this.run = run;
-    this.activitySince = run ? Date.now() - run.activity_ms : 0;
-  }
-
-  /** Read the chat again; *finished* is part of it from then on. */
-  private async loadHistory(finished?: RunState) {
-    const load = ++this.loads;
-    const result = await backend.get_active_session().catch(() => null);
-    if (load !== this.loads || !result?.success) return;
-    this.history = result.messages ?? [];
-    this.sessionId = result.session_id ?? null;
-    this.editsAllowed = result.edits_allowed ?? false;
-    if (finished && this.run?.stream_id === finished.stream_id) this.setRun(null);
-    this.changed();
   }
 
   /** Look again if Claude Code or Codex can be used.  The event `providers` tells what changed. */
@@ -187,135 +92,12 @@ class DockStore extends Observable {
     this.changed();
   }
 
-  /** Show why an action failed.  Returns true when it worked. */
-  private async attempt(action: Promise<{ success: boolean; error?: string }>): Promise<boolean> {
-    let error = '';
-    try {
-      const result = await action;
-      if (!result.success) error = result.error ?? 'It did not work.';
-    } catch (reason) {
-      error = reason instanceof Error ? reason.message : String(reason);
-    }
-    this.problem = error;
-    this.changed();
-    return !error;
-  }
-
-  clearProblem() {
-    this.problem = '';
-    this.changed();
-  }
-
-  /** Read which parts and nets there are, to make them clickable. */
-  private async loadNames() {
-    const found = await backend.get_design_names().catch(() => null);
-    if (!found?.success) return;
-    this.names = knownNames(found);
-    this.changed();
-  }
-
   private async lookAtCheck() {
     if (!this.check?.finished) return;
     const result = await backend.get_review().catch(() => null);
     if (!result?.success) return;
     this.checkOutdated = result.outdated;
     this.changed();
-  }
-
-  setDraft(draft: Draft) {
-    this.draft = draft;
-    this.changed();
-  }
-
-  /** What the assistant did not get any more goes back into the message box. */
-  private keepCorrections(run: RunState) {
-    const left = run.corrections.map(correction => this.corrections.get(correction.id)).filter(draft => draft !== undefined);
-    this.corrections.clear();
-    if (!left.length) return;
-    const all = [...left, this.draft];
-    this.draft = {
-      ...this.draft, text: all.map(draft => draft.text).filter(Boolean).join('\n\n'), images: all.flatMap(draft => draft.images),
-    };
-  }
-
-  /** Send what the message box holds.  While a reply runs, the assistant gets it with its next step. */
-  async send(): Promise<boolean> {
-    const { draft } = this;
-    const selection = this.selectionDropped ? null : this.selection;
-    this.setDraft(EMPTY);
-    let sent = false;
-    if (this.busy && !draft.replaces) {
-      const result = await backend.correct_stream(draft.text, selection, draft.images).catch(() => null);
-      if (result?.success) {
-        this.corrections.set(result.correction_id ?? '', draft);
-        return true;
-      }
-      if (result && result.code !== 'finished') sent = await this.attempt(Promise.resolve(result));
-      else sent = await this.begin(draft, selection);
-    } else {
-      sent = await this.begin(draft, selection);
-    }
-    if (!sent && this.draft === EMPTY) this.setDraft(draft);
-    return sent;
-  }
-
-  private begin(draft: Draft, selection: KiCadSelection | null) {
-    return this.attempt(backend.start_stream_message(draft.text, null, false, draft.replaces ?? null, selection, draft.images));
-  }
-
-  /** Keep the message until the reply is finished. */
-  sendLater() {
-    this.queue = [...this.queue, this.draft];
-    this.setDraft(EMPTY);
-  }
-
-  dropQueued(draft: Draft) {
-    this.queue = this.queue.filter(entry => entry !== draft);
-    this.changed();
-  }
-
-  private async sendNext() {
-    const [next, ...rest] = this.queue;
-    if (!next || place === 'review') return;
-    this.queue = rest;
-    if (!await this.begin(next, null)) {
-      this.queue = [next, ...rest];
-      this.changed();
-    }
-  }
-
-  withdraw(correctionId: string) {
-    return this.attempt(backend.withdraw_correction(correctionId).then(result => ({
-      ...result, error: 'The assistant has this message already.',
-    })));
-  }
-
-  /** Ask for something from another view, in the chat. */
-  async ask(text: string): Promise<boolean> {
-    this.show('chat');
-    if (this.busy) return this.attempt(backend.correct_stream(text, null, []));
-    return this.begin({ text, images: [] }, null);
-  }
-
-  /** Write an earlier message again; what came after it is replaced. */
-  edit(message: SessionMessage) {
-    this.setDraft({ text: message.content, images: message.images ?? [], replaces: message.id });
-  }
-
-  stop() {
-    return this.attempt(backend.cancel_stream(this.run?.stream_id));
-  }
-
-  answer(decision: ApprovalDecision, reason = '', comments: PictureComment[] = []) {
-    const { run } = this;
-    if (!run?.approval) return Promise.resolve(false);
-    return this.attempt(backend.respond_to_approval(run.stream_id, run.approval.id, decision, reason, comments));
-  }
-
-  answerQuestion(answer: RunAnswer) {
-    const { run } = this;
-    if (!run?.question) return Promise.resolve(false);
-    return this.attempt(backend.answer_question(run.stream_id, run.question.id, answer));
   }
 
   show(view: DockStore['view']) {
@@ -325,14 +107,20 @@ class DockStore extends Observable {
     this.changed();
   }
 
-  private async loadSessions() {
-    const result = await backend.get_sessions().catch(() => null);
-    this.sessions = result?.sessions ?? [];
-    this.changed();
+  ask(text: string) {
+    this.show('chat');
+    return super.ask(text);
   }
 
   async openChat(sessionId: string) {
-    if (await this.attempt(backend.resume_session(sessionId))) this.show('chat');
+    const opened = await super.openChat(sessionId);
+    if (opened) this.show('chat');
+    return opened;
+  }
+
+  newChat() {
+    this.show('chat');
+    return super.newChat();
   }
 
   startCheck(withModel: boolean) {
@@ -351,50 +139,18 @@ class DockStore extends Observable {
     return this.attempt(backend.restore_finding(findingId));
   }
 
-  showInKiCad(references: string[], nets: string[] = [], ids: string[] = [], board: boolean | null = null) {
-    return this.attempt(backend.show_in_kicad(references, nets, ids, board));
-  }
-
-  /** Follow clicks on parts and nets that are named in a text. */
-  followName = (event: { target: EventTarget | null }) => {
-    const name = clickedName(event.target);
-    if (name) void this.showInKiCad(name.references, name.nets);
-  };
-
   skip(draftId: string, skip: number[]) {
     const { run } = this;
     if (!run?.approval) return Promise.resolve(false);
     return this.attempt(backend.skip_changes(run.stream_id, run.approval.id, draftId, skip));
   }
 
-  allowEdits(allowed: boolean) {
-    return this.attempt(backend.set_edits_allowed(allowed));
-  }
-
   useProject(document: KiCadDocument) {
     return this.attempt(backend.set_project_path(document.project_dir));
   }
 
-  newChat() {
-    this.show('chat');
-    return this.attempt(backend.new_chat_session());
-  }
-
-  undo(draftId: string) {
-    return this.attempt(backend.undo_draft(draftId));
-  }
-
-  review() {
-    return this.attempt(backend.open_review());
-  }
-
   openMainWindow() {
     return this.attempt(backend.open_main_window());
-  }
-
-  dropSelection() {
-    this.selectionDropped = true;
-    this.changed();
   }
 }
 

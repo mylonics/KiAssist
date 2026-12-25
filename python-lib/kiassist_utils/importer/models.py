@@ -13,7 +13,6 @@ class ImportMethod(str, Enum):
 
     LCSC = "lcsc"
     ZIP = "zip"
-    KICAD_LIB = "kicad_lib"
 
 
 @dataclass
@@ -89,9 +88,6 @@ class ImportedComponent:
     # Raw S-expression strings (before writing)
     symbol_sexpr: str = ""
     footprint_sexpr: str = ""
-
-    # Raw STEP 3D model binary data (base64-encoded for transport)
-    step_data: Optional[bytes] = None
 
     # Source method
     import_method: ImportMethod = ImportMethod.ZIP

@@ -1,11 +1,10 @@
 /** Changes to the design: waiting for an answer, or already in it. */
 import { useEffect, useState } from 'react';
 import { backend, onEvent } from '../shared/backend';
-import type { ApprovalChange, DraftIssue, DraftPicture, DraftSummary, RunState } from '../types/backend';
+import { checkResult, headline, isIssue } from '../shared/drafts';
+import type { ApprovalChange, DraftPicture, DraftSummary, RunState } from '../types/backend';
 import { ChangePicture } from './Picture';
 import { useDock } from './store';
-
-const isIssue = (entry: DraftIssue | string): entry is DraftIssue => typeof entry !== 'string';
 
 /** The pictures of a draft; `null` while they load. */
 export function usePictures(draftId: string, load: 'get_draft' | 'get_draft_before' = 'get_draft', wanted = true): DraftPicture[] | null {
@@ -20,15 +19,6 @@ export function usePictures(draftId: string, load: 'get_draft' | 'get_draft_befo
     return () => { current = false; };
   }, [draftId, load, wanted]);
   return found?.id === draftId ? found.pictures : null;
-}
-
-/** ERC or DRC in one line. */
-export function checkResult(draft: DraftSummary): string {
-  const known = draft.issue_count - draft.new_issues.filter(isIssue).length;
-  if (draft.new_issues.length) return `${draft.check} finds something new`;
-  return `${draft.check} finds nothing new`
-    + (known > 0 ? ` (${known} known)` : '')
-    + (draft.fixed_issues.length ? `, ${draft.fixed_issues.length} fixed` : '');
 }
 
 function DraftLines({ title, lines, open }: { title: string; lines?: string[]; open?: boolean }) {
@@ -72,7 +62,8 @@ export function DraftDetails({ draft }: { draft: DraftSummary }) {
   );
 }
 
-function DraftBody({ draft }: { draft: DraftSummary }) {
+/** A draft: how it looks, what it changes, and what the checks find. */
+export function DraftBody({ draft }: { draft: DraftSummary }) {
   const pictures = usePictures(draft.draft_id);
   return (
     <>
@@ -182,13 +173,12 @@ export function Placed({ draftId }: { draftId: string }) {
     await dock.undo(draftId);
     setBusy(false);
   };
-  const [first, ...more] = draft.changes;
   return (
     <section className="card placed">
       <div className="row">
         <span className={undone ? 'dot off' : 'dot'} aria-hidden="true" />
         <button type="button" className="title" aria-expanded={open} onClick={() => setOpen(!open)}>
-          {undone ? 'Taken back: ' : 'In the design: '}{first}{more.length > 0 && ` and ${more.length} more`}
+          {headline(draft)}
         </button>
         {!undone && <button type="button" disabled={busy} onClick={undo}>Undo</button>}
       </div>

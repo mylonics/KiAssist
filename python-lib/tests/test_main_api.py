@@ -529,6 +529,12 @@ class TestLocalProvider:
         ids = [p["id"] for p in result["providers"]]
         assert "local" in ids
 
+    def test_a_model_of_the_local_server_is_listed_after_a_restart(self, api):
+        """Nobody has asked the server then which models it has."""
+        api.current_provider_name, api.current_model = "local", "my-model"
+        (local,) = [one for one in api.get_providers()["providers"] if one["id"] == "local"]
+        assert local["models"][-1]["id"] == "my-model"
+
     def test_local_provider_has_key_always_true(self, api):
         result = api.get_providers()
         local = next(p for p in result["providers"] if p["id"] == "local")
@@ -1035,20 +1041,17 @@ class TestToolDispatch:
 
 
 @pytest.mark.parametrize("chosen", ["", "board.kicad_pro"])
-def test_project_libraries_are_found_by_folder_and_by_file(api, tmp_path, monkeypatch, chosen):
+def test_project_libraries_are_found_by_folder_and_by_file(api, tmp_path, chosen):
     """KiCad reports a project's folder, the list of recent projects its file."""
-    from kiassist_utils.importer import kicad_lib_importer
-
     project = tmp_path / "board"
     project.mkdir()
     (project / "board.kicad_pro").write_text("{}")
     assert api.set_project_path(str(project / chosen))["success"]
-    seen = {}
-    monkeypatch.setattr(
-        kicad_lib_importer, "add_variant", lambda **arguments: seen.update(arguments) or {"success": True},
+    (project / "own.kicad_sym").write_text("(kicad_symbol_lib)")
+    (project / "sym-lib-table").write_text(
+        '(sym_lib_table (lib (name "own")(type "KiCad")(uri "${KIPRJMOD}/own.kicad_sym")(options "")(descr "")))'
     )
-    api.importer_add_variant("Device", "R", "R_new", {}, "")
-    assert seen["project_dir"] == str(project)
+    assert "own" in [one["id"] for one in api.get_part_targets()["libraries"]]
     assert api._library_index._project_dir == str(project)
 
 
@@ -1159,6 +1162,39 @@ class TestReviewAndShow:
         opened.cancel_design_job()
         thread.join(5)
         assert not answers[0]["success"] and answers[0]["cancelled"]
+
+    def test_the_next_job_waits_for_one_that_was_stopped(self, opened, monkeypatch):
+        """A new search must not be refused because the last one still waits for an answer."""
+        import threading
+
+        from kiassist_utils.cancellation import is_cancelled
+
+        started, answered, order = threading.Event(), threading.Event(), []
+
+        def slow(path):
+            order.append("first")
+            started.set()
+            assert answered.wait(5) and is_cancelled()
+            return []
+
+        monkeypatch.setattr("kiassist_utils.design_api.list_versions", slow)
+        monkeypatch.setattr("kiassist_utils.design_api.search_parts", lambda *_, **__: order.append("not wanted"))
+        monkeypatch.setattr("kiassist_utils.design_api.check_for_order", lambda *_, **__: order.append("last") or 1 / 0)
+        jobs = [threading.Thread(target=opened.list_design_versions), threading.Thread(target=lambda: opened.find_parts("X1"))]
+        jobs[0].start()
+        assert started.wait(5)
+        opened.cancel_design_job()
+        jobs[1].start()
+        while len(opened._jobs) < 2:
+            time.sleep(0.01)
+        assert "still working" in opened.list_design_versions()["error"]
+        opened.cancel_design_job()  # the waiting one, too
+        answered.set()
+        for job in jobs:
+            job.join(5)
+        with pytest.raises(ZeroDivisionError):
+            opened.check_order()
+        assert order == ["first", "last"] and not opened._jobs
 
     def test_parts_are_found_with_and_without_a_project(self, api, tmp_path, monkeypatch):
         from kiassist_utils.kicad.part_search import PartSearch

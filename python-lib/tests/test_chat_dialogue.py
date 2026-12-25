@@ -234,6 +234,7 @@ class TestPlans:
         self._agree(api, stream)
         done = _wait_done(api, stream)
         assert [step["state"] for step in done["plan"]["steps"]] == ["done", "done"]
+        assert [step["result"] for step in done["tool_history"][1:]] == ["Step 1 done", "Step 2 done"]
         assert len(model.seen) == 3  # nothing is open, so no reminder
 
     def test_open_steps_are_brought_up_once(self, api, monkeypatch, ran):  # noqa: F811

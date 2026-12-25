@@ -80,7 +80,7 @@ _HF_BASE_URL = "https://huggingface.co"
 # Preferred port for llama-server (a free port is used if it is taken)
 _DEFAULT_SERVER_PORT = 8741
 
-# Default context size.  The full MCP tool list alone is ~13K tokens, so
+# Default context size.  KiCad's tools alone take ~6K tokens, so
 # anything much smaller leaves no room for the conversation.
 _DEFAULT_N_CTX = 32_768
 
@@ -592,7 +592,7 @@ class LocalModelManager:
                 "code": "engine_missing",
                 "error": (
                     "The llama.cpp inference engine (llama-server) is not installed. "
-                    "Install it from Settings → Local models."
+                    "Install it in Settings, under Assistant."
                 ),
             }
 

@@ -9,11 +9,10 @@ import json
 import logging
 import os
 import re
-import shutil
 import sys
-import tempfile
 import threading
 import time
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
@@ -23,13 +22,16 @@ from .api_key import ApiKeyStore
 from .ai.agent_cli import AgentStatus, JsonProcess
 from .ai.agents import AGENTS, AgentStatuses, describe_agent
 from .ai.base import EFFORT_LEVELS, AIImage, AIMessage, AIProvider, AIToolCall, AIToolResult, WebAnswer
+from .board_api import BoardCalls
 from .call_guard import CallGuard
 from .cancellation import Cancelled
 from .chat_tools import (
     ASK_USER_NAME, PROPOSE_PLAN_NAME, UPDATE_PLAN_NAME, ChatToolError, describe_answers, describe_plan_answer,
     make_plan, make_question, open_steps, update_plan,
 )
+from .library_api import LibraryCalls
 from .local_llm import LocalModelManager
+from .kicad.board_button import SHOW_DOCK
 from .kicad.design import fingerprint
 from .kicad import router_install, selection as kicad_selection, setup as kicad_setup
 from .kicad.drafts import drafts
@@ -75,8 +77,7 @@ from .tool_policy import Access, CallReview, outside_read, path_problem, review
 from .tool_runner import ToolRunner, run_round
 
 if TYPE_CHECKING:
-    from .importer.models import ImportedComponent, ImportResult
-    from .importer.part_library import Target
+    pass
 
 logger = logging.getLogger(__name__)
 
@@ -381,7 +382,7 @@ async def _iterate_with_cancel(agen: Any, cancel: threading.Event, poll: float =
             await it.aclose()
 
 
-class KiAssistAPI(PartCalls):
+class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
     """The backend.  Windows call its public methods through :mod:`.server`."""
 
     #: Set by :func:`main`.  Without it there is no dock.
@@ -459,6 +460,7 @@ class KiAssistAPI(PartCalls):
         self._tool_runner = ToolRunner()
         self._start_design_calls()
         self._start_part_calls()
+        self._start_library_calls()
         # Chat sessions in which the user allowed edits without asking.
         self._edits_allowed: set[str] = set()
         #: What the user let the assistant read: files outside the project, datasheets from unknown sites.
@@ -466,8 +468,6 @@ class KiAssistAPI(PartCalls):
         # The designs as the model of each chat last saw them, by path.
         self._seen_designs: Dict[str, Dict[str, str]] = {}
         self._sent_chats = SentChats()
-        # Part import progress (polled by frontend)
-        self._import_progress = ""
         # Persistent event loop for async streaming (avoids closing the loop
         # between calls which would destroy the genai client's async session)
         self._async_loop = asyncio.new_event_loop()
@@ -801,55 +801,6 @@ class KiAssistAPI(PartCalls):
             pass
         # Otherwise leave the constructor defaults (gemma4 + onboarding).
 
-    # ------------------------------------------------------------------
-    # Symbol field defaults
-    # ------------------------------------------------------------------
-
-    _CFG_SYMBOL_FIELD_DEFAULTS = ConfigKeys.SYMBOL_FIELD_DEFAULTS
-
-    # The factory defaults if nothing is saved yet.
-    _BUILTIN_FIELD_DEFAULTS: List[Dict[str, str]] = [
-        {"key": "Reference", "enabled": "true"},
-        {"key": "Value",     "enabled": "true"},
-        {"key": "Footprint", "enabled": "true"},
-        {"key": "Datasheet", "enabled": "true"},
-        {"key": "Description", "enabled": "true"},
-        {"key": "MF",        "enabled": "true"},
-        {"key": "MPN",       "enabled": "true"},
-        {"key": "DKPN",      "enabled": "true"},
-        {"key": "LCSC",      "enabled": "true"},
-    ]
-
-    def get_symbol_field_defaults(self) -> Dict[str, Any]:
-        """Return the user's configured default symbol fields.
-
-        Each entry is ``{"key": "<field name>", "enabled": "true"|"false"}``.
-        """
-        config = self._get_config()
-        fields = config.get(self._CFG_SYMBOL_FIELD_DEFAULTS)
-        if not fields or not isinstance(fields, list):
-            fields = self._BUILTIN_FIELD_DEFAULTS
-        return {"success": True, "fields": fields}
-
-    def set_symbol_field_defaults(self, fields: list) -> Dict[str, Any]:
-        """Persist the user's configured default symbol fields.
-
-        *fields* is a list of ``{"key": str, "enabled": str}`` dicts.
-        """
-        try:
-            # Validate input
-            cleaned: List[Dict[str, str]] = []
-            for entry in fields:
-                key = str(entry.get("key", "")).strip()
-                enabled = str(entry.get("enabled", "true")).lower()
-                if key:
-                    cleaned.append({"key": key, "enabled": enabled})
-            self._save_config_field(self._CFG_SYMBOL_FIELD_DEFAULTS, cleaned)
-            return {"success": True}
-        except Exception as exc:
-            logger.warning("Failed to save symbol field defaults: %s", exc)
-            return {"success": False, "error": str(exc)}
-
     def _auto_start_last_server(self) -> None:
         """Auto-start the last-used Gemma server model in a background thread.
 
@@ -985,7 +936,7 @@ class KiAssistAPI(PartCalls):
             entry["models"] += [
                 m for m in self._fetched_models.get(info["id"], []) if m["id"] not in known
             ]
-            if info["id"] in _LISTED_LATER:
+            if info["id"] == "local" or info["id"] in _LISTED_LATER:
                 entry["models"] = self._with_chosen(info["id"], entry["models"])
             # Surface a single-source-of-truth readiness flag so the UI
             # can stop juggling has_key / gemmaReady / serverStatus.
@@ -2395,7 +2346,7 @@ class KiAssistAPI(PartCalls):
                         raise RuntimeError(
                             f"The system prompt needs ~{overhead_sys:,} tokens but the model's "
                             f"context window is only {window:,} tokens. Increase the context "
-                            "size in Settings \u2192 Local models, or use a larger model."
+                            "size in Settings, under Assistant, or use a larger model."
                         )
                     if use_tools and overhead_sys + overhead_tools > int(window * 0.6):
                         needed = overhead_sys + overhead_tools
@@ -2710,7 +2661,7 @@ class KiAssistAPI(PartCalls):
             if not is_error and tc.name == "kicad_place":
                 run.placed.append(str(tc.arguments.get("draft_id", "")))
             run.finish_tool(
-                step, content, tool_texts.outcome(tc.name, content, is_error), is_error,
+                step, content, tool_texts.outcome(tc.name, content, is_error, tc.arguments), is_error,
                 int((time.monotonic() - started) * 1000),
             )
             return AIToolResult(tool_call_id=tc.id, content=content, is_error=is_error, tool_names=loaded, images=images)
@@ -3112,7 +3063,7 @@ class KiAssistAPI(PartCalls):
         except Exception:
             tail = ""
         hint = (
-            "\n\nTry a larger context size in Settings \u2192 Local models, or turn "
+            "\n\nTry a larger context size in Settings, under Assistant, or turn "
             "off tools for local models."
         )
         if "exceed" in tail and "context" in tail:
@@ -4476,1691 +4427,13 @@ class KiAssistAPI(PartCalls):
         }
 
     # ------------------------------------------------------------------
-    # Symbol / Footprint Importer
+    # Libraries
     # ------------------------------------------------------------------
-
-    def importer_lcsc_available(self) -> Dict[str, Any]:
-        """Return whether the easyeda2kicad package is installed."""
-        from .importer import lcsc_available
-        return {"available": lcsc_available()}
-
-    def importer_get_sym_libraries(self) -> Dict[str, Any]:
-        """List all available symbol library nicknames."""
-        try:
-            libs = self._library_index.list_symbol_libraries()
-            return {"success": True, "libraries": libs}
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "libraries": []}
-
-    def importer_get_fp_libraries(self) -> Dict[str, Any]:
-        """List all available footprint library nicknames."""
-        try:
-            libs = self._library_index.list_footprint_libraries()
-            return {"success": True, "libraries": libs}
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "libraries": []}
-
-    def importer_import_lcsc(
-        self,
-        lcsc_id: str,
-        target_sym_lib: str = "",
-        target_fp_lib_dir: str = "",
-        models_dir: str = "",
-        overwrite: bool = False,
-    ) -> Dict[str, Any]:
-        """Import a component from LCSC via EasyEDA.
-
-        Args:
-            lcsc_id: LCSC part number (e.g. ``"C14663"``).
-            target_sym_lib: Path to the destination ``.kicad_sym`` file.
-            target_fp_lib_dir: Path to the destination ``.pretty`` directory.
-            models_dir: Directory for 3-D model files.
-            overwrite: Replace existing entries if True.
-
-        Returns:
-            Dict with ``success``, ``component`` summary, ``warnings``, and
-            ``error`` keys.
-        """
-        try:
-            from .importer import import_lcsc
-            with tempfile.TemporaryDirectory(prefix="kiassist_lcsc_") as tmp_dir:
-                result = import_lcsc(lcsc_id, output_dir=tmp_dir)
-                if not result.success:
-                    return {"success": False, "error": result.error, "warnings": result.warnings}
-
-                if target_sym_lib or target_fp_lib_dir:
-                    result = self._commit_import(result.component, target_sym_lib, target_fp_lib_dir, models_dir, overwrite)
-                    return self._import_result_to_dict(result)
-                else:
-                    # Preview-only: the temp dir will be deleted when the context
-                    # manager exits, so path fields would become stale.  Clear them
-                    # and return only the S-expression data and field metadata.
-                    result_dict = self._import_result_to_dict(result)
-                    if result_dict.get("success") and "component" in result_dict:
-                        result_dict["component"]["symbol_path"] = ""
-                        result_dict["component"]["footprint_path"] = ""
-                        result_dict["component"]["model_paths"] = []
-                    return result_dict
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "warnings": []}
-
-    def importer_import_by_part(
-        self,
-        mpn: str = "",
-        spn: str = "",
-        lcsc: str = "",
-    ) -> Dict[str, Any]:
-        """Import a component by MPN, Supplier PN, or LCSC number.
-
-        Queries Octopart for cross-reference data (DigiKey PN, LCSC,
-        Mouser, datasheet, manufacturer, description) then imports
-        symbol/footprint/3D via EasyEDA if an LCSC number is available.
-
-        Args:
-            mpn: Manufacturer Part Number.
-            spn: Supplier Part Number (e.g. Digi-Key, Mouser).
-            lcsc: LCSC / EasyEDA part number.
-
-        Returns:
-            Dict with ``success``, ``component`` summary, ``warnings``,
-            and ``error`` keys.
-        """
-        try:
-            from .importer.part_lookup import import_by_part
-
-            def _push_progress(msg: str) -> None:
-                self._import_progress = msg
-
-            with tempfile.TemporaryDirectory(prefix="kiassist_part_") as tmp_dir:
-                result = import_by_part(
-                    mpn=mpn, spn=spn, lcsc=lcsc, output_dir=tmp_dir,
-                    on_progress=_push_progress,
-                )
-                if not result.success:
-                    return {
-                        "success": False,
-                        "error": result.error,
-                        "warnings": result.warnings,
-                        "cad_sources": [
-                            {
-                                "partner": s.partner,
-                                "has_symbol": s.has_symbol,
-                                "has_footprint": s.has_footprint,
-                                "has_3d_model": s.has_3d_model,
-                                "preview_symbol": s.preview_symbol,
-                                "preview_footprint": s.preview_footprint,
-                                "preview_3d": s.preview_3d,
-                                "download_url": s.download_url,
-                            }
-                            for s in (result.cad_sources or [])
-                        ],
-                        "octopart_url": result.octopart_url or "",
-                    }
-
-                # Preview-only — temp dir will be deleted, clear paths.
-                result_dict = self._import_result_to_dict(result)
-                if result_dict.get("success") and "component" in result_dict:
-                    result_dict["component"]["symbol_path"] = ""
-                    result_dict["component"]["footprint_path"] = ""
-                    result_dict["component"]["model_paths"] = []
-                logger.info(
-                    "[DEBUG] importer_import_by_part result keys=%s cad_sources=%s octopart_url=%s",
-                    list(result_dict.keys()),
-                    result_dict.get("cad_sources", "NOT_PRESENT"),
-                    result_dict.get("octopart_url", "NOT_PRESENT"),
-                )
-                return result_dict
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "warnings": []}
-        finally:
-            self._import_progress = ""
-
-    def importer_import_progress(self) -> Dict[str, Any]:
-        """Return the current part-import progress message (polled by frontend)."""
-        return {"status": self._import_progress}
-
-    def importer_import_zip(
-        self,
-        zip_path: str,
-        target_sym_lib: str = "",
-        target_fp_lib_dir: str = "",
-        models_dir: str = "",
-        overwrite: bool = False,
-    ) -> Dict[str, Any]:
-        """Import a component from a SnapEDA / Ultra Librarian ZIP file.
-
-        Args:
-            zip_path: Absolute path to the ``.zip`` file.
-            target_sym_lib: Destination ``.kicad_sym`` file.
-            target_fp_lib_dir: Destination ``.pretty`` directory.
-            models_dir: Directory for 3-D model files.
-            overwrite: Replace existing entries if True.
-
-        Returns:
-            Dict with ``success``, ``component`` summary, ``warnings``, ``error``.
-        """
-        try:
-            from .importer import import_zip
-            with tempfile.TemporaryDirectory(prefix="kiassist_zip_") as tmp_dir:
-                result = import_zip(zip_path, output_dir=tmp_dir)
-                if not result.success:
-                    return {"success": False, "error": result.error, "warnings": result.warnings}
-
-                if target_sym_lib or target_fp_lib_dir:
-                    result = self._commit_import(result.component, target_sym_lib, target_fp_lib_dir, models_dir, overwrite)
-
-            return self._import_result_to_dict(result)
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "warnings": []}
-
-    def importer_search_symbols(
-        self,
-        query: str,
-        library_name: str = "",
-    ) -> Dict[str, Any]:
-        """Search existing KiCad symbol libraries.
-
-        Uses the pre-built library index for near-instant results.
-
-        Args:
-            query: Case-insensitive substring to match.
-            library_name: Restrict search to this library nickname, or ``""``
-                for all libraries.
-
-        Returns:
-            Dict with ``success`` and ``results`` list.
-        """
-        try:
-            results = self._library_index.search_symbols(
-                query,
-                library_name=library_name or None,
-            )
-            return {"success": True, "results": results}
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "results": []}
-
-    def importer_search_footprints(
-        self,
-        query: str,
-        library_name: str = "",
-    ) -> Dict[str, Any]:
-        """Search existing KiCad footprint libraries.
-
-        Uses the pre-built library index for near-instant results.
-
-        Args:
-            query: Case-insensitive substring.
-            library_name: Library nickname, or ``""`` for all.
-
-        Returns:
-            Dict with ``success`` and ``results`` list.
-        """
-        try:
-            results = self._library_index.search_footprints(
-                query,
-                library_name=library_name or None,
-            )
-            return {"success": True, "results": results}
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "results": []}
-
-    def importer_reload_libraries(self) -> Dict[str, Any]:
-        """Trigger a background rescan of KiCad libraries.
-
-        The existing index (from cache or previous build) remains usable
-        while the scan runs.  Poll ``importer_library_index_status()``
-        to know when the new data is ready.
-
-        Returns:
-            Dict with ``success`` and index ``status``.
-        """
-        try:
-            self._library_index.rebuild_async()
-            return {"success": True, "status": self._library_index.status()}
-        except Exception as exc:
-            return {"success": False, "error": str(exc)}
-
-    def importer_library_index_status(self) -> Dict[str, Any]:
-        """Return the current state of the library index.
-
-        Returns:
-            Dict with ``ready``, ``building``, ``symbol_count``,
-            ``footprint_count``, and ``build_time``.
-        """
-        return self._library_index.status()
-
-    def importer_get_footprint_sexpr(
-        self,
-        library_name: str,
-        footprint_name: str,
-    ) -> Dict[str, Any]:
-        """Read a footprint's S-expression from an existing KiCad library.
-
-        Also resolves the 3-D model referenced in the footprint (if any)
-        and returns its content as base64-encoded data.
-
-        Args:
-            library_name: Library nickname (e.g. ``"Package_SO"``).
-            footprint_name: Footprint name (e.g. ``"SOIC-8_3.9x4.9mm_P1.27mm"``).
-
-        Returns:
-            Dict with ``success``, ``sexpr`` (string), optional ``step_data``
-            (base64 string), and optional ``error``.
-        """
-        try:
-            from .kicad_parser.footprint import bare_footprint
-            from .kicad_parser.library import find_model
-            disc = self._library_index.get_discovery()
-            lib_path = disc.resolve_footprint_library(library_name)
-            if not lib_path:
-                return {"success": False, "error": f"Library '{library_name}' not found"}
-            mod_file = Path(lib_path) / f"{footprint_name}.kicad_mod"
-            if not mod_file.exists():
-                return {"success": False, "error": f"Footprint '{footprint_name}' not found in '{library_name}'"}
-            sexpr = bare_footprint(mod_file.read_text(encoding="utf-8"))
-
-            # --- Resolve 3-D model (STEP file) if referenced ---
-            step_data = None
-            model_transform = None
-            model_match = re.search(r'\(model\s+"([^"]+)"', sexpr)
-            if model_match:
-                model_file = find_model(model_match.group(1), Path(lib_path), self._project_dir)
-                if model_file:
-                    step_data = base64.b64encode(model_file.read_bytes()).decode("ascii")
-
-                # Extract offset / scale / rotate from the (model …) block
-                def _parse_xyz(tag: str) -> Optional[Dict[str, float]]:
-                    pat = rf'\({tag}\s*\(xyz\s+([\d.eE+\-]+)\s+([\d.eE+\-]+)\s+([\d.eE+\-]+)\s*\)'
-                    m = re.search(pat, sexpr)
-                    if m:
-                        return {"x": float(m.group(1)), "y": float(m.group(2)), "z": float(m.group(3))}
-                    return None
-
-                offset = _parse_xyz("offset")
-                scale = _parse_xyz("scale")
-                rotate = _parse_xyz("rotate")
-                if offset or scale or rotate:
-                    model_transform = {
-                        "offset": offset or {"x": 0, "y": 0, "z": 0},
-                        "scale": scale or {"x": 1, "y": 1, "z": 1},
-                        "rotate": rotate or {"x": 0, "y": 0, "z": 0},
-                    }
-
-            result: Dict[str, Any] = {"success": True, "sexpr": sexpr}
-            if step_data:
-                result["step_data"] = step_data
-            if model_transform:
-                result["model_transform"] = model_transform
-            return result
-        except Exception as exc:
-            return {"success": False, "error": str(exc)}
-
-    def importer_get_symbol_sexpr(
-        self,
-        library_name: str,
-        symbol_name: str,
-    ) -> Dict[str, Any]:
-        """Read a symbol's S-expression from an existing KiCad library.
-
-        Args:
-            library_name: Library nickname (e.g. ``"Device"``).
-            symbol_name: Symbol name (e.g. ``"R"``).
-
-        Returns:
-            Dict with ``success`` and ``sexpr`` (string).
-        """
-        try:
-            from .kicad_parser.symbol_lib import SymbolLibrary
-            from .kicad_parser.sexpr import serialize
-
-            disc = self._library_index.get_discovery()
-            lib_path = disc.resolve_symbol_library(library_name)
-            if not lib_path:
-                return {"success": False, "error": f"Library '{library_name}' not found"}
-            path = Path(lib_path)
-            if not path.exists():
-                return {"success": False, "error": f"Library file not found: {path}"}
-            sym_lib = SymbolLibrary.load(path)
-            sym = sym_lib.standalone(symbol_name)
-            if sym is None:
-                return {"success": False, "error": f"Symbol '{symbol_name}' not found in '{library_name}'"}
-            sexpr = serialize(sym.to_tree())
-            return {"success": True, "sexpr": sexpr}
-        except Exception as exc:
-            return {"success": False, "error": str(exc)}
-
-    def importer_replace_symbol_graphics(
-        self,
-        imported_symbol_sexpr: str,
-        library_name: str,
-        symbol_name: str,
-    ) -> Dict[str, Any]:
-        """Replace graphical elements (not fields) in the imported symbol with
-        those from an existing library symbol.
-
-        Keeps all properties/fields from the imported symbol but replaces
-        sub-symbol graphics (pins, arcs, polylines, rectangles, circles, text)
-        with those from the library symbol.
-
-        Args:
-            imported_symbol_sexpr: Raw S-expression of the imported symbol.
-            library_name: Library nickname containing the base symbol.
-            symbol_name: Symbol name within *library_name*.
-
-        Returns:
-            Dict with ``success``, ``merged_sexpr`` (the result), and
-            ``base_sexpr`` (the raw base symbol for preview).
-        """
-        try:
-            from .kicad_parser.symbol_lib import SymbolLibrary
-            from .kicad_parser.sexpr import parse, serialize, QStr
-
-            disc = self._library_index.get_discovery()
-            lib_path = disc.resolve_symbol_library(library_name)
-            if not lib_path:
-                return {"success": False, "error": f"Library '{library_name}' not found"}
-            path = Path(lib_path)
-            if not path.exists():
-                return {"success": False, "error": f"Library file not found: {path}"}
-            sym_lib = SymbolLibrary.load(path)
-            base_sym = sym_lib.standalone(symbol_name)
-            if base_sym is None:
-                return {"success": False, "error": f"Symbol '{symbol_name}' not found in '{library_name}'"}
-            base_sexpr = serialize(base_sym.to_tree())
-
-            # Parse both symbols
-            imported_tree = parse(imported_symbol_sexpr.strip())
-            base_tree = parse(base_sexpr.strip())
-
-            # Handle case where imported_tree is a full library
-            if imported_tree and imported_tree[0] == "kicad_symbol_lib":
-                sub_syms = [t for t in imported_tree[1:]
-                            if isinstance(t, list) and t and t[0] == "symbol"]
-                if sub_syms:
-                    imported_tree = sub_syms[0]
-
-            if not imported_tree or imported_tree[0] != "symbol":
-                return {"success": False, "error": "Invalid imported symbol S-expression"}
-            if not base_tree or base_tree[0] != "symbol":
-                return {"success": False, "error": "Invalid base symbol S-expression"}
-
-            # Extract the imported symbol's name
-            imported_name = str(imported_tree[1]) if len(imported_tree) > 1 else "Component"
-
-            # Collect property nodes from the imported symbol (these we keep)
-            imported_props = [
-                node for node in imported_tree
-                if isinstance(node, list) and node and node[0] == "property"
-            ]
-
-            # Collect top-level non-property, non-subsymbol metadata from imported
-            # (e.g. pin_names, pin_numbers, in_bom, on_board, etc.)
-            _METADATA_TAGS = {
-                "pin_names", "pin_numbers", "in_bom", "on_board",
-                "exclude_from_sim", "power",
-            }
-            imported_metadata = [
-                node for node in imported_tree
-                if isinstance(node, list) and node and node[0] in _METADATA_TAGS
-            ]
-
-            # Collect sub-symbols (graphical units) from the BASE symbol
-            base_subsyms = [
-                node for node in base_tree
-                if isinstance(node, list) and node and node[0] == "symbol"
-            ]
-
-            # Collect top-level metadata from the BASE symbol as fallback
-            base_metadata = [
-                node for node in base_tree
-                if isinstance(node, list) and node and node[0] in _METADATA_TAGS
-            ]
-
-            # Rename base sub-symbols to use the imported symbol's name
-            base_name = str(base_tree[1]) if len(base_tree) > 1 else ""
-            for subsym in base_subsyms:
-                if isinstance(subsym[1], (str, QStr)):
-                    old_sub_name = str(subsym[1])
-                    # Replace the base name prefix with the imported name
-                    if old_sub_name.startswith(base_name):
-                        new_sub_name = imported_name + old_sub_name[len(base_name):]
-                        subsym[1] = QStr(new_sub_name)
-
-            # Build the merged symbol tree
-            merged = ["symbol", QStr(imported_name)]
-
-            # Add metadata (prefer imported, fallback to base)
-            metadata = imported_metadata if imported_metadata else base_metadata
-            merged.extend(metadata)
-
-            # Add properties from imported
-            merged.extend(imported_props)
-
-            # Add graphical sub-symbols from base
-            merged.extend(base_subsyms)
-
-            merged_sexpr = serialize(merged) + "\n"
-            return {
-                "success": True,
-                "merged_sexpr": merged_sexpr,
-                "base_sexpr": base_sexpr,
-            }
-        except Exception as exc:
-            import traceback
-            traceback.print_exc()
-            return {"success": False, "error": str(exc)}
-
-    def importer_import_from_kicad(
-        self,
-        symbol_name: str,
-        library_name: str,
-        target_sym_lib: str = "",
-        target_fp_lib_dir: str = "",
-        models_dir: str = "",
-        overwrite: bool = False,
-    ) -> Dict[str, Any]:
-        """Clone a symbol from an existing KiCad library into a target library.
-
-        Args:
-            symbol_name: KiCad symbol name (e.g. ``"R"``).
-            library_name: Source library nickname.
-            target_sym_lib: Destination ``.kicad_sym`` file.
-            target_fp_lib_dir: Destination ``.pretty`` directory.
-            models_dir: Directory for 3-D models.
-            overwrite: Replace existing entries if True.
-
-        Returns:
-            Dict with ``success``, ``component`` summary, ``warnings``, ``error``.
-        """
-        try:
-            from .importer import import_from_symbol_lib
-            project_dir = self._project_dir
-            result = import_from_symbol_lib(symbol_name, library_name, project_dir=project_dir)
-            if not result.success:
-                return {"success": False, "error": result.error, "warnings": []}
-
-            if target_sym_lib or target_fp_lib_dir:
-                result = self._commit_import(result.component, target_sym_lib, target_fp_lib_dir, models_dir, overwrite)
-
-            return self._import_result_to_dict(result)
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "warnings": []}
-
-    def importer_add_variant(
-        self,
-        template_library: str,
-        template_symbol: str,
-        new_symbol_name: str,
-        fields: Dict[str, str] = None,
-        target_library: str = "",
-    ) -> Dict[str, Any]:
-        """Clone a template symbol and create a new variant with updated fields.
-
-        Designed for passive component libraries (e.g. pcb-club-res,
-        pcb-club-cap) where all symbols share the same graphics/pins and
-        only differ in their property values (Value, MPN, DKPN, LCSC, etc.).
-
-        Args:
-            template_library: Library nickname containing the template symbol.
-            template_symbol: Symbol name to clone as a template.
-            new_symbol_name: Name for the new symbol variant.
-            fields: Dict of property key→value to set on the new symbol.
-            target_library: Library to write to (defaults to template_library).
-
-        Returns:
-            Dict with ``success``, ``name``, ``library``, ``library_path``,
-            ``error``.
-        """
-        try:
-            from .importer.kicad_lib_importer import add_variant
-            project_dir = self._project_dir
-            return add_variant(
-                template_library=template_library,
-                template_symbol=template_symbol,
-                new_symbol_name=new_symbol_name,
-                fields=fields or {},
-                project_dir=project_dir,
-                target_library=target_library or None,
-            )
-        except Exception as exc:
-            return {"success": False, "error": str(exc)}
-
-    # ------------------------------------------------------------------
-    # Quick variant import (side-panel passives workflow)
-    # ------------------------------------------------------------------
-
-    def importer_quick_variant(
-        self,
-        component_type: str,
-        mpn: str,
-        target_library: str,
-    ) -> Dict[str, Any]:
-        """Look up an MPN and create a library variant in one step.
-
-        Args:
-            component_type: ``"resistor"``, ``"capacitor"``, ``"inductor"``, or ``"diode"``.
-            mpn: Manufacturer part number.
-            target_library: Library nickname to add the new symbol to.
-
-        Returns:
-            Dict with ``success``, ``name``, ``library``, ``specs``,
-            ``variant_name``, ``footprint``, ``description``,
-            ``manufacturer``, ``mpn``, ``error``.
-        """
-        try:
-            from .importer.variant_importer import quick_variant_import
-
-            project_dir = self._project_dir
-
-            def _push(msg: str) -> None:
-                self._import_progress = msg
-
-            return quick_variant_import(
-                component_type=component_type,
-                mpn=mpn,
-                target_library=target_library,
-                project_dir=project_dir,
-                on_progress=_push,
-            )
-        except Exception as exc:
-            return {"success": False, "error": str(exc)}
-        finally:
-            self._import_progress = ""
-
-    def importer_variant_preview(
-        self,
-        component_type: str,
-        mpn: str,
-    ) -> Dict[str, Any]:
-        """Preview what a quick variant import would produce without creating it.
-
-        Args:
-            component_type: ``"resistor"``, ``"capacitor"``, ``"inductor"``, or ``"diode"``.
-            mpn: Manufacturer part number.
-
-        Returns:
-            Dict with ``success``, ``mpn``, ``manufacturer``, ``description``,
-            ``specs``, ``footprint``, ``variant_name``, supplier PNs, ``error``.
-        """
-        try:
-            from .importer.variant_importer import lookup_variant_preview
-            return lookup_variant_preview(component_type, mpn)
-        except Exception as exc:
-            return {"success": False, "error": str(exc)}
-
-    def importer_variant_import(
-        self,
-        component_type: str,
-        mpn: str,
-        default_symbols: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
-        """Import a passive variant using the full scraping pipeline.
-
-        Returns the same dict structure as :meth:`importer_import_by_part`
-        so the frontend can render it in ImporterDetails for preview,
-        editing, and save-to-library.
-
-        Args:
-            component_type: ``"resistor"``, ``"capacitor"``, ``"inductor"``, or ``"diode"``.
-            mpn: Manufacturer part number.
-            default_symbols: Optional per-type symbol overrides, e.g.
-                ``{"resistor": {"library": "Device", "symbol": "R_Small_US"}}``.
-
-        Returns:
-            Dict with ``success``, ``component``, ``warnings``,
-            ``cad_sources``, ``octopart_url``, ``error``.
-        """
-        try:
-            from .importer.variant_importer import variant_import_by_part
-
-            project_dir = self._project_dir
-
-            def _push(msg: str) -> None:
-                self._import_progress = msg
-
-            result = variant_import_by_part(
-                component_type=component_type,
-                mpn=mpn,
-                default_symbol_overrides=default_symbols,
-                project_dir=project_dir,
-                on_progress=_push,
-            )
-
-            result_dict = self._import_result_to_dict(result)
-            # Clear temp paths since files are in a temp dir
-            if result_dict.get("success") and "component" in result_dict:
-                result_dict["component"]["symbol_path"] = ""
-                result_dict["component"]["footprint_path"] = ""
-                result_dict["component"]["model_paths"] = []
-            return result_dict
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "warnings": []}
-        finally:
-            self._import_progress = ""
-
-    def importer_open_in_kicad(self, footprint_path: str) -> Dict[str, Any]:
-        """Open a footprint file in the KiCad footprint editor.
-
-        Args:
-            footprint_path: Absolute path to the ``.kicad_mod`` file.
-
-        Returns:
-            Dict with ``success`` and ``error``.
-        """
-        import subprocess
-        import platform
-        try:
-            path = Path(footprint_path)
-            if not path.exists():
-                return {"success": False, "error": f"File not found: {footprint_path}"}
-            if path.suffix.lower() != ".kicad_mod":
-                return {"success": False, "error": "Only .kicad_mod files can be opened"}
-
-            system = platform.system()
-            if system == "Windows":
-                os.startfile(str(path))  # type: ignore[attr-defined]
-            elif system == "Darwin":
-                subprocess.Popen(["open", "-a", "KiCad", str(path)])
-            else:
-                # Linux — try pcbnew first, then xdg-open
-                kicad_fp_editor = "pcbnew"
-                if shutil.which(kicad_fp_editor):
-                    subprocess.Popen([kicad_fp_editor, str(path)])
-                else:
-                    subprocess.Popen(["xdg-open", str(path)])
-
-            return {"success": True}
-        except Exception as exc:
-            return {"success": False, "error": str(exc)}
-
-    _IMPORT_FILE_TYPES = (
-        "Supported files (*.zip;*.kicad_sym;*.lib;*.kicad_mod;*.mod;*.step;*.stp;*.wrl)",
-        "ZIP archives (*.zip)",
-        "KiCad symbols (*.kicad_sym;*.lib)",
-        "KiCad footprints (*.kicad_mod;*.mod)",
-        "3D models (*.step;*.stp;*.wrl)",
-        "All files (*.*)",
-    )
-
-    def importer_browse_zip(self) -> Dict[str, Any]:
-        """Open a file-chooser dialog for file selection.
-
-        Accepts ZIP archives as well as raw ``.kicad_sym``, ``.kicad_mod``,
-        ``.step``, ``.stp``, ``.wrl`` files.
-
-        Returns:
-            Dict with ``success`` and ``path`` (empty string if cancelled).
-        """
-        try:
-            import webview
-            windows = webview.windows
-            if not windows:
-                return {"success": False, "error": "No webview window available"}
-            result = windows[0].create_file_dialog(
-                webview.OPEN_DIALOG,
-                allow_multiple=False,
-                file_types=self._IMPORT_FILE_TYPES,
-            )
-            if result:
-                return {"success": True, "path": result[0]}
-            return {"success": True, "path": ""}
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "path": ""}
-
-    def importer_browse_zips(self) -> Dict[str, Any]:
-        """Open a file-chooser dialog for selecting multiple files.
-
-        Accepts ZIP archives as well as raw ``.kicad_sym``, ``.kicad_mod``,
-        ``.step``, ``.stp``, ``.wrl`` files.
-
-        Returns:
-            Dict with ``success`` and ``paths`` (list of selected file paths,
-            empty list if cancelled).
-        """
-        try:
-            import webview
-            windows = webview.windows
-            if not windows:
-                return {"success": False, "error": "No webview window available"}
-            result = windows[0].create_file_dialog(
-                webview.OPEN_DIALOG,
-                allow_multiple=True,
-                file_types=self._IMPORT_FILE_TYPES,
-            )
-            if result:
-                return {"success": True, "paths": list(result)}
-            return {"success": True, "paths": []}
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "paths": []}
-
-    def importer_import_zips(
-        self,
-        zip_paths: list,
-        target_sym_lib: str = "",
-        target_fp_lib_dir: str = "",
-        models_dir: str = "",
-        overwrite: bool = False,
-        override_fields: dict = None,
-    ) -> Dict[str, Any]:
-        """Import and merge components from multiple files.
-
-        Accepts ZIP archives as well as individual raw files:
-        ``.kicad_sym``, ``.lib``, ``.kicad_mod``, ``.mod``,
-        ``.step``, ``.stp``, ``.wrl``.
-
-        Each file may contribute a symbol, footprint, 3-D model, or metadata.
-        Results are merged into a single :class:`ImportedComponent`: later
-        files override earlier ones (last-wins).
-
-        When *override_fields* is provided (e.g. from a prior Octopart/part
-        lookup), those field values are overlaid **on top** of the file-derived
-        fields — so part-lookup metadata (MPN, manufacturer, DKPN, datasheet,
-        etc.) takes priority over whatever the file metadata contained.
-
-        Args:
-            zip_paths: List of absolute paths to ``.zip`` or raw KiCad/STEP files.
-            target_sym_lib: Destination ``.kicad_sym`` file.
-            target_fp_lib_dir: Destination ``.pretty`` directory.
-            models_dir: Directory for 3-D model files.
-            overwrite: Replace existing entries if True.
-            override_fields: Dict of field values from a prior part lookup
-                to overlay onto the imported component.  Keys match
-                :class:`FieldSet` attributes (``mpn``, ``manufacturer``,
-                ``digikey_pn``, ``mouser_pn``, ``lcsc_pn``, ``value``,
-                ``reference``, ``footprint``, ``datasheet``, ``description``,
-                ``package``).  An ``extra`` sub-dict is also supported.
-
-        Returns:
-            Dict with ``success``, ``component`` summary, ``warnings``, ``error``.
-        """
-        if not zip_paths:
-            return {"success": False, "error": "No files specified", "warnings": []}
-
-        try:
-            from .importer import import_zip, import_raw_file, RAW_FILE_EXTS
-            from .importer.models import ImportedComponent, FieldSet, ImportMethod
-
-            all_warnings: list[str] = []
-            merged_component: ImportedComponent | None = None
-
-            with tempfile.TemporaryDirectory(prefix="kiassist_multzip_") as tmp_dir:
-                for i, zp in enumerate(zip_paths):
-                    sub_dir = os.path.join(tmp_dir, f"file_{i}")
-                    os.makedirs(sub_dir, exist_ok=True)
-
-                    ext = os.path.splitext(zp)[1].lower()
-                    if ext == ".zip":
-                        result = import_zip(zp, output_dir=sub_dir)
-                    elif ext in RAW_FILE_EXTS:
-                        result = import_raw_file(zp, output_dir=sub_dir)
-                    else:
-                        all_warnings.append(
-                            f"Skipped unsupported file type '{ext}': {os.path.basename(zp)}"
-                        )
-                        continue
-                    all_warnings.extend(result.warnings)
-
-                    if not result.success:
-                        all_warnings.append(f"{os.path.basename(zp)}: {result.error}")
-                        continue
-
-                    comp = result.component
-                    if merged_component is None:
-                        # First successful ZIP becomes the base
-                        merged_component = comp
-                        merged_component.source_info = ", ".join(
-                            os.path.basename(p) for p in zip_paths
-                        )
-                    else:
-                        # Merge: later ZIPs override earlier ones.
-                        # If the new ZIP has a symbol/footprint/3D, it
-                        # replaces what was loaded before.
-                        if comp.symbol_sexpr:
-                            merged_component.symbol_sexpr = comp.symbol_sexpr
-                            merged_component.symbol_path = comp.symbol_path
-                        if comp.footprint_sexpr:
-                            merged_component.footprint_sexpr = comp.footprint_sexpr
-                            merged_component.footprint_path = comp.footprint_path
-                        # Later 3-D models replace earlier ones
-                        if comp.model_paths:
-                            merged_component.model_paths = list(comp.model_paths)
-                        # Merge fields: later non-empty values override earlier
-                        mf = merged_component.fields
-                        cf = comp.fields
-                        for attr in (
-                            "mpn", "manufacturer", "digikey_pn", "mouser_pn",
-                            "lcsc_pn", "value", "reference", "footprint",
-                            "datasheet", "description", "package",
-                        ):
-                            if getattr(cf, attr):
-                                setattr(mf, attr, getattr(cf, attr))
-                        for k, v in cf.extra.items():
-                            if v:
-                                mf.extra[k] = v
-
-                if merged_component is None:
-                    return {
-                        "success": False,
-                        "error": "No valid components found in the provided files",
-                        "warnings": all_warnings,
-                    }
-
-                # Overlay part-lookup fields onto the ZIP-imported component.
-                # Non-empty override values win over ZIP metadata so that
-                # Octopart-sourced MPN, manufacturer, DKPN, datasheet, etc.
-                # are preserved while the ZIP supplies symbol/footprint/3D.
-                if override_fields:
-                    mf = merged_component.fields
-                    _FIELD_ATTRS = (
-                        "mpn", "manufacturer", "digikey_pn", "mouser_pn",
-                        "lcsc_pn", "value", "reference", "footprint",
-                        "datasheet", "description", "package",
-                    )
-                    for attr in _FIELD_ATTRS:
-                        override_val = override_fields.get(attr, "")
-                        if override_val:
-                            setattr(mf, attr, override_val)
-                    # Merge extra fields
-                    extra_override = override_fields.get("extra")
-                    if isinstance(extra_override, dict):
-                        for k, v in extra_override.items():
-                            if v:
-                                mf.extra[k] = v
-                    # Update component name to match the overridden MPN
-                    if mf.mpn:
-                        merged_component.name = mf.mpn
-
-                # Build the ImportResult wrapper
-                from .importer.models import ImportResult
-                merged_result = ImportResult(
-                    success=True,
-                    component=merged_component,
-                    warnings=all_warnings,
-                )
-
-                if target_sym_lib or target_fp_lib_dir:
-                    merged_result = self._commit_import(merged_component, target_sym_lib, target_fp_lib_dir, models_dir, overwrite)
-                    return self._import_result_to_dict(merged_result)
-                else:
-                    result_dict = self._import_result_to_dict(merged_result)
-                    if result_dict.get("success") and "component" in result_dict:
-                        result_dict["component"]["symbol_path"] = ""
-                        result_dict["component"]["footprint_path"] = ""
-                        result_dict["component"]["model_paths"] = []
-                    return result_dict
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "warnings": []}
-
-    def importer_save_dropped_zips(self, files: list) -> Dict[str, Any]:
-        """Save base64-encoded files dropped via drag-and-drop.
-
-        Accepts ZIP archives as well as raw ``.kicad_sym``, ``.kicad_mod``,
-        ``.step``, ``.stp``, ``.wrl`` files.
-
-        Each entry in *files* should be a dict with ``name`` (filename)
-        and ``data`` (base64-encoded bytes).
-
-        Returns:
-            Dict with ``success`` and ``paths`` — absolute temp file paths
-            that the frontend can feed into ``importer_import_zips``.
-        """
-        import base64
-
-        if not files:
-            return {"success": False, "error": "No files provided"}
-
-        saved_paths: list[str] = []
-        try:
-            drop_dir = tempfile.mkdtemp(prefix="kiassist_drop_")
-            for entry in files:
-                name = entry.get("name", "dropped_file")
-                data_b64 = entry.get("data", "")
-                if not data_b64:
-                    continue
-                raw = base64.b64decode(data_b64)
-                out = os.path.join(drop_dir, name)
-                with open(out, "wb") as f:
-                    f.write(raw)
-                saved_paths.append(out)
-            return {"success": True, "paths": saved_paths}
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "paths": []}
-
-    # Alias so the frontend can call either name
-    importer_save_dropped_files = importer_save_dropped_zips
-
-    def importer_browse_output_dir(self) -> Dict[str, Any]:
-        """Open a folder-chooser dialog for the output library directory.
-
-        Returns:
-            Dict with ``success`` and ``path``.
-        """
-        try:
-            import webview
-            windows = webview.windows
-            if not windows:
-                return {"success": False, "error": "No webview window available"}
-            result = windows[0].create_file_dialog(webview.FOLDER_DIALOG)
-            if result:
-                return {"success": True, "path": result[0]}
-            return {"success": True, "path": ""}
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "path": ""}
-
-    def importer_ai_suggest_symbol(
-        self,
-        mpn: str = "",
-        manufacturer: str = "",
-        description: str = "",
-        package: str = "",
-        symbol_sexpr: str = "",
-    ) -> Dict[str, Any]:
-        """Use the AI to suggest the best matching KiCad native symbol as a template.
-
-        The AI analyses the component metadata and pin topology and recommends
-        up to 5 KiCad built-in symbols that could serve as a visual base.
-
-        Args:
-            mpn: Manufacturer part number.
-            manufacturer: Manufacturer name.
-            description: Component description.
-            package: Package / footprint identifier (e.g. ``"DIP-8"``).
-            symbol_sexpr: Optional imported symbol S-expression (used to
-                extract the pin count/summary for the prompt).
-
-        Returns:
-            Dict with ``success`` and ``suggestions`` list.  Each suggestion
-            has ``library``, ``name``, ``reason``, ``confidence`` keys.
-        """
-        try:
-            from .importer.ai_symbol import (
-                suggest_symbol,
-                extract_pins_from_symbol,
-            )
-
-            # Gather available library names for the prompt
-            disc = self._library_index.get_discovery()
-            try:
-                lib_names = [e.nickname for e in disc.list_symbol_libraries()]
-            except Exception:
-                lib_names = []
-
-            # Build a brief pin summary
-            pin_summary = ""
-            if symbol_sexpr:
-                pins = extract_pins_from_symbol(symbol_sexpr)
-                if pins:
-                    _PIN_SUMMARY_LIMIT = 8
-                    unique_types = sorted({p["type"] for p in pins})
-                    pin_summary = (
-                        f"{len(pins)} pins: "
-                        + ", ".join(f'"{p["number"]}"/"{p["name"]}"' for p in pins[:_PIN_SUMMARY_LIMIT])
-                        + (" ..." if len(pins) > _PIN_SUMMARY_LIMIT else "")
-                        + f" (types: {', '.join(unique_types)})"
-                    )
-
-            def _call_ai(system: str, user: str) -> str:
-                provider = self._get_or_create_provider()
-                if not provider:
-                    raise RuntimeError("No AI provider configured")
-                from .ai.base import AIMessage
-                msgs = [AIMessage(role="user", content=user)]
-                resp = provider.chat(msgs, system_prompt=system)
-                return resp.content
-
-            suggestions, _ = suggest_symbol(
-                mpn=mpn,
-                manufacturer=manufacturer,
-                description=description,
-                package=package,
-                pin_summary=pin_summary,
-                available_libraries=lib_names,
-                call_ai=_call_ai,
-            )
-            return {
-                "success": True,
-                "suggestions": [
-                    {
-                        "library": s.library,
-                        "name": s.name,
-                        "reason": s.reason,
-                        "confidence": s.confidence,
-                    }
-                    for s in suggestions
-                ],
-            }
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "suggestions": []}
-
-    def importer_ai_map_pins(
-        self,
-        mpn: str = "",
-        imported_symbol_sexpr: str = "",
-        base_library: str = "",
-        base_symbol_name: str = "",
-    ) -> Dict[str, Any]:
-        """Use the AI to map imported component pins onto a KiCad base symbol's pins.
-
-        Analyses both pin lists and produces a mapping table.  The resulting
-        mapped symbol S-expression has the base symbol's graphics with the
-        imported pin numbers applied.
-
-        Args:
-            mpn: Imported component MPN (for AI context).
-            imported_symbol_sexpr: Raw S-expression of the imported symbol.
-            base_library: KiCad library nickname containing the base symbol.
-            base_symbol_name: Symbol name within *base_library*.
-
-        Returns:
-            Dict with ``success``, ``mapping`` dict, ``merged_symbol_sexpr``,
-            ``notes``, and ``warnings`` list.
-        """
-        try:
-            from .importer.ai_symbol import (
-                map_pins,
-                extract_pins_from_symbol,
-                apply_pin_mapping,
-            )
-            from .kicad_parser.symbol_lib import SymbolLibrary
-            from .kicad_parser.sexpr import serialize
-
-            # Load base symbol
-            disc = self._library_index.get_discovery()
-            base_lib_path = disc.resolve_symbol_library(base_library)
-            if not base_lib_path:
-                return {
-                    "success": False,
-                    "error": f"Library '{base_library}' not found",
-                }
-            sym_lib = SymbolLibrary.load(base_lib_path)
-            base_sym = sym_lib.standalone(base_symbol_name)
-            if base_sym is None:
-                return {
-                    "success": False,
-                    "error": f"Symbol '{base_symbol_name}' not found in '{base_library}'",
-                }
-            base_sym_sexpr = serialize(base_sym.to_tree())
-
-            # Extract pins
-            if not imported_symbol_sexpr:
-                return {
-                    "success": False,
-                    "error": (
-                        "No imported symbol S-expression provided. "
-                        "Pass the symbol_sexpr returned by the import call."
-                    ),
-                }
-            imported_pins = extract_pins_from_symbol(imported_symbol_sexpr)
-            if not imported_pins:
-                return {
-                    "success": False,
-                    "error": "No pins found in imported symbol S-expression.",
-                }
-            base_pins = extract_pins_from_symbol(base_sym_sexpr)
-
-            if not base_pins:
-                return {
-                    "success": False,
-                    "error": "No pins found in base symbol",
-                }
-
-            def _call_ai(system: str, user: str) -> str:
-                provider = self._get_or_create_provider()
-                if not provider:
-                    raise RuntimeError("No AI provider configured")
-                from .ai.base import AIMessage
-                msgs = [AIMessage(role="user", content=user)]
-                resp = provider.chat(msgs, system_prompt=system)
-                return resp.content
-
-            pin_mapping, _ = map_pins(
-                mpn=mpn,
-                imported_pins=imported_pins,
-                base_symbol_lib=base_library,
-                base_symbol_name=base_symbol_name,
-                base_pins=base_pins,
-                call_ai=_call_ai,
-            )
-
-            # Apply the mapping to produce a merged symbol S-expression
-            merged_sexpr = apply_pin_mapping(base_sym_sexpr, pin_mapping)
-
-            return {
-                "success": True,
-                "mapping": pin_mapping.mapping,
-                "merged_symbol_sexpr": merged_sexpr,
-                "notes": pin_mapping.notes,
-                "warnings": pin_mapping.warnings,
-                "imported_pins": imported_pins,
-                "base_pins": base_pins,
-            }
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "mapping": {}}
-
-    def importer_ai_generate_symbol(
-        self,
-        mpn: str = "",
-        manufacturer: str = "",
-        description: str = "",
-        package: str = "",
-        reference: str = "U",
-        datasheet: str = "",
-        pins: Optional[List[Dict[str, Any]]] = None,
-    ) -> Dict[str, Any]:
-        """Ask the AI to generate a KiCad 6 symbol S-expression from scratch.
-
-        Useful when no base symbol is suitable and the imported auto-symbol
-        is unsatisfactory.
-
-        Args:
-            mpn: Manufacturer part number.
-            manufacturer: Manufacturer name.
-            description: Part description.
-            package: Package (e.g. ``"DIP-8"``).
-            reference: Default reference designator prefix (e.g. ``"U"``).
-            datasheet: Datasheet URL.
-            pins: Optional list of ``{"number", "name", "direction"}`` dicts.
-                If omitted the AI generates a best-guess pin list.
-
-        Returns:
-            Dict with ``success`` and ``symbol_sexpr``.
-        """
-        try:
-            from .importer.ai_symbol import generate_symbol
-
-            def _call_ai(system: str, user: str) -> str:
-                provider = self._get_or_create_provider()
-                if not provider:
-                    raise RuntimeError("No AI provider configured")
-                from .ai.base import AIMessage
-                msgs = [AIMessage(role="user", content=user)]
-                resp = provider.chat(msgs, system_prompt=system)
-                return resp.content
-
-            sym_sexpr, raw = generate_symbol(
-                mpn=mpn,
-                manufacturer=manufacturer,
-                description=description,
-                package=package,
-                reference=reference,
-                datasheet=datasheet,
-                pins=pins or [],
-                call_ai=_call_ai,
-            )
-            if not sym_sexpr:
-                return {
-                    "success": False,
-                    "error": "AI did not produce a valid symbol S-expression",
-                    "raw_response": raw[:500] if raw else "",
-                }
-            return {"success": True, "symbol_sexpr": sym_sexpr}
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "symbol_sexpr": ""}
-
-    def importer_write_symbol_sexpr(
-        self,
-        symbol_sexpr: str,
-        component_name: str,
-        target_sym_lib: str = "",
-        overwrite: bool = False,
-    ) -> Dict[str, Any]:
-        """Write an arbitrary symbol S-expression (e.g. AI-merged result) to a library.
-
-        Used by the frontend after the AI produces a merged or generated symbol
-        so the user can commit it without re-running the full import pipeline.
-
-        Args:
-            symbol_sexpr: Raw KiCad 6 symbol S-expression.
-            component_name: Desired symbol name in the target library.
-            target_sym_lib: Destination ``.kicad_sym`` file path.
-            overwrite: Replace an existing entry with the same name if True.
-
-        Returns:
-            Dict with ``success``, ``name`` (final symbol name in library).
-        """
-        if not symbol_sexpr.strip():
-            return {"success": False, "error": "Empty symbol S-expression"}
-        if not target_sym_lib.strip():
-            return {"success": False, "error": "No target symbol library specified"}
-        try:
-            from .importer.models import ImportedComponent
-            from .importer.library_writer import write_symbol_to_library
-
-            comp = ImportedComponent(name=component_name, symbol_sexpr=symbol_sexpr)
-            ok, final_name = write_symbol_to_library(comp, target_sym_lib, overwrite=overwrite)
-            if ok:
-                return {"success": True, "name": final_name, "path": target_sym_lib}
-            return {"success": False, "error": f"Symbol write failed: {final_name}"}
-        except Exception as exc:
-            return {"success": False, "error": str(exc)}
-
-    def importer_save_generated_symbol(
-        self,
-        symbol_sexpr: str,
-        component_name: str,
-        target_sym_lib: str = "",
-        overwrite: bool = False,
-    ) -> Dict[str, Any]:
-        """Save an AI-generated symbol S-expression to the target library.
-
-        Delegates to :meth:`importer_write_symbol_sexpr`.  AI-generated symbols
-        contain only schematic graphics; a separate footprint write is not
-        performed here (the user can assign a footprint in KiCad after import).
-
-        Args:
-            symbol_sexpr: Raw KiCad 6 symbol S-expression produced by the AI.
-            component_name: Desired symbol name.
-            target_sym_lib: Destination ``.kicad_sym`` file path.
-            overwrite: Replace existing entry if True.
-
-        Returns:
-            Dict with ``success``, ``name``, ``symbol_path``.
-        """
-        return self.importer_write_symbol_sexpr(
-            symbol_sexpr=symbol_sexpr,
-            component_name=component_name,
-            target_sym_lib=target_sym_lib,
-            overwrite=overwrite,
-        )
-
-    # ------------------------------------------------------------------
-    # Library save defaults (persisted)
-    # ------------------------------------------------------------------
-
-    def importer_get_library_defaults(self) -> Dict[str, Any]:
-        """Return the user's last-used library paths.
-
-        Returns:
-            Dict with ``success``, ``sym_lib``, ``fp_lib``, ``models_dir``.
-        """
-        from .importer.part_library import project_target
-
-        config, project = self._get_config(), self._project_dir
-        return {
-            "success": True,
-            "sym_lib": config.get(self._CFG_LAST_SYM_LIB, ""),
-            "fp_lib": config.get(self._CFG_LAST_FP_LIB, ""),
-            "models_dir": config.get(self._CFG_LAST_MODELS_DIR, ""),
-            "project": Path(project).name if project else "",
-            "project_library": project_target(project).symbols.nickname if project else "",
-        }
-
-    def importer_set_library_defaults(
-        self,
-        sym_lib: str = "",
-        fp_lib: str = "",
-        models_dir: str = "",
-    ) -> Dict[str, Any]:
-        """Persist the user's last-used library paths.
-
-        Args:
-            sym_lib: Symbol library nickname or path.
-            fp_lib: Footprint library nickname or path.
-            models_dir: 3D models directory path.
-
-        Returns:
-            Dict with ``success``.
-        """
-        try:
-            if sym_lib:
-                self._save_config_field(self._CFG_LAST_SYM_LIB, sym_lib)
-            if fp_lib:
-                self._save_config_field(self._CFG_LAST_FP_LIB, fp_lib)
-            if models_dir:
-                self._save_config_field(self._CFG_LAST_MODELS_DIR, models_dir)
-            return {"success": True}
-        except Exception as exc:
-            return {"success": False, "error": str(exc)}
-
-    def importer_browse_sym_library(self) -> Dict[str, Any]:
-        """Open a file-chooser dialog for selecting a symbol library file.
-
-        Returns:
-            Dict with ``success`` and ``path``.
-        """
-        try:
-            import webview
-            windows = webview.windows
-            if not windows:
-                return {"success": False, "error": "No webview window available"}
-            result = windows[0].create_file_dialog(
-                webview.OPEN_DIALOG,
-                file_types=("KiCad Symbol Library (*.kicad_sym)",),
-            )
-            if result:
-                return {"success": True, "path": result[0]}
-            return {"success": True, "path": ""}
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "path": ""}
-
-    def importer_browse_fp_library(self) -> Dict[str, Any]:
-        """Open a folder-chooser dialog for selecting a footprint library directory.
-
-        Returns:
-            Dict with ``success`` and ``path``.
-        """
-        try:
-            import webview
-            windows = webview.windows
-            if not windows:
-                return {"success": False, "error": "No webview window available"}
-            result = windows[0].create_file_dialog(webview.FOLDER_DIALOG)
-            if result:
-                return {"success": True, "path": result[0]}
-            return {"success": True, "path": ""}
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "path": ""}
-
-    def importer_browse_models_dir(self) -> Dict[str, Any]:
-        """Open a folder-chooser dialog for selecting a 3D models directory.
-
-        Returns:
-            Dict with ``success`` and ``path``.
-        """
-        try:
-            import webview
-            windows = webview.windows
-            if not windows:
-                return {"success": False, "error": "No webview window available"}
-            result = windows[0].create_file_dialog(webview.FOLDER_DIALOG)
-            if result:
-                return {"success": True, "path": result[0]}
-            return {"success": True, "path": ""}
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "path": ""}
-
-    def importer_resolve_library_path(
-        self, nickname: str, lib_type: str = "sym"
-    ) -> Dict[str, Any]:
-        """Resolve a library nickname to an absolute path.
-
-        Args:
-            nickname: Library nickname (e.g. ``"Device"``).
-            lib_type: ``"sym"`` for symbol libraries, ``"fp"`` for footprint.
-
-        Returns:
-            Dict with ``success``, ``path`` (absolute), ``uri`` (original with variables).
-        """
-        try:
-            disc = self._library_index.get_discovery()
-            if lib_type == "fp":
-                entries = disc.list_footprint_libraries()
-            else:
-                entries = disc.list_symbol_libraries()
-            for entry in entries:
-                if entry.nickname == nickname:
-                    project_dir = self._project_dir
-                    env = {"KIPRJMOD": project_dir} if project_dir else None
-                    resolved = entry.resolved_path(env=env)
-                    return {
-                        "success": True,
-                        "path": str(resolved) if resolved else "",
-                        "uri": entry.uri,
-                        "nickname": nickname,
-                    }
-            return {"success": False, "error": f"Library '{nickname}' not found"}
-        except Exception as exc:
-            return {"success": False, "error": str(exc)}
-
-    def _part_target(
-        self, sym_lib: str, fp_lib: str, models_dir: str, into_project: bool,
-    ) -> "Target":
-        """Return the libraries that a part goes into, see :mod:`.importer.part_library`."""
-        from .importer.part_library import named_target, project_target
-        from .kicad_parser.library import LibraryDiscovery
-
-        if into_project:
-            if not self._project_dir:
-                raise KiCadError("No project is open. Open one, or choose the libraries for this part.")
-            return project_target(self._project_dir)
-        # The lists on disk may have changed since the index was made.
-        return named_target(
-            LibraryDiscovery(project_dir=self._project_dir), self._project_dir,
-            symbols=sym_lib, footprints=fp_lib, models_dir=models_dir,
-        )
-
-    def _commit_import(
-        self, part: "ImportedComponent", symbols: str, footprints: str, models_dir: str, overwrite: bool,
-    ) -> "ImportResult":
-        from .importer import commit_import
-
-        result = commit_import(part, symbols, footprints, models_dir, overwrite, project_dir=self._project_dir)
-        self._libraries_changed()
-        return result
 
     def _libraries_changed(self) -> None:
         """Let a part that was just saved be found, and its library be chosen."""
         self._library_index.forget_libraries()
         self._start_library_index(rebuild=True)
-
-    def importer_check_library_existing(
-        self,
-        component_name: str,
-        sym_lib_nickname: str = "",
-        sym_lib_path: str = "",
-        fp_lib_nickname: str = "",
-        fp_lib_path: str = "",
-        models_dir: str = "",
-        has_symbol: bool = False,
-        has_footprint: bool = False,
-        has_model: bool = False,
-        into_project: bool = False,
-    ) -> Dict[str, Any]:
-        """Check whether a symbol, footprint, or 3D model already exists in the
-        target libraries.
-
-        Called before save to determine if an overwrite confirmation dialog
-        is needed.
-
-        Args:
-            component_name: The component name to check.
-            sym_lib_nickname: Symbol library nickname.
-            sym_lib_path: Direct path to .kicad_sym file.
-            fp_lib_nickname: Footprint library nickname.
-            fp_lib_path: Direct path to .pretty directory.
-            models_dir: Directory for 3D models.
-            has_symbol: Whether the component has a symbol to save.
-            has_footprint: Whether the component has a footprint to save.
-            has_model: Whether the component has a 3D model to save.
-            into_project: Look in the libraries of the open project instead.
-
-        Returns:
-            Dict with ``success``, ``symbol_exists``, ``footprint_exists``,
-            ``model_exists`` booleans, and ``symbol_name``, ``footprint_name``,
-            ``model_name`` strings for display.
-        """
-        try:
-            from .importer.part_library import look_up
-
-            there = look_up(component_name, self._part_target(
-                sym_lib_path or sym_lib_nickname, fp_lib_path or fp_lib_nickname, models_dir, into_project,
-            ))
-            return {
-                "success": True,
-                "symbol_exists": has_symbol and there.symbol,
-                "footprint_exists": has_footprint and there.footprint,
-                "model_exists": has_model and there.model,
-                "symbol_name": there.name,
-                "footprint_name": there.name,
-                "model_name": there.name + ".step",
-            }
-        except Exception as exc:
-            return {"success": False, "error": str(exc)}
-
-    def importer_commit_to_library(
-        self,
-        component_data: dict,
-        sym_lib_nickname: str = "",
-        sym_lib_path: str = "",
-        fp_lib_nickname: str = "",
-        fp_lib_path: str = "",
-        models_dir: str = "",
-        overwrite: bool = False,
-        overwrite_symbol: bool = False,
-        overwrite_footprint: bool = False,
-        overwrite_model: bool = False,
-        skip_symbol: bool = False,
-        skip_footprint: bool = False,
-        skip_model: bool = False,
-        save_as_default: bool = True,
-        allow_pin_mismatch: bool = False,
-        into_project: bool = False,
-    ) -> Dict[str, Any]:
-        """Save an imported component to symbol and footprint libraries.
-
-        Writes the symbol, footprint and 3D model, links them together, makes
-        sure that KiCad knows the libraries, and optionally persists the
-        library selections as defaults.
-
-        Args:
-            component_data: Dict representation of the ImportedComponent
-                (as returned by ``_import_result_to_dict``).
-            sym_lib_nickname: Symbol library nickname (resolved via lib-table).
-            sym_lib_path: Direct path to ``.kicad_sym`` file (overrides nickname).
-            fp_lib_nickname: Footprint library nickname (resolved via lib-table).
-            fp_lib_path: Direct path to ``.pretty`` directory (overrides nickname).
-            models_dir: Directory for 3D models (defaults to fp_lib/3dmodels).
-            overwrite: Replace all existing entries if True (legacy single flag).
-            overwrite_symbol: Replace existing symbol if True.
-            overwrite_footprint: Replace existing footprint if True.
-            overwrite_model: Replace existing 3D model if True.
-            skip_symbol: Use the symbol that is there already.
-            skip_footprint: Use the footprint that is there already.
-            skip_model: Use the 3D model that is there already.
-            save_as_default: Persist these library selections for next time.
-            allow_pin_mismatch: Save even though the symbol has pins that the
-                footprint has no pad for.
-            into_project: Save into the open project's own libraries instead.
-
-        Returns:
-            Dict with ``success``, ``warnings``, ``symbol_name``,
-            ``symbol_path``, ``symbol_ref``, ``footprint_path``,
-            ``model_paths``, ``footprint_ref`` (lib:name for linking).
-            Nothing is written when the symbol and footprint do not match; the
-            result then has ``code="pin_mismatch"``.
-        """
-        from .importer.part_library import PinMismatch, save_part
-
-        def existing(replace: bool, keep: bool) -> str:
-            return "keep" if keep else "replace" if overwrite or replace else "add"
-
-        try:
-            target = self._part_target(
-                sym_lib_path or sym_lib_nickname, fp_lib_path or fp_lib_nickname, models_dir, into_project,
-            )
-            with tempfile.TemporaryDirectory(prefix="kiassist_models_") as tmp_dir:
-                saved = save_part(
-                    self._component_from_dict(component_data, tmp_dir), target,
-                    symbol=existing(overwrite_symbol, skip_symbol),
-                    footprint=existing(overwrite_footprint, skip_footprint),
-                    model=existing(overwrite_model, skip_model),
-                    allow_pin_mismatch=allow_pin_mismatch,
-                )
-            self._libraries_changed()
-            if save_as_default and not into_project:
-                self.importer_set_library_defaults(
-                    sym_lib_nickname or sym_lib_path, fp_lib_nickname or fp_lib_path, models_dir,
-                )
-            return {
-                "success": True,
-                "warnings": saved.warnings,
-                "symbol_name": saved.symbol_name if saved.symbol_path else "",
-                "symbol_path": saved.symbol_path,
-                "symbol_ref": saved.symbol,
-                "footprint_path": saved.footprint_path,
-                "model_paths": saved.model_paths,
-                "footprint_ref": saved.footprint,
-            }
-        except PinMismatch as exc:
-            return {
-                "success": False,
-                "code": "pin_mismatch",
-                "error": str(exc),
-                "pins_without_pad": list(exc.match.pins_without_pad),
-                "pads_without_pin": list(exc.match.pads_without_pin),
-                "warnings": [],
-            }
-        except KiCadError as exc:
-            return {"success": False, "error": str(exc), "warnings": []}
-        except Exception as exc:
-            logger.error("Could not save the part: %s", exc, exc_info=True)
-            return {"success": False, "error": str(exc), "warnings": []}
-
-    @staticmethod
-    def _component_from_dict(data: Dict[str, Any], folder: str) -> "ImportedComponent":
-        """Rebuild what :meth:`_import_result_to_dict` sent, with the 3D model as a file in *folder*."""
-        from .importer.models import FieldSet, ImportedComponent, ImportMethod
-
-        fields = data.get("fields") or {}
-        names = FieldSet.__dataclass_fields__
-        part = ImportedComponent(
-            name=data.get("name") or "Component",
-            fields=FieldSet(**{key: value for key, value in fields.items() if key in names and value is not None}),
-            symbol_sexpr=data.get("symbol_sexpr") or "",
-            footprint_sexpr=data.get("footprint_sexpr") or "",
-            step_data=base64.b64decode(data.get("step_data") or "") or None,
-            import_method=ImportMethod(data.get("import_method") or "zip"),
-            source_info=data.get("source_info") or "",
-        )
-        if part.step_data:
-            model = Path(folder, "model.step")
-            model.write_bytes(part.step_data)
-            part.model_paths = [model]
-        return part
-
-    @staticmethod
-    def _import_result_to_dict(result) -> Dict[str, Any]:
-        """Serialise an :class:`ImportResult` for JSON transport."""
-        if not result.success:
-            return {"success": False, "error": result.error, "warnings": result.warnings}
-        comp = result.component
-        fields = comp.fields
-        data: Dict[str, Any] = {
-            "success": True,
-            "warnings": result.warnings,
-            "component": {
-                "name": comp.name,
-                "import_method": comp.import_method.value if comp.import_method else "",
-                "source_info": comp.source_info,
-                "symbol_path": str(comp.symbol_path) if comp.symbol_path else "",
-                "footprint_path": str(comp.footprint_path) if comp.footprint_path else "",
-                "model_paths": [str(p) for p in comp.model_paths],
-                # Include S-expressions so the frontend can pass them to AI tools
-                "symbol_sexpr": comp.symbol_sexpr,
-                "footprint_sexpr": comp.footprint_sexpr,
-                "step_data": base64.b64encode(comp.step_data).decode("ascii") if comp.step_data else "",
-                "fields": {
-                    "mpn": fields.mpn,
-                    "manufacturer": fields.manufacturer,
-                    "digikey_pn": fields.digikey_pn,
-                    "mouser_pn": fields.mouser_pn,
-                    "lcsc_pn": fields.lcsc_pn,
-                    "value": fields.value,
-                    "reference": fields.reference,
-                    "footprint": fields.footprint,
-                    "datasheet": fields.datasheet,
-                    "description": fields.description,
-                    "package": fields.package,
-                    "extra": fields.extra,
-                },
-            },
-        }
-        # Include alternative CAD sources (always present, may be empty)
-        data["cad_sources"] = [
-            {
-                "partner": s.partner,
-                "has_symbol": s.has_symbol,
-                "has_footprint": s.has_footprint,
-                "has_3d_model": s.has_3d_model,
-                "preview_symbol": s.preview_symbol,
-                "preview_footprint": s.preview_footprint,
-                "preview_3d": s.preview_3d,
-                "download_url": s.download_url,
-            }
-            for s in (result.cad_sources or [])
-        ]
-        data["octopart_url"] = result.octopart_url or ""
-        return data
 
     # ------------------------------------------------------------------
     # Session management
@@ -6296,26 +4569,6 @@ class KiAssistAPI(PartCalls):
         result["project_path"] = self._current_project_path
         return result
 
-    def add_ui_note(self, role: str, content: str, meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Persist a display-only message (never sent to the model).
-
-        Used for chat bubbles the UI creates itself (context Q&A prompts,
-        failed-request cards) so they survive a reload.
-        """
-        if role not in ("user", "assistant"):
-            return {"success": False, "error": "role must be 'user' or 'assistant'"}
-        try:
-            store = self._get_session_store()
-            if not self.current_session_id:
-                self.current_session_id = store.new_session()
-            entry_id = store.append(
-                self.current_session_id, AIMessage(role=role, content=content or ""),
-                meta=meta or {"note": True}, ui_only=True,
-            )
-            return {"success": True, "id": entry_id, "session_id": self.current_session_id}
-        except Exception as exc:
-            return {"success": False, "error": str(exc)}
-
     def rewind_session(self, message_id: str) -> Dict[str, Any]:
         """Delete history entry *message_id* and everything after it."""
         if not self.current_session_id:
@@ -6394,12 +4647,20 @@ class KiAssistAPI(PartCalls):
             return {"success": False, "error": str(exc)}
 
     def set_up_kicad(self) -> Dict[str, Any]:
-        """Turn on KiCad's API and add the dock to its Schematic Editor."""
+        """Turn on KiCad's API, and add the dock and its button to KiCad's editors."""
         if self.server is None:
             return {"success": False, "error": "KiAssist's local server is not running."}
         try:
             kicad_setup.apply(self.server.panel_address)
         except (KiCadError, OSError) as exc:
+            return {"success": False, "error": str(exc)}
+        return self.get_kicad_setup()
+
+    def change_board_button(self, wanted: bool) -> Dict[str, Any]:
+        """Add KiAssist's button to KiCad's PCB Editor, or take it away."""
+        try:
+            kicad_setup.change_button(bool(wanted))
+        except KiCadError as exc:
             return {"success": False, "error": str(exc)}
         return self.get_kicad_setup()
 
@@ -6421,11 +4682,19 @@ class KiAssistAPI(PartCalls):
             return {**self.get_router(), "success": False, "error": str(exc)}
         return self.get_router()
 
-    def open_dock(self) -> Dict[str, Any]:
-        """Show the dock in a small window that stays above KiCad."""
+    def open_dock(self, view: str = "") -> Dict[str, Any]:
+        """Show the dock in a small window that stays above KiCad.
+
+        Args:
+            view: The page to show in it, such as ``board``; empty leaves the choice to the dock.
+        """
         if self.server is None or not webview.windows:
             return {"success": False, "error": "KiAssist's window is not open."}
-        self._open_window(_DOCK_TITLE, "window", width=400, height=820, min_size=(300, 400), on_top=True)
+        if view not in _DOCK_VIEWS:
+            return {"success": False, "error": f"The dock has no page {view!r}."}
+        shown = self._open_window(_DOCK_TITLE, "window", view, width=400, height=820, min_size=(300, 400), on_top=True)
+        if shown and view:
+            self.events.publish("dock_view", view=view)
         return {"success": True}
 
     def open_review(self) -> Dict[str, Any]:
@@ -6441,13 +4710,16 @@ class KiAssistAPI(PartCalls):
             window.destroy()
         return {"success": True}
 
-    def _open_window(self, title: str, place: str, **options: Any) -> None:
+    def _open_window(self, title: str, place: str, view: str = "", **options: Any) -> bool:
+        """Show the window *title*; returns ``True`` if it was open already."""
         for window in webview.windows:
             if window.title == title:
                 window.restore()
                 window.show()
-                return
-        webview.create_window(title, self.server.page("dock.html", self._dev_url, place=place), **options)
+                return True
+        page = self.server.page("dock.html", self._dev_url, place=place, **({"view": view} if view else {}))
+        webview.create_window(title, page, **options)
+        return False
 
     def open_main_window(self) -> Dict[str, Any]:
         """Bring the main window to the front."""
@@ -6495,357 +4767,6 @@ class KiAssistAPI(PartCalls):
         if not self._async_loop.is_closed():
             self._async_loop.close()
 
-    # ------------------------------------------------------------------
-    # Library Analyzer / Scanner API
-    # ------------------------------------------------------------------
-
-    def analyzer_scan_libraries(
-        self, lib_type: str = "both"
-    ) -> Dict[str, Any]:
-        """Discover and list custom (non-built-in) libraries available for scanning.
-
-        Args:
-            lib_type: ``"sym"`` for symbol libraries only, ``"fp"`` for
-                      footprint only, or ``"both"`` (default).
-
-        Returns:
-            Dict with ``success``, ``symbol_libraries`` and
-            ``footprint_libraries`` lists.  Each entry has ``nickname``,
-            ``uri``, and ``resolved_path``.
-        """
-        try:
-            import re as _re
-
-            # URIs starting with a KiCad built-in directory variable are
-            # default (official) libraries — not user/custom ones.
-            _DEFAULT_URI_RE = _re.compile(
-                r"^\$\{KICAD\d*_(SYMBOL|FOOTPRINT|3DMODEL)_DIR\}"
-            )
-
-            project_dir = self._project_dir
-            disc = self._library_index.get_discovery()
-            env = {"KIPRJMOD": project_dir} if project_dir else None
-
-            sym_libs: list = []
-            fp_libs: list = []
-
-            if lib_type in ("sym", "both"):
-                for entry in disc.list_symbol_libraries():
-                    resolved = entry.resolved_path(env=env)
-                    sym_libs.append({
-                        "nickname": entry.nickname,
-                        "uri": entry.uri,
-                        "resolved_path": str(resolved) if resolved else "",
-                        "is_default": bool(_DEFAULT_URI_RE.match(entry.uri)),
-                    })
-
-            if lib_type in ("fp", "both"):
-                for entry in disc.list_footprint_libraries():
-                    resolved = entry.resolved_path(env=env)
-                    fp_libs.append({
-                        "nickname": entry.nickname,
-                        "uri": entry.uri,
-                        "resolved_path": str(resolved) if resolved else "",
-                        "is_default": bool(_DEFAULT_URI_RE.match(entry.uri)),
-                    })
-
-            return {
-                "success": True,
-                "symbol_libraries": sym_libs,
-                "footprint_libraries": fp_libs,
-            }
-        except Exception as exc:
-            return {
-                "success": False,
-                "error": str(exc),
-                "symbol_libraries": [],
-                "footprint_libraries": [],
-            }
-
-    def analyzer_analyze_symbol_library(self, path: str) -> Dict[str, Any]:
-        """Run the full analyzer on a single symbol library file.
-
-        Args:
-            path: Absolute path to a ``.kicad_sym`` file.
-
-        Returns:
-            Dict with the full analysis report (see ``AnalysisReport.to_dict``).
-        """
-        try:
-            from .kicad_parser.analyzer import LibraryAnalyzer
-
-            analyzer = LibraryAnalyzer(self._project_dir)
-            report = analyzer.analyze_symbol_library(path)
-            return {"success": True, **report.to_dict()}
-        except Exception as exc:
-            return {"success": False, "error": str(exc)}
-
-    def analyzer_analyze_footprint_library(self, path: str) -> Dict[str, Any]:
-        """Run the analyzer on a footprint directory (``.pretty`` folder).
-
-        If *path* points to a single ``.kicad_mod`` file, only that file is
-        analysed.  If it points to a directory, all ``.kicad_mod`` files
-        inside are analysed and the results are aggregated.
-
-        Args:
-            path: Absolute path to a ``.kicad_mod`` file or ``.pretty``
-                  directory.
-
-        Returns:
-            Dict with ``success``, ``reports`` (list of report dicts), and
-            aggregate ``total_*`` counts.
-        """
-        try:
-            from .kicad_parser.analyzer import LibraryAnalyzer
-
-            analyzer = LibraryAnalyzer(self._project_dir)
-            p = Path(path)
-
-            if p.is_dir():
-                reports = analyzer.analyze_footprint_directory(p)
-            elif p.is_file() and p.suffix == ".kicad_mod":
-                reports = [analyzer.analyze_footprint(p)]
-            else:
-                return {"success": False, "error": f"Not a recognised footprint path: {path}"}
-
-            report_dicts = [r.to_dict() for r in reports]
-            total_issues = sum(r["total"] for r in report_dicts)
-            total_errors = sum(r["errors"] for r in report_dicts)
-            total_warnings = sum(r["warnings"] for r in report_dicts)
-            total_fixable = sum(r["fixable"] for r in report_dicts)
-
-            return {
-                "success": True,
-                "reports": report_dicts,
-                "total_issues": total_issues,
-                "total_errors": total_errors,
-                "total_warnings": total_warnings,
-                "total_fixable": total_fixable,
-            }
-        except Exception as exc:
-            return {"success": False, "error": str(exc)}
-
-    def analyzer_fix_symbol_library(
-        self, input_path: str, output_path: str = ""
-    ) -> Dict[str, Any]:
-        """Auto-fix a symbol library and save the result.
-
-        Args:
-            input_path:  Source ``.kicad_sym`` file.
-            output_path: Destination path.  Empty string means overwrite
-                         the original file.
-
-        Returns:
-            Dict with ``success``, ``fixes_applied``, and a post-fix
-            analysis ``report``.
-        """
-        try:
-            from .kicad_parser.analyzer import LibraryAnalyzer
-
-            analyzer = LibraryAnalyzer(self._project_dir)
-            out = output_path if output_path else None
-            fixes = analyzer.fix_symbol_library(input_path, out)
-
-            # Re-analyse after fix to give updated status
-            final_path = output_path if output_path else input_path
-            report = analyzer.analyze_symbol_library(final_path)
-            return {
-                "success": True,
-                "fixes_applied": fixes,
-                "report": report.to_dict(),
-            }
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "fixes_applied": 0}
-
-    def analyzer_fix_footprint_library(
-        self, input_path: str, output_path: str = ""
-    ) -> Dict[str, Any]:
-        """Auto-fix a footprint library (directory or single file).
-
-        Args:
-            input_path:  Source ``.pretty`` directory or ``.kicad_mod`` file.
-            output_path: Destination path.  Empty string means in-place.
-
-        Returns:
-            Dict with ``success``, ``fixes_applied`` (total), and
-            ``details`` dict mapping filenames to fix counts.
-        """
-        try:
-            from .kicad_parser.analyzer import LibraryAnalyzer
-
-            analyzer = LibraryAnalyzer(self._project_dir)
-            p = Path(input_path)
-
-            if p.is_dir():
-                out = output_path if output_path else None
-                details = analyzer.fix_footprint_directory(p, out)
-                total = sum(details.values())
-                return {
-                    "success": True,
-                    "fixes_applied": total,
-                    "details": details,
-                }
-            elif p.is_file() and p.suffix == ".kicad_mod":
-                out = output_path if output_path else None
-                fixes = analyzer.fix_footprint(p, out)
-                return {
-                    "success": True,
-                    "fixes_applied": fixes,
-                    "details": {p.name: fixes},
-                }
-            else:
-                return {"success": False, "error": f"Unrecognised path: {input_path}"}
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "fixes_applied": 0}
-
-    def analyzer_batch_scan(
-        self, libraries: list
-    ) -> Dict[str, Any]:
-        """Scan multiple libraries in one call.
-
-        Args:
-            libraries: List of dicts, each with ``nickname``, ``path``, and
-                       ``type`` (``"sym"`` or ``"fp"``).
-
-        Returns:
-            Dict with ``success`` and ``results`` — a list of per-library
-            result dicts containing ``nickname``, ``type``, and the report
-            data.
-        """
-        try:
-            from .kicad_parser.analyzer import LibraryAnalyzer
-
-            analyzer = LibraryAnalyzer(self._project_dir)
-            results = []
-            for lib in libraries:
-                nickname = lib.get("nickname", "")
-                lib_path = lib.get("path", "")
-                lib_type = lib.get("type", "sym")
-                try:
-                    if lib_type == "sym":
-                        report = analyzer.analyze_symbol_library(lib_path)
-                        results.append({
-                            "nickname": nickname,
-                            "type": "sym",
-                            **report.to_dict(),
-                        })
-                    else:
-                        p = Path(lib_path)
-                        if p.is_dir():
-                            reports = analyzer.analyze_footprint_directory(p)
-                        elif p.is_file():
-                            reports = [analyzer.analyze_footprint(p)]
-                        else:
-                            results.append({
-                                "nickname": nickname,
-                                "type": "fp",
-                                "total": 0,
-                                "errors": 0,
-                                "warnings": 0,
-                                "fixable": 0,
-                                "issues": [],
-                                "error": f"Path not found: {lib_path}",
-                            })
-                            continue
-                        # Aggregate footprint reports for this library
-                        all_issues = []
-                        for r in reports:
-                            rd = r.to_dict()
-                            all_issues.extend(rd["issues"])
-                        results.append({
-                            "nickname": nickname,
-                            "type": "fp",
-                            "file_count": len(reports),
-                            "total": len(all_issues),
-                            "errors": sum(1 for i in all_issues if i["severity"] == "error"),
-                            "warnings": sum(1 for i in all_issues if i["severity"] == "warning"),
-                            "infos": sum(1 for i in all_issues if i["severity"] == "info"),
-                            "fixable": sum(1 for i in all_issues if i["fixable"]),
-                            "issues": all_issues,
-                        })
-                except Exception as inner_exc:
-                    results.append({
-                        "nickname": nickname,
-                        "type": lib_type,
-                        "total": 0,
-                        "errors": 1,
-                        "warnings": 0,
-                        "fixable": 0,
-                        "issues": [{
-                            "severity": "error",
-                            "category": "structure",
-                            "entity": nickname,
-                            "message": str(inner_exc),
-                            "fixable": False,
-                            "fix_action": "",
-                            "details": {},
-                        }],
-                    })
-            return {"success": True, "results": results}
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "results": []}
-
-    def analyzer_batch_fix(
-        self, libraries: list
-    ) -> Dict[str, Any]:
-        """Fix multiple libraries in one call (in-place).
-
-        Args:
-            libraries: List of dicts, each with ``nickname``, ``path``, and
-                       ``type`` (``"sym"`` or ``"fp"``).
-
-        Returns:
-            Dict with ``success`` and ``results`` — per-library fix counts.
-        """
-        try:
-            from .kicad_parser.analyzer import LibraryAnalyzer
-
-            analyzer = LibraryAnalyzer(self._project_dir)
-            results = []
-            total_fixed = 0
-            for lib in libraries:
-                nickname = lib.get("nickname", "")
-                lib_path = lib.get("path", "")
-                lib_type = lib.get("type", "sym")
-                try:
-                    if lib_type == "sym":
-                        fixes = analyzer.fix_symbol_library(lib_path)
-                    else:
-                        p = Path(lib_path)
-                        if p.is_dir():
-                            details = analyzer.fix_footprint_directory(p)
-                            fixes = sum(details.values())
-                        elif p.is_file():
-                            fixes = analyzer.fix_footprint(p)
-                        else:
-                            results.append({
-                                "nickname": nickname,
-                                "type": lib_type,
-                                "fixes_applied": 0,
-                                "error": f"Path not found: {lib_path}",
-                            })
-                            continue
-                    total_fixed += fixes
-                    results.append({
-                        "nickname": nickname,
-                        "type": lib_type,
-                        "fixes_applied": fixes,
-                    })
-                except Exception as inner_exc:
-                    results.append({
-                        "nickname": nickname,
-                        "type": lib_type,
-                        "fixes_applied": 0,
-                        "error": str(inner_exc),
-                    })
-            return {
-                "success": True,
-                "total_fixed": total_fixed,
-                "results": results,
-            }
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "total_fixed": 0}
-
 
 def get_frontend_path() -> Optional[Path]:
     """Return the built frontend directory (``dist``), or ``None``."""
@@ -6870,6 +4791,7 @@ npm run build</pre>
 
 
 _DOCK_TITLE = "KiAssist dock"
+_DOCK_VIEWS = frozenset({"", "chat", "parts", "board", "check"})
 _REVIEW_TITLE = "KiAssist review"
 
 
@@ -6941,6 +4863,21 @@ def _acquire_single_instance_lock() -> Optional[Any]:
     return fh
 
 
+def _show_running_dock(port: int) -> bool:
+    """Ask a KiAssist that runs already to show its dock at the board.  Says if it did."""
+    question = urllib.request.Request(
+        f"http://127.0.0.1:{port}/api/open_dock", data=b'["board"]',
+        headers={"Authorization": f"Bearer {server_key()}", "Content-Type": "application/json"},
+    )
+    try:
+        # Without the proxy that the system may have.
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(question, timeout=10) as answer:
+            return bool(json.load(answer)["result"]["success"])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        logger.info("No KiAssist answered on port %d: %s", port, exc)
+        return False
+
+
 def main():
     """Main entry point for the application."""
     import argparse
@@ -6952,7 +4889,12 @@ def main():
                         help="Vite dev server URL (default: %(default)s)")
     parser.add_argument("--debug", action="store_true",
                         help="Verbose logging and browser DevTools (right-click > Inspect)")
+    parser.add_argument(SHOW_DOCK, action="store_true",
+                        help="Show the dock at the board, in the KiAssist that runs already if there is one")
     args = parser.parse_args()
+    port = int(os.environ.get("KIASSIST_PORT") or DEFAULT_PORT)
+    if args.dock and _show_running_dock(port):
+        return
 
     debug = args.debug or os.environ.get("KIASSIST_DEBUG") == "1"
     log_file = setup_logging(debug=debug)
@@ -6980,9 +4922,10 @@ def main():
     api._dev_url = dev_url
     api.server = LocalServer(
         api, get_frontend_path(), key=server_key(),
-        port=int(os.environ.get("KIASSIST_PORT") or DEFAULT_PORT), dev_origin=dev_url,
+        port=port, dev_origin=dev_url,
     )
     api.server.start()
+    threading.Thread(target=kicad_setup.refresh_button, name="board-button", daemon=True).start()
 
     window = create_window(api.server, dev_url)
 
@@ -6993,6 +4936,8 @@ def main():
         api.shutdown()
 
     window.events.closed += close_everything
+    if args.dock:
+        api.open_dock("board")
 
     # private_mode=False keeps localStorage between sessions.
     storage_dir = str(kiassist_home() / "webview_data")

@@ -6,7 +6,7 @@ import logging
 import os
 import tempfile
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -31,6 +31,9 @@ _MAX_MARKS = 40
 _COLORS = {"added": (22, 163, 74), "changed": (37, 99, 235), "removed": (220, 38, 38)}
 
 
+_FRONT, _BACK, _NEW_PARTS = "Board, front", "Board, back", "New parts"
+
+
 @dataclass(frozen=True)
 class Picture:
     """One sheet or board.  Lengths are millimetres from the page corner."""
@@ -46,7 +49,7 @@ class Picture:
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "title": self.title,
+            "title": self.title, "board": self.title in (_FRONT, _BACK, _NEW_PARTS),
             "image": data_url(self.png),
             "width": self.width, "height": self.height, "view": list(self.view),
             "marks": [
@@ -135,7 +138,21 @@ def sheet_pictures(root: Path, sheets: Dict[str, Any], changes: ChangeSet) -> Li
     return pictures
 
 
-def board_picture(board: Path, changes: ChangeSet) -> Picture:
+def board_pictures(board: Path, changes: ChangeSet, apart: Sequence[Item] = ()) -> List[Picture]:
+    """Draw what *changes* touches on a board.
+
+    Args:
+        apart: New items that are not where they will stay.  They get a picture of their own.
+    """
+    if not apart:
+        return [_board_picture(board, changes)] if changes else []
+    away = {item.id for item in apart}
+    pictures = [replace(_board_picture(board, ChangeSet(tuple(apart))), title=_NEW_PARTS)]
+    rest = ChangeSet(tuple(item for item in changes.created if item.id not in away), changes.removed, changes.updated)
+    return [*pictures, _board_picture(board, rest)] if rest else pictures
+
+
+def _board_picture(board: Path, changes: ChangeSet) -> Picture:
     """Draw a board seen from the side with most of the changes."""
     from kipy.proto.board.board_types_pb2 import BoardLayer
     from kipy.util.board_layer import canonical_name
@@ -154,7 +171,7 @@ def _board_png(board: Path, from_back: bool, dpi: int, inner: Sequence[str] = ()
         "pcb", "export", "png", "--dpi", str(dpi), "--use-theme-background",
         "--layers", f"{far}.Cu", "--common-layers", ",".join([f"{near}.Cu", *inner, f"{near}.Silkscreen", "Edge.Cuts"]),
     ], board)
-    return "Board, back" if from_back else "Board, front", png
+    return _BACK if from_back else _FRONT, png
 
 
 def design_picture(

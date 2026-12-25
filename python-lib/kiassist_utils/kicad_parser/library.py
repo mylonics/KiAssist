@@ -109,6 +109,38 @@ def _kicad_config_dir() -> Path:
     return latest if latest else base / "10.0"
 
 
+def _documents_folder() -> Path:
+    """Return the user's folder for documents, which Windows lets them move."""
+    if platform.system() == "Windows":
+        import winreg
+
+        try:
+            with winreg.OpenKey(  # type: ignore[attr-defined]
+                winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",  # type: ignore[attr-defined]
+            ) as key:
+                return Path(os.path.expandvars(winreg.QueryValueEx(key, "Personal")[0]))  # type: ignore[attr-defined]
+        except OSError:
+            pass
+    return Path.home() / "Documents"
+
+
+def kicad_documents_dir() -> Path:
+    """Return the folder in which KiCad keeps the user's own libraries and plugins."""
+    desktop = platform.system() in ("Windows", "Darwin")
+    if override := os.environ.get("KICAD_DOCUMENTS_HOME", ""):
+        base = Path(override)
+    elif desktop:
+        base = _documents_folder()
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    return base / ("KiCad" if desktop else "kicad") / _kicad_config_dir().name
+
+
+def is_from_kicad(uri: str) -> bool:
+    """Say if a library in KiCad's list is one of those that come with KiCad."""
+    return bool(re.match(r"\$\{KICAD\d*_(?:SYMBOL|FOOTPRINT)_DIR\}", uri))
+
+
 def _kicad_install_share_dir() -> Optional[Path]:
     """Attempt to locate the KiCad installation share directory.
 

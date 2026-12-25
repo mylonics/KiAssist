@@ -24,7 +24,7 @@ from ..kicad_parser.footprint import bare_footprint
 from ..kicad_parser.library import model_is_lost, user_variables
 from ..kicad_parser.models import Position, Effects, Property
 from ..kicad_parser.sexpr import parse, serialize, QStr
-from .models import ImportedComponent, ImportResult
+from .models import ImportedComponent
 
 logger = logging.getLogger(__name__)
 
@@ -68,9 +68,10 @@ def _apply_fields_to_symbol(sym: SymbolDef, component: ImportedComponent) -> Non
 
     # Wipe all existing properties so only GUI-visible fields survive.  The
     # two that show on the sheet keep the place the symbol gave them, and
-    # KiCad's own notes stay: search words, fitting footprints, fixed units.
+    # KiCad's own notes stay: search words, fitting footprints, fixed units,
+    # and what a simulation needs.
     kept = {"Reference", "Value", "ki_keywords", "ki_fp_filters", "ki_locked"}
-    sym.properties = [prop for prop in sym.properties if prop.key in kept and not prop.private]
+    sym.properties = [prop for prop in sym.properties if (prop.key in kept or prop.key.startswith("Sim.")) and not prop.private]
 
     # KiCad built-in fields (always present)
     _update_or_append(sym, "Reference", fs.reference or "U", hidden=False)

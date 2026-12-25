@@ -3,8 +3,9 @@
 import { computed, onMounted } from 'vue';
 import type { BomLine } from '../../types/backend';
 import { useDesign } from '../../composables/useDesign';
+import { useWindow } from '../../composables/useWindow';
 
-const emit = defineEmits<{ ask: [text: string] }>();
+const { ask } = useWindow();
 const design = useDesign();
 const { bom, boards, busy, outdated, savedAs } = design;
 onMounted(() => { if (!bom.value && !busy.value) void design.loadBom(false); });
@@ -16,23 +17,23 @@ const names = (line: BomLine) => (line.references.length > 6
 
 /** The user picks a suggested part; the assistant enters it as a draft. */
 function choose(line: BomLine, suggestion: { mpn: string; lcsc: string; manufacturer: string }) {
-  emit('ask', `Enter the part ${suggestion.manufacturer} ${suggestion.mpn} (LCSC ${suggestion.lcsc}) into ${line.references.join(', ')} as a draft. `
+  ask(`Enter the part ${suggestion.manufacturer} ${suggestion.mpn} (LCSC ${suggestion.lcsc}) into ${line.references.join(', ')} as a draft. `
     + 'Use the fields that the other parts of this design use for part numbers. Change nothing else.');
 }
 </script>
 
 <template>
-  <section>
+  <section class="stack">
     <form class="row" @submit.prevent="design.loadBom(Boolean(bom?.cost))">
-      <label>Boards <input v-model.number="boards" class="field number" type="number" min="1" max="100000" required /></label>
-      <button v-if="changed || outdated.parts" class="button primary" :disabled="busy">Update</button>
+      <label class="row">Boards <input v-model.number="boards" class="field short" type="number" min="1" max="100000" required></label>
+      <button v-if="changed || outdated.parts" class="primary" :disabled="busy">Update</button>
       <button
-        type="button" class="button" :disabled="busy || !boards"
+        type="button" :disabled="busy || !boards"
         title="Only part numbers are sent, or value and size such as “100nF 0402”."
         @click="design.loadBom(true)"
       >Look up stock and prices at JLCPCB</button>
     </form>
-    <p v-if="outdated.parts && bom" class="notice">The design changed after this list was made.</p>
+    <p v-if="outdated.parts && bom" class="warning">The design changed after this list was made.</p>
     <template v-if="bom">
       <p v-if="!bom.lines.length">There are no parts to buy.</p>
       <template v-else>
@@ -46,7 +47,7 @@ function choose(line: BomLine, suggestion: { mpn: string; lcsc: string; manufact
             <template v-else>JLCPCB has no price for any of them.</template>
           </template>
         </p>
-        <details v-if="bom.missing.length" class="notice" :open="bom.missing.length < 4">
+        <details v-if="bom.missing.length" class="warning" :open="bom.missing.length < 4">
           <summary>Missing for an order ({{ bom.missing.length }})</summary>
           <ul class="lines"><li v-for="line in bom.missing" :key="line">{{ line }}</li></ul>
         </details>
@@ -60,7 +61,7 @@ function choose(line: BomLine, suggestion: { mpn: string; lcsc: string; manufact
             </thead>
             <tbody>
               <tr v-for="line in bom.lines" :key="line.references[0]">
-                <td><button class="link names" :title="line.references.join(', ')" @click="design.show(line.references)">{{ names(line) }}</button></td>
+                <td><button type="button" class="link names" :title="line.references.join(', ')" @click="design.show(line.references)">{{ names(line) }}</button></td>
                 <td>{{ line.value }}<div class="quiet">{{ line.footprint.split(':').pop() }}</div></td>
                 <td>
                   <a v-if="line.offer?.url" :href="line.offer.url" target="_blank" rel="noopener">{{ line.mpn || line.offer.mpn }}</a>
@@ -69,12 +70,12 @@ function choose(line: BomLine, suggestion: { mpn: string; lcsc: string; manufact
                   <div v-if="line.note" class="quiet">{{ line.note }}</div>
                   <div v-for="suggestion in line.suggestions" :key="suggestion.lcsc" class="row">
                     <span>{{ suggestion.mpn }} <span class="quiet">{{ suggestion.manufacturer }}, {{ suggestion.stock.toLocaleString() }} in stock</span></span>
-                    <button class="button small" @click="choose(line, suggestion)">Use it</button>
+                    <button type="button" @click="choose(line, suggestion)">Use it</button>
                   </div>
                 </td>
                 <td class="number">{{ line.needed.toLocaleString() }}</td>
                 <template v-if="bom.cost">
-                  <td :class="['number', { short: line.offer && !line.offer.enough_stock }]">{{ line.offer ? line.offer.stock.toLocaleString() : '' }}</td>
+                  <td :class="['number', { bad: line.offer && !line.offer.enough_stock }]">{{ line.offer ? line.offer.stock.toLocaleString() : '' }}</td>
                   <td class="number">{{ line.offer?.cost != null ? money(line.offer.cost) : '' }}</td>
                 </template>
               </tr>
@@ -87,29 +88,20 @@ function choose(line: BomLine, suggestion: { mpn: string; lcsc: string; manufact
         <ul class="lines"><li v-for="line in bom.not_placed" :key="line.references[0]">{{ line.references.join(', ') }} <span class="quiet">{{ line.value }}</span></li></ul>
       </details>
       <div v-if="bom.lines.length" class="row">
-        <button class="button" :disabled="busy" @click="design.saveBom('general')">Save as CSV</button>
-        <button class="button" :disabled="busy" @click="design.saveBom('jlcpcb')">Save for JLCPCB</button>
+        <button type="button" :disabled="busy" @click="design.saveBom('general')">Save as CSV</button>
+        <button type="button" :disabled="busy" @click="design.saveBom('jlcpcb')">Save for JLCPCB</button>
         <span v-if="savedAs" class="quiet" role="status" :title="savedAs">Saved as {{ savedAs.split(/[\\/]/).pop() }} in the project's folder</span>
       </div>
     </template>
   </section>
 </template>
 
-<style scoped src="./design.css"></style>
 <style scoped>
-.names {
-  text-align: left;
+td .row {
+  justify-content: space-between;
+  margin-top: 4px;
 }
-.short {
-  color: #b91c1c;
-  font-weight: 600;
-}
-@media (prefers-color-scheme: dark) {
-  .short {
-    color: #f87171;
-  }
-}
-a {
-  color: var(--accent-color);
+td .row button {
+  flex: none;
 }
 </style>

@@ -107,8 +107,8 @@ GROUPS: Dict[str, ToolGroup] = {
     ),
     "part_import": ToolGroup(
         "find a part by what it has to do, with stock and price; look up a part number and import its symbol, "
-        "footprint and 3D model",
-        ("part_search", "part_lookup", "part_import"),
+        "footprint and 3D model, or draw the symbol from the datasheet when there is none",
+        ("part_search", "part_lookup", "part_import", "part_draw"),
     ),
     "project": ToolGroup(
         "requirements of the user that every draft is checked against, bill of materials and design rules, "

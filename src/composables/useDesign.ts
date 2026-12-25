@@ -1,5 +1,5 @@
 /**
- * What the design view shows: checks, supplies, parts, orders and versions of
+ * What the design page shows: checks, supplies, parts, orders and versions of
  * the open project.  Shared by its tabs, so that changing tabs loses nothing.
  */
 import { reactive, ref, shallowRef } from 'vue';
@@ -10,10 +10,9 @@ import type {
 import { onEvent } from '../shared/backend';
 import { getApi, normalizeError } from './useApi';
 
-export type DesignTab = 'check' | 'supplies' | 'parts' | 'order' | 'versions';
+export type DesignTab = 'overview' | 'check' | 'board' | 'parts' | 'order' | 'versions' | 'supplies';
 
-const isOpen = ref(false);
-const tab = ref<DesignTab>('check');
+const tab = ref<DesignTab>('overview');
 /** Something that takes a while is running; only one thing at a time. */
 const busy = ref(false);
 /** What it is doing. */
@@ -40,6 +39,8 @@ const accepted = ref<Record<string, string>>({});
 const orderFiles = shallowRef<OrderPackage | null>(null);
 
 const versions = shallowRef<DesignVersion[] | null>(null);
+/** Why there are none, such as a project without Git. */
+const noVersions = ref('');
 const comparison = shallowRef<Comparison | null>(null);
 
 async function attempt<T extends ApiResult>(work: (api: BackendApi) => Promise<T>): Promise<T | null> {
@@ -87,26 +88,21 @@ function forget() {
   accepted.value = {};
   orderFiles.value = null;
   versions.value = null;
+  noVersions.value = '';
   comparison.value = null;
   error.value = '';
   Object.assign(outdated, { check: false, supplies: false, parts: false, order: false });
 }
 
-async function open(at?: DesignTab) {
-  if (at) tab.value = at;
-  isOpen.value = true;
-  await loadCheck();
-}
-
 function handleEvent(event: BackendEvent) {
   switch (event.type) {
     case 'state':
-      if (isOpen.value) void loadCheck();
+      void loadCheck();
       break;
     case 'project':
       forget();
       review.value = null;
-      if (isOpen.value) void loadCheck();
+      void loadCheck();
       break;
     case 'review':
       review.value = event.review;
@@ -115,9 +111,12 @@ function handleEvent(event: BackendEvent) {
     case 'job':
       stage.value = event.stage;
       break;
+    case 'run_finished': // the assistant may have kept a requirement
+      void loadCheck();
+      break;
     case 'draft': // was placed or taken back
       Object.assign(outdated, { supplies: true, parts: true, order: true });
-      if (isOpen.value) void loadCheck();
+      void loadCheck();
       break;
   }
 }
@@ -173,6 +172,9 @@ async function makeOrder(options: { jlcpcb: boolean; drawing: boolean; step: boo
 
 async function loadVersions() {
   versions.value = (await job(api => api.list_design_versions()))?.versions ?? [];
+  // The overview asks too, and a project without Git is no error there.
+  noVersions.value = error.value;
+  error.value = '';
 }
 
 async function compareWith(version: string) {
@@ -182,10 +184,9 @@ async function compareWith(version: string) {
 
 export function useDesign() {
   return {
-    isOpen, tab, busy, stage, error, outdated, review, requirements, rails, parts, pinoutOf, pins, boards, bom,
-    savedAs, orderCheck, accepted, orderFiles, versions, comparison,
-    open, loadCheck, loadSupplies, loadPins, loadBom, saveBom, checkOrder, makeOrder, loadVersions, compareWith,
-    close: () => { isOpen.value = false; },
+    tab, busy, stage, error, outdated, review, requirements, rails, parts, pinoutOf, pins, boards, bom,
+    savedAs, orderCheck, accepted, orderFiles, versions, noVersions, comparison,
+    loadCheck, loadSupplies, loadPins, loadBom, saveBom, checkOrder, makeOrder, loadVersions, compareWith,
     stop: () => attempt(api => api.cancel_design_job()),
     startCheck: (withModel: boolean) => attempt(api => api.start_review(withModel)),
     stopCheck: () => attempt(api => api.cancel_review()),

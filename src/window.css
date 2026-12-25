@@ -1,0 +1,306 @@
+/* KiAssist's main window: its frame, and what its pages are built from. */
+#app {
+  height: 100%;
+}
+
+h2 {
+  font-size: 16px;
+}
+
+h4 {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+button {
+  padding: 5px 11px;
+}
+
+select {
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+a {
+  text-underline-offset: 2px;
+}
+
+table {
+  border-collapse: collapse;
+}
+
+th,
+td {
+  padding: 5px 12px 5px 0;
+  border-bottom: 1px solid var(--line);
+  text-align: start;
+  vertical-align: top;
+}
+
+th {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+td.number,
+th.number {
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Tables scroll on their own when the window is narrow. */
+.scroll {
+  overflow-x: auto;
+}
+
+.scroll > table {
+  width: 100%;
+}
+
+.lines li {
+  padding: 2px 0;
+  overflow-wrap: anywhere;
+}
+
+summary {
+  cursor: pointer;
+}
+
+details > summary + * {
+  margin-top: 6px;
+}
+
+.good {
+  color: var(--good);
+}
+
+.bad {
+  color: var(--bad);
+}
+
+.warn {
+  color: var(--warn);
+}
+
+.row {
+  gap: 8px;
+}
+
+/* The text beside a button wraps, not the button. */
+.row > button:not(.link) {
+  flex: none;
+}
+
+.push {
+  margin-inline-start: auto;
+}
+
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+
+.field.short {
+  flex: none;
+  width: 80px;
+}
+
+.dot.err {
+  background: var(--bad);
+}
+
+.dot.warning {
+  padding: 0;
+  border: 0;
+  background: var(--warn);
+}
+
+/* ------------------------------------------------------------- the frame */
+
+.window {
+  display: grid;
+  grid-template-columns: 176px minmax(0, 1fr);
+  height: 100%;
+}
+
+.window.with-log {
+  grid-template-columns: 176px minmax(0, 1fr) 360px;
+}
+
+.window > main {
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* A page of one column that scrolls. */
+.page {
+  display: grid;
+  align-content: start;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  padding: 16px 20px;
+  overflow-y: auto;
+}
+
+.page > * {
+  max-width: 1040px;
+}
+
+.stack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+/* A list on the left, and what is chosen there on the right. */
+.two {
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr);
+  min-height: 0;
+}
+
+.two > nav {
+  padding: 12px 8px;
+  overflow-y: auto;
+  border-inline-end: 1px solid var(--line);
+}
+
+.two > nav button {
+  display: block;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.two > nav button[aria-current] {
+  background: var(--tint);
+}
+
+.two > nav button:focus-visible {
+  outline-offset: -2px;
+}
+
+.two > nav h4 {
+  padding: 10px 10px 2px;
+}
+
+.two > div {
+  display: grid;
+  align-content: start;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  padding: 16px 20px;
+  overflow-y: auto;
+}
+
+.two > div > * {
+  max-width: 860px;
+}
+
+/* Lines with a button at the end. */
+.list {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.list > li {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 9px 12px;
+}
+
+.list > li + li {
+  border-top: 1px solid var(--line);
+}
+
+.list > li > button {
+  flex: none;
+}
+
+.list .what {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.list .state {
+  flex: none;
+  width: 108px;
+  font-weight: 600;
+}
+
+/* A switch. */
+input[role='switch'] {
+  flex: none;
+  appearance: none;
+  width: 30px;
+  height: 18px;
+  margin: 0;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--muted);
+  cursor: pointer;
+}
+
+/* It has no line of text to stand on. */
+.option > input[role='switch'] {
+  align-self: start;
+  margin-top: 1px;
+}
+
+input[role='switch']::before {
+  content: '';
+  display: block;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--bg);
+}
+
+input[role='switch']:checked {
+  background: var(--accent);
+}
+
+input[role='switch']:checked::before {
+  margin-inline-start: 12px;
+}
+
+dialog {
+  width: min(980px, calc(100vw - 48px));
+  max-width: none;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  color: inherit;
+}
+
+dialog::backdrop {
+  background: rgb(0 0 0 / 0.4);
+}
+
+dialog > .inner {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 14px 16px;
+}
+
+/* What is being done, with a way to stop it. */
+.working {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--raised);
+}

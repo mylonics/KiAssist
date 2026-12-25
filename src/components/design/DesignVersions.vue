@@ -2,10 +2,10 @@
 /** What changed in the design since an earlier version. */
 import { onMounted, ref } from 'vue';
 import { useDesign } from '../../composables/useDesign';
-import MarkedPicture from '../MarkedPicture.vue';
+import MarkedPicture from '../chat/MarkedPicture.vue';
 
 const design = useDesign();
-const { versions, comparison, busy } = design;
+const { versions, noVersions, comparison, busy } = design;
 onMounted(() => { if (!versions.value && !busy.value) void design.loadVersions(); });
 
 const against = ref('commit');
@@ -14,11 +14,11 @@ const day = (date: string) => new Date(date).toLocaleDateString(undefined, { dat
 </script>
 
 <template>
-  <section>
+  <section class="stack">
     <form class="row" @submit.prevent="design.compareWith(against)">
-      <label class="grow">
+      <label class="row grow">
         Compare the design with
-        <select v-model="against" class="field wide">
+        <select v-model="against" class="field">
           <option value="commit">the last commit</option>
           <option value="saved">what is saved, when KiCad has changes that are not</option>
           <optgroup v-if="versions?.length" label="Commits that changed the design">
@@ -26,16 +26,17 @@ const day = (date: string) => new Date(date).toLocaleDateString(undefined, { dat
           </optgroup>
         </select>
       </label>
-      <button class="button primary" :disabled="busy">Compare</button>
+      <button class="primary" :disabled="busy">Compare</button>
     </form>
+    <p v-if="noVersions" class="quiet">{{ noVersions }}</p>
 
     <template v-if="comparison">
       <p><b>{{ comparison.same ? 'Nothing changed' : 'What changed' }}</b> <span class="quiet">from {{ comparison.before }} to {{ comparison.after }}</span></p>
-      <p v-for="note in comparison.notes" :key="note" class="notice">{{ note }}</p>
+      <p v-for="note in comparison.notes" :key="note" class="warning">{{ note }}</p>
       <figure v-for="picture in comparison.pictures" :key="picture.title">
         <figcaption class="row">
           <b>{{ picture.title }}</b>
-          <button class="link" @click="whole = !whole">{{ whole ? 'Zoom to the change' : 'Whole page' }}</button>
+          <button type="button" class="link" @click="whole = !whole">{{ whole ? 'Zoom to the change' : 'Whole page' }}</button>
         </figcaption>
         <div class="pair">
           <div><span class="quiet">Before</span>
@@ -61,22 +62,21 @@ const day = (date: string) => new Date(date).toLocaleDateString(undefined, { dat
   </section>
 </template>
 
-<style scoped src="./design.css"></style>
 <style scoped>
 .grow {
   flex: 1;
   flex-wrap: wrap;
+  min-width: 0;
 }
 select {
+  flex: 0 1 auto;
+  width: auto;
   max-width: 100%;
-}
-figure {
-  margin: 0;
 }
 .pair {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr));
-  gap: 0.5rem;
-  margin-top: 0.25rem;
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  gap: 8px;
+  margin-top: 4px;
 }
 </style>

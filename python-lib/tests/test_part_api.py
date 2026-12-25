@@ -6,14 +6,13 @@ import base64
 import json
 import shutil
 from contextlib import contextmanager
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from kipy.errors import ApiError
 from kipy.proto.common import ApiStatusCode
 
-from kiassist_utils import part_api
+from kiassist_utils import loading_api, part_api
 from kiassist_utils.importer import part_lookup
 from kiassist_utils.importer.models import ImportResult
 from kiassist_utils.importer.part_library import panel_folders, project_target, save_part
@@ -31,7 +30,9 @@ def window(api, project, monkeypatch):  # noqa: F811
     (project / "psu.kicad_sch").write_text("(kicad_sch)")
     api._current_project_path = str(project)
     monkeypatch.setattr(api, "_start_library_index", lambda rebuild=False: None)
-    monkeypatch.setattr(part_api, "_pictures", lambda part: (["data:symbol"], "data:footprint"))
+    monkeypatch.setattr(loading_api, "_pictures", lambda part: (["data:symbol"], "data:footprint"))
+    monkeypatch.setattr(loading_api, "find_same", lambda *_: "")
+    monkeypatch.setattr(loading_api, "current_index", lambda folder: SimpleNamespace())
     monkeypatch.setattr(api, "_placed", lambda path, lib_id: [])
     return api
 
@@ -88,7 +89,8 @@ class TestLoading:
 
     def test_only_the_last_ones_are_kept(self, window, shop):
         first = _load(window, shop, _part("P0"))["id"]
-        for number in range(1, part_api._KEPT + 1):
+        window._loaded.update({str(number): window._loaded[first] for number in range(loading_api._KEPT - 1)})
+        for number in (1, 2):
             last = _load(window, shop, _part(f"P{number}"))["id"]
         assert "Open it again" in window.save_loaded_part(first)["error"]
         assert window.save_loaded_part(last)["success"]
@@ -160,15 +162,17 @@ class TestSaving:
         shown = _load(window, shop, _part())
         assert window.save_loaded_part(shown["id"])["lib_id"] == "kiassist_parts:X1"
         # What was fetched stays as it was, so it can be saved into another project.
-        assert window._loaded_part(shown["id"]).part.fields.footprint == ""
-        assert window.save_loaded_part(shown["id"])["lib_id"] == "kiassist_parts:X1_2"
-        assert window.save_loaded_part(shown["id"], True)["lib_id"] == "kiassist_parts:X1"
+        assert window._loaded_part(shown["id"]).fields.footprint == ""
+        asked = window.save_loaded_part(shown["id"])
+        assert not asked["success"] and asked["comparison"]["there"] == "kiassist_parts:X1"
+        saved = [window.save_loaded_part(shown["id"], "", answer)["lib_id"] for answer in ("both", "both", "replace", "use", "update")]
+        assert saved == ["kiassist_parts:X1_2", "kiassist_parts:X1_3", *["kiassist_parts:X1"] * 3]
 
     def test_mismatch_is_saved_only_on_purpose(self, window, shop, project):  # noqa: F811
         shown = _load(window, shop, _part(pads="1"))
         assert "do not match" in window.save_loaded_part(shown["id"])["error"]
         assert not (project / "RemoteLibrary").exists()
-        assert window.save_loaded_part(shown["id"], False, True)["success"]
+        assert window.save_loaded_part(shown["id"], allow_pin_mismatch=True)["success"]
 
     def test_without_a_project(self, window, shop):
         shown = _load(window, shop, _part())
@@ -242,7 +246,7 @@ class TestPlacing:
             [{"action": "add_symbol", "lib_id": "kiassist_parts:X1", "unit": 1, "reference": "U1", "sheet": "/Power/"}],
         ]
         # Again, with the one that is there now.
-        window.place_loaded_part(_load(window, shop, _part())["id"], "", "use")
+        window.place_loaded_part(_load(window, shop, _part())["id"], existing="use")
         assert made[1] == made[0]
 
     def test_a_symbol_that_is_not_there(self, window, made):

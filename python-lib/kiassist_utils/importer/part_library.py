@@ -31,7 +31,7 @@ from ..kicad_parser.symbol_lib import SymbolLibrary
 from .library_writer import (
     _safe_fp_name, _safe_sym_name, name_models, write_footprint_to_library, write_symbol_to_library,
 )
-from .models import ImportedComponent, ImportResult
+from .models import ImportedComponent
 from .pin_pads import check_pins_and_pads
 
 logger = logging.getLogger(__name__)
@@ -465,24 +465,6 @@ def panel_assets_of(name: str, project_dir: str | os.PathLike) -> List[Dict[str,
         raise KiCadError(f"There is no {name} in {folders.nickname} any more.")
     alone = SymbolLibrary(library.version, library.generator, library.generator_version, [symbol])
     return [_asset("symbol", name, alone.to_text().encode("utf-8"))]
-
-
-def commit_import(
-    component: ImportedComponent, target_sym_lib: Optional[str | Path], target_fp_lib_dir: Optional[str | Path],
-    models_dir: Optional[str | Path] = None, overwrite: bool = False, project_dir: Optional[str | Path] = None,
-) -> ImportResult:
-    """Save *component* into the libraries at these paths; without any, nothing is saved."""
-    try:
-        target = named_target(
-            LibraryDiscovery(project_dir=project_dir), project_dir, symbols=str(target_sym_lib or ""),
-            footprints=str(target_fp_lib_dir or ""), models_dir=models_dir or "",
-        )
-        how: Existing = "replace" if overwrite else "add"
-        saved = save_part(component, target, symbol=how, footprint=how, model=how, allow_pin_mismatch=True)
-    except KiCadError as exc:
-        return ImportResult(success=False, component=component, error=str(exc))
-    component.model_paths = [Path(path) for path in saved.model_paths]
-    return ImportResult(success=True, component=component, warnings=saved.warnings if target_sym_lib or target_fp_lib_dir else [])
 
 
 def _in_project(library: Library, target: Target) -> bool:

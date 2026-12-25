@@ -1,27 +1,14 @@
 /** Finding a part and putting it into the schematic, starting from what is selected there. */
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { inKiCad } from '../shared/kicadPanel';
+import { connectRequest, count, isPartNumber, listed, money, pinsAndPads, unitName, type Outcome } from '../shared/partWork';
 import type { FoundPart, LoadedPart, PartSearch, SelectedPart } from '../types/backend';
-import { isPartNumber, useParts, type Outcome } from './partsStore';
+import { board } from './boardStore';
+import { useParts } from './partsStore';
+import { hindrance, useDescribed, useSelected } from './selected';
 import { useDock } from './store';
 
-const money = (amount: number) => amount.toLocaleString(undefined, {
-  style: 'currency', currency: 'USD', maximumFractionDigits: amount < 0.1 ? 4 : 2,
-});
-
-/** "R1, R2 and R3" */
-const listed = (names: string[]) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`);
-
-const count = (number: number, what: string) => `${number} ${what}${number === 1 ? '' : 's'}`;
-
 const prefixOf = (reference: string) => reference.replace(/\d.*$/, '');
-
-/** The references of the parts that are selected in KiCad. */
-function useSelected(): string[] {
-  const { selection } = useDock();
-  const found = (selection?.items ?? []).filter(item => item.kind === 'symbol' || item.kind === 'footprint');
-  return [...new Set(found.map(item => item.reference ?? ''))].filter(reference => reference && !reference.startsWith('#'));
-}
 
 /** What KiCad has selected, and a search for it. */
 function Selected({ references }: { references: string[] }) {
@@ -133,7 +120,7 @@ function Pictures({ part }: { part: LoadedPart }) {
         <div className="units" role="group" aria-label="Unit of the symbol">
           {units.map((_, index) => (
             <button type="button" key={index} aria-pressed={index === unit} onClick={() => setUnit(index)}>
-              {String.fromCharCode(65 + index)}
+              {unitName(index)}
             </button>
           ))}
         </div>
@@ -162,7 +149,7 @@ function Card({ part }: { part: LoadedPart }) {
       {part.mismatch ? <p className="problem">{part.mismatch}</p> : (
         <ul className="facts">
           {part.has_symbol && part.has_footprint && (
-            <li className="good">{part.pins === part.pads ? `${count(part.pins, 'pin')} match ${count(part.pads, 'pad')}` : `All ${count(part.pins, 'pin')} have a pad`}</li>
+            <li className="good">{pinsAndPads(part)}</li>
           )}
           {!part.has_footprint && <li className="missing">No footprint</li>}
           {part.has_model ? <li className="good">3D model</li> : <li className="missing">No 3D model</li>}
@@ -176,13 +163,6 @@ function Card({ part }: { part: LoadedPart }) {
       )}
     </>
   );
-}
-
-/** Why a part cannot be placed now, if there is a reason. */
-function hindrance(dock: ReturnType<typeof useDock>): string {
-  if (!dock.project) return 'Open a project first. The part goes into its library.';
-  if (dock.otherProject) return 'KiCad shows another project than KiAssist. Choose “Work on it” above first.';
-  return '';
 }
 
 /** What is still to be done for a part that is in the schematic now. */
@@ -219,7 +199,7 @@ function Placed({ outcome }: { outcome: Outcome & { kind: 'placed' } }) {
               <li className="split">
                 <span>{free === left.pins ? `The ${count(free, 'pin')}` : `${count(free, 'pin')} of ${left.pins}`} {free > 1 ? 'are' : 'is'} not connected</span>
                 {canAsk && (
-                  <button type="button" onClick={() => dock.ask(`Connect ${reference} to the rest of the schematic, as its datasheet says, and add the parts it needs. Make it a draft.`)}>
+                  <button type="button" onClick={() => dock.ask(connectRequest(reference))}>
                     Draft it
                   </button>
                 )}
@@ -228,7 +208,7 @@ function Placed({ outcome }: { outcome: Outcome & { kind: 'placed' } }) {
             {left.hasBoard && (
               <li className="split">
                 <span>{reference} is not on the board</span>
-                {canAsk && <button type="button" onClick={() => dock.ask('Update the board from the schematic, as a draft.')}>Draft it</button>}
+                <button type="button" onClick={() => { dock.show('board'); void board.draftUpdate(); }}>Draft it</button>
               </li>
             )}
           </ul>
@@ -253,15 +233,10 @@ function Used({ outcome }: { outcome: Outcome & { kind: 'used' } }) {
 }
 
 export function Parts() {
-  const dock = useDock();
   const parts = useParts();
-  const references = useSelected();
+  const references = useDescribed();
   const { outcome, part, found } = parts;
   const names = references.join(' ');
-  useEffect(() => {
-    const timer = setTimeout(() => void parts.look(names ? names.split(' ') : []), 250);
-    return () => clearTimeout(timer);
-  }, [parts, names, dock.project]);
   const justPlaced = outcome?.kind === 'placed' && names === outcome.reference;
   const done = outcome?.kind === 'placed' || outcome?.kind === 'used';
   return (
@@ -288,8 +263,9 @@ export function Parts() {
 function Place({ part, near }: { part: LoadedPart; near: string }) {
   const parts = useParts();
   const dock = useDock();
-  const { selected, warnings, outcome } = parts;
-  const reason = hindrance(dock);
+  const { selected, warnings, outcome, comparison } = parts;
+  const reason = hindrance(dock) || parts.targetProblem;
+  const where = parts.intoProject ? `this project, ${parts.library}` : parts.library;
   // The number of a resistor does not belong into a chip.
   const same = selected && selected.references.every(reference => prefixOf(reference) === part.prefix) ? selected : null;
   const open = dock.documents.some(document => document.kind === 'schematic');
@@ -297,7 +273,7 @@ function Place({ part, near }: { part: LoadedPart; near: string }) {
   if (!part.has_symbol) {
     return (
       <>
-        <p>There is no symbol for {part.name} here. KiAssist’s window can take one from a ZIP file of the maker or a CAD library.</p>
+        <p>There is no symbol for {part.name} here. KiAssist’s window can take one from a file, or have the assistant draw it from the datasheet.</p>
         <div className="actions"><button type="button" onClick={() => dock.openMainWindow()}>Open KiAssist</button></div>
       </>
     );
@@ -309,23 +285,27 @@ function Place({ part, near }: { part: LoadedPart; near: string }) {
       {outcome?.kind === 'saved' && <p role="status"><b>Saved.</b> It is in {outcome.libId.split(':')[0]}.</p>}
       {same && <UseFor selected={same} part={part} />}
       <div className="actions">
-        {part.already_there ? (
+        {parts.alreadyThere ? (
           <>
-            <button type="button" className={same ? '' : 'primary'} disabled={Boolean(reason)} onClick={() => parts.place('use', near)}>{label}</button>
+            <button type="button" className={same ? '' : 'primary'} disabled={Boolean(reason)} onClick={() => parts.place(near, 'use')}>{label}</button>
+            {outcome?.kind !== 'saved' && !inKiCad && Boolean(comparison?.adds.length) && (
+              <button type="button" disabled={Boolean(reason)} onClick={() => parts.place(near, 'update')}>Update it first</button>
+            )}
             {outcome?.kind !== 'saved' && (
-              <button type="button" disabled={Boolean(reason)} onClick={() => parts.place('replace', near)}>Replace it first</button>
+              <button type="button" disabled={Boolean(reason)} onClick={() => parts.place(near, 'replace')}>Replace it first</button>
             )}
           </>
         ) : (
           <>
-            <button type="button" className={same ? '' : 'primary'} disabled={Boolean(reason)} onClick={() => parts.place('', near)}>{label}</button>
+            <button type="button" className={same ? '' : 'primary'} disabled={Boolean(reason)} onClick={() => parts.place(near)}>{label}</button>
             <button type="button" disabled={Boolean(reason)} onClick={() => parts.save()}>Only save</button>
           </>
         )}
       </div>
       {!reason && outcome?.kind !== 'saved' && (
         <p className="quiet">
-          {part.already_there ? `This project has it already, in ${part.library}.` : `Goes into this project, ${part.library}.`}
+          {parts.alreadyThere ? `There is a ${part.name} already, in ${where}.` : `Goes into ${where}.`}
+          {parts.alreadyThere && Boolean(comparison?.adds.length) && ` It lacks this: ${comparison!.adds.join(', ')}.`}
           {!open && !inKiCad && ' The schematic is not open in KiCad, so it goes into its file.'}
         </p>
       )}

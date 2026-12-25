@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Seque
 from ..cancellation import Cancelled, is_cancelled
 from ..importer.library_index import current_index
 from ..importer.part_lookup import jlcpcb_parts
+from ..kicad_parser.library import is_from_kicad
 from .bom import KNOWN_PART, Offer, bill_of_materials, listed, offer_of
 from .circuit import read_circuit
 from .design import find_design
@@ -160,7 +161,7 @@ def _in_libraries(project_dir: Optional[os.PathLike], words: Sequence[str]) -> L
     index = current_index(project_dir)
     own = {
         library["nickname"] for library in index.list_symbol_libraries()
-        if not re.match(r"\$\{KICAD\d*_SYMBOL_DIR\}", library["uri"])
+        if not is_from_kicad(library["uri"])
     }
     found = []
     for symbol in index.symbols_in(own):
@@ -173,6 +174,27 @@ def _in_libraries(project_dir: Optional[os.PathLike], words: Sequence[str]) -> L
                 "footprint": symbol.footprint, "not_said": not_said,
             })
     return sorted(found, key=lambda one: len(one["not_said"]))[:_OWN]
+
+
+def own_parts(
+    words: Sequence[str], path: str | os.PathLike = "",
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
+    """Return what the design and the user's libraries have for *words*, and what could not be looked through."""
+    in_design: List[Dict[str, Any]] = []
+    in_libraries: List[Dict[str, Any]] = []
+    notes: List[str] = []
+    project_dir = None
+    if path:
+        try:
+            project_dir = find_design(path).folder
+            in_design = _in_design(path, words)
+        except KiCadError as exc:
+            notes.append(f"The parts of the design were not looked through: {exc}")
+    try:
+        in_libraries = _in_libraries(project_dir, words)
+    except OSError as exc:
+        notes.append(f"Your libraries were not looked through: {exc}")
+    return in_design, in_libraries, notes
 
 
 # --------------------------------------------------------------- the catalogue
@@ -327,17 +349,7 @@ def search_parts(
 
     # What cannot be read is no reason not to search the rest.
     say("Looking at what you have")
-    project_dir = None
-    if path:
-        try:
-            project_dir = find_design(path).folder
-            result.in_design = _in_design(path, words)
-        except KiCadError as exc:
-            result.notes.append(f"The parts of the design were not looked through: {exc}")
-    try:
-        result.in_libraries = _in_libraries(project_dir, words)
-    except OSError as exc:
-        result.notes.append(f"Your libraries were not looked through: {exc}")
+    result.in_design, result.in_libraries, result.notes = own_parts(words, path)
 
     fitting = _in_catalogue(words, limit, say)
     if max_price is not None:

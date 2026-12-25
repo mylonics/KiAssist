@@ -27,7 +27,7 @@ import uuid as _uuid_mod
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Collection, Dict, List, Optional, Set, Tuple
 
 from ..kicad.libraries import check_library
 from ..kicad.session import KiCadError
@@ -81,6 +81,7 @@ class Issue:
         fixable:     ``True`` when :meth:`LibraryAnalyzer.fix_*` can resolve it.
         fix_action:  Short label for the fix (e.g. ``"add_uuid"``).
         details:     Extra context dict (e.g. expected vs actual values).
+        kind:        What was found, in one word; ``fix_action`` where there is one.
     """
 
     severity: Severity
@@ -90,6 +91,10 @@ class Issue:
     fixable: bool = False
     fix_action: str = ""
     details: Dict[str, Any] = field(default_factory=dict)
+    kind: str = ""
+
+    def __post_init__(self) -> None:
+        self.kind = self.kind or self.fix_action
 
     def __str__(self) -> str:  # pragma: no cover
         fix = " [FIXABLE]" if self.fixable else ""
@@ -717,6 +722,7 @@ def _too_new(entity: str, version: int, known: int) -> Issue:
         category=IssueCategory.VERSION,
         entity=entity,
         message=f"Format {version} is newer than KiCad 11's ({known}), so some findings may be wrong",
+        kind="too_new",
         fixable=False,
         details={"current": version, "known": known},
     )
@@ -744,6 +750,7 @@ class _SymbolChecks:
                 category=IssueCategory.VERSION,
                 entity="<library>",
                 message=f"Written in an older format ({lib.version}). KiCad updates it the next time it saves the library",
+                kind="older_format",
                 fixable=False,
                 details={"current": lib.version},
             ))
@@ -824,6 +831,7 @@ class _SymbolChecks:
                 category=IssueCategory.STRUCTURE,
                 entity="<library>",
                 message=f"Backup file differs: {added} lines added, {removed} lines removed since .bak",
+                kind="other_backup",
                 fixable=False,
                 details={"diff_line_count": len(diff), "added": added, "removed": removed},
             ))
@@ -841,6 +849,7 @@ class _SymbolChecks:
                     category=IssueCategory.NAMING,
                     entity=name,
                     message=f"Duplicate symbol name (appears {count} times)",
+                    kind="duplicate_symbol",
                     fixable=False,
                     details={"count": count},
                 ))
@@ -854,6 +863,7 @@ class _SymbolChecks:
                 category=IssueCategory.NAMING,
                 entity="<unnamed>",
                 message="Symbol has an empty name",
+                kind="no_name",
                 fixable=False,
             ))
             return
@@ -999,6 +1009,7 @@ class _SymbolChecks:
                         category=IssueCategory.PIN,
                         entity=sym.name,
                         message=f"Duplicate pin number '{num}' in unit {unit.unit_number} (x{count})",
+                        kind="duplicate_pin",
                         fixable=False,
                         details={"pin": num, "unit": unit.unit_number, "count": count},
                     ))
@@ -1031,6 +1042,7 @@ class _SymbolChecks:
                     category=IssueCategory.PIN,
                     entity=sym.name,
                     message=f"Pin '{pin.number}' has zero length",
+                    kind="zero_length",
                     fixable=False,
                     details={"pin": pin.number},
                 ))
@@ -1049,6 +1061,7 @@ class _SymbolChecks:
                         category=IssueCategory.UNIT,
                         entity=sym.name,
                         message=f"Unit name '{unit_name}' does not follow '{sym.name}_N_M' convention",
+                        kind="unit_name",
                         fixable=False,
                         details={"unit_name": unit_name, "expected_prefix": prefix},
                     ))
@@ -1062,6 +1075,7 @@ class _SymbolChecks:
                 category=IssueCategory.UNIT,
                 entity=sym.name,
                 message="Symbol has no sub-units (at least _0_1 expected for graphics/pins)",
+                kind="no_units",
                 fixable=False,
             ))
 
@@ -1149,6 +1163,7 @@ class _FootprintChecks:
                 category=IssueCategory.NAMING,
                 entity="<unnamed>",
                 message="Footprint has an empty name",
+                kind="no_name",
                 fixable=False,
             ))
             return
@@ -1174,6 +1189,7 @@ class _FootprintChecks:
                 category=IssueCategory.LAYER,
                 entity=fp.name,
                 message=f"Primary layer '{fp.layer}' is unusual (expected F.Cu or B.Cu)",
+                kind="unusual_layer",
                 fixable=False,
                 details={"layer": fp.layer},
             ))
@@ -1187,6 +1203,7 @@ class _FootprintChecks:
                 category=IssueCategory.PROPERTY,
                 entity=fp.name,
                 message="Missing description (descr)",
+                kind="no_description",
                 fixable=False,
             ))
 
@@ -1199,6 +1216,7 @@ class _FootprintChecks:
                 category=IssueCategory.PROPERTY,
                 entity=fp.name,
                 message="Missing tags",
+                kind="no_tags",
                 fixable=False,
             ))
 
@@ -1216,6 +1234,7 @@ class _FootprintChecks:
                     category=IssueCategory.PAD,
                     entity=fp.name,
                     message=f"{count} pads share the number '{num}'",
+                    kind="shared_number",
                     fixable=False,
                     details={"pad": num, "count": count},
                 ))
@@ -1230,8 +1249,8 @@ class _FootprintChecks:
                     category=IssueCategory.PAD,
                     entity=fp.name,
                     message=f"Pad '{pad.number}' has invalid type '{pad.type}'",
-                    fixable=True,
-                    fix_action="fix_pad_type",
+                    fixable=False,
+                    kind="pad_type",
                     details={"pad": pad.number, "type": pad.type},
                 ))
             if pad.shape not in VALID_PAD_SHAPES:
@@ -1240,8 +1259,8 @@ class _FootprintChecks:
                     category=IssueCategory.PAD,
                     entity=fp.name,
                     message=f"Pad '{pad.number}' has invalid shape '{pad.shape}'",
-                    fixable=True,
-                    fix_action="fix_pad_shape",
+                    fixable=False,
+                    kind="pad_shape",
                     details={"pad": pad.number, "shape": pad.shape},
                 ))
 
@@ -1256,6 +1275,7 @@ class _FootprintChecks:
                     category=IssueCategory.PAD,
                     entity=fp.name,
                     message=f"Pad '{pad.number}' has non-positive size ({w}, {h})",
+                    kind="pad_size",
                     fixable=False,
                     details={"pad": pad.number, "size": pad.size},
                 ))
@@ -1281,6 +1301,7 @@ class _FootprintChecks:
                         category=IssueCategory.LAYER,
                         entity=fp.name,
                         message=f"Pad '{pad.number}' references unknown layer '{layer}'",
+                        kind="unknown_layer",
                         fixable=False,
                         details={"pad": pad.number, "layer": layer},
                     ))
@@ -1295,6 +1316,7 @@ class _FootprintChecks:
                     category=IssueCategory.PAD,
                     entity=fp.name,
                     message=f"Through-hole pad '{pad.number}' has no drill (drill={pad.drill})",
+                    kind="no_drill",
                     fixable=False,
                     details={"pad": pad.number},
                 ))
@@ -1323,6 +1345,7 @@ class _FootprintChecks:
                 category=IssueCategory.PAD,
                 entity=fp.name,
                 message="Footprint has no pads",
+                kind="no_pads",
                 fixable=False,
             ))
 
@@ -1349,6 +1372,7 @@ class _FootprintChecks:
                 category=IssueCategory.COURTYARD,
                 entity=fp.name,
                 message=f"Missing {expected} courtyard outline",
+                kind="no_courtyard",
                 fixable=False,
             ))
 
@@ -1370,6 +1394,7 @@ class _FootprintChecks:
                 category=IssueCategory.GRAPHIC,
                 entity=fp.name,
                 message="No fabrication layer (F.Fab / B.Fab) graphics found",
+                kind="no_fab",
                 fixable=False,
             ))
 
@@ -1382,6 +1407,7 @@ class _FootprintChecks:
                 category=IssueCategory.MODEL,
                 entity=fp.name,
                 message="No 3D model assigned",
+                kind="no_model",
                 fixable=False,
             ))
 
@@ -1397,7 +1423,8 @@ class _FootprintChecks:
                 message=f"KiCad does not find the 3D model {name}" + (f", but the library has it as {there}" if there else ""),
                 fixable=bool(there),
                 fix_action="relink_3d_model" if there else "",
-                details={"model": name},
+                details={"model": name, "there": there},
+                kind="lost_model",
             ))
 
     @staticmethod
@@ -1436,6 +1463,7 @@ class _FootprintChecks:
                         category=IssueCategory.PAD,
                         entity=fp.name,
                         message=f"Pads '{a.number}' and '{b.number}' overlap at ({a.position.x}, {a.position.y})",
+                        kind="overlapping_pads",
                         fixable=False,
                         details={"pad_a": a.number, "pad_b": b.number},
                     ))
@@ -1464,6 +1492,7 @@ class _FootprintChecks:
                 category=IssueCategory.GRAPHIC,
                 entity=fp.name,
                 message="Missing reference designator text (fp_text reference / property Reference)",
+                kind="no_reference_text",
                 fixable=False,
             ))
         if not has_val:
@@ -1472,6 +1501,7 @@ class _FootprintChecks:
                 category=IssueCategory.GRAPHIC,
                 entity=fp.name,
                 message="Missing value text (fp_text value / property Value)",
+                kind="no_value_text",
                 fixable=False,
             ))
 
@@ -2037,21 +2067,23 @@ class LibraryAnalyzer:
         """Fix an in-memory SymbolLibrary object. Returns count of fixes applied."""
         return self._apply_symbol_fixes(lib)
 
-    def _apply_symbol_fixes(self, lib: SymbolLibrary) -> int:
-        """Run all fixers on a library. Returns total fixes."""
+    def _apply_symbol_fixes(self, lib: SymbolLibrary, only: Optional[Collection[str]] = None) -> int:
+        """Run all fixers on a library, or on the symbols named in *only*. Returns total fixes."""
         fixed = 0
 
         # Library-level fixes
-        if not lib.version:
+        if only is None and not lib.version:
             _SymbolFixer.fix_version(lib)
             fixed += 1
 
-        if not lib.generator:
+        if only is None and not lib.generator:
             _SymbolFixer.fix_generator(lib)
             fixed += 1
 
         # Per-symbol fixes
         for sym in lib.symbols:
+            if only is not None and sym.name not in only:
+                continue
             fixed += _SymbolFixer.add_missing_properties(sym)
             if _SymbolFixer.sanitize_name(sym):
                 fixed += 1
@@ -2224,9 +2256,7 @@ class LibraryAnalyzer:
             fp = Footprint.load(input_path)
 
         # Phase 2: semantic fixes
-        semantic_fixed = self._apply_footprint_fixes(fp)
-        semantic_fixed += _FootprintFixer.relink_models(fp, Path(input_path).parent, self._project_dir)
-        total_fixed = raw_fix_count + semantic_fixed
+        total_fixed = raw_fix_count + self.repair_footprint(fp, Path(input_path).parent)
 
         if not dry_run:
             output_text = serialize(fp._to_tree(), number_precision=6)
@@ -2238,6 +2268,10 @@ class LibraryAnalyzer:
             _write_checked(output_path, output_text + "\n")
 
         return total_fixed
+
+    def repair_footprint(self, fp: Footprint, folder: Path) -> int:
+        """Fix a footprint of the library in *folder*, with the names of its 3D models. Returns count of fixes applied."""
+        return self._apply_footprint_fixes(fp) + _FootprintFixer.relink_models(fp, folder, self._project_dir)
 
     def fix_footprint_object(self, fp: Footprint) -> int:
         """Fix an in-memory Footprint object. Returns count of fixes applied."""

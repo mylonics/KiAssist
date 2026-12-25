@@ -8,7 +8,7 @@ from typing import Any, Dict, List
 
 import pytest
 
-from kiassist_utils.importer import lcsc_importer, part_lookup, variant_importer
+from kiassist_utils.importer import lcsc_importer, part_lookup
 from kiassist_utils.importer.models import FieldSet, ImportedComponent, ImportResult
 from kiassist_utils.importer.part_lookup import import_by_part, lookup_part
 
@@ -85,8 +85,6 @@ def test_a_part_that_nobody_knows_is_not_found(shops):
     result = import_by_part(mpn="XQZ99887766")
     assert not result.success and result.component is None
     assert "No part with the number XQZ99887766" in result.error
-    variant = variant_importer.variant_import_by_part("resistor", "XQZ99887766")
-    assert not variant.success and variant.error == result.error
 
 
 def test_the_same_part_on_another_reel_is_said(shops):

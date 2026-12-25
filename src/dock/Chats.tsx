@@ -5,7 +5,7 @@ const day = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle:
 
 export function Chats() {
   const dock = useDock();
-  if (!dock.sessions.length) return <div className="empty"><p>There are no earlier chats about this project.</p></div>;
+  if (!dock.sessions.length) return <div className="nothing"><p>There are no earlier chats about this project.</p></div>;
   return (
     <ul className="chats">
       {dock.sessions.map(session => (

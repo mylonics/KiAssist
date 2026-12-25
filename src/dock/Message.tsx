@@ -1,10 +1,12 @@
 /** Questions and replies. */
-import { memo, useEffect, useState, type ReactNode } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { renderMarkdown } from '../shared/markdown';
-import type { RunPart, SessionMessage, StreamToolEntry } from '../types/backend';
+import type { SessionMessage, StreamToolEntry } from '../types/backend';
 import type { KnownNames } from '../shared/names';
+import { savedPieces, type Piece } from '../shared/runs';
 import { PlanProgress } from './Asking';
 import { Placed } from './Changes';
+import { parts } from './partsStore';
 import { useDock } from './store';
 
 export const Text = memo(({ text, names }: { text: string; names?: KnownNames }) => (
@@ -56,39 +58,36 @@ export function Step({ step, since }: { step: StreamToolEntry; since: number }) 
   );
 }
 
-/** Text and tool calls in the order they came. */
-export function Reply({ parts, steps, since = 0 }: { parts: RunPart[]; steps: StreamToolEntry[]; since?: number }) {
-  const { names } = useDock();
-  const shown: ReactNode[] = [];
-  let group: number[] = [];
-  const flush = () => {
-    if (!group.length) return;
-    const indices = group;
-    group = [];
-    shown.push(
-      <div className="steps" key={`steps-${indices[0]}`}>
-        {indices.map(index => <Step key={index} step={steps[index]} since={since} />)}
-      </div>,
-    );
-    for (const index of indices) {
-      const step = steps[index];
-      if (step.name === 'kicad_place' && !step.running && !step.is_error) {
-        shown.push(<Placed key={`placed-${index}`} draftId={String(step.arguments.draft_id ?? '')} />);
-      }
-    }
+/** A symbol that the assistant drew, to be looked at before it is saved. */
+function Drawn({ name }: { name: string }) {
+  const dock = useDock();
+  const open = () => {
+    dock.show('parts');
+    void parts.openDrawn(name);
   };
-  parts.forEach((part, index) => {
-    if (part.type === 'tool') {
-      if (steps[part.index]) group.push(part.index);
-    } else if (part.text.trim()) {
-      flush();
-      if (part.type === 'user') shown.push(<Question key={`user-${index}`} text={part.text} />);
-      else if (part.type === 'note') shown.push(<p key={`note-${index}`} className="quiet">{part.text}</p>);
-      else shown.push(<Text key={`text-${index}`} text={part.text} names={names} />);
+  return (
+    <div className="card placed">
+      <div className="row">
+        <span className="grow">The symbol of <b>{name}</b> is drawn. It is not saved yet.</span>
+        <button type="button" onClick={open}>Look at it</button>
+      </div>
+    </div>
+  );
+}
+
+/** Text and tool calls in the order they came. */
+export function Reply({ pieces, since = 0 }: { pieces: Piece[]; since?: number }) {
+  const { names } = useDock();
+  return pieces.map((piece, index) => {
+    switch (piece.type) {
+      case 'text': return <Text key={index} text={piece.text} names={names} />;
+      case 'user': return <Question key={index} text={piece.text} />;
+      case 'note': return <p key={index} className="quiet">{piece.text}</p>;
+      case 'draft': return <Placed key={index} draftId={piece.id} />;
+      case 'drawn': return <Drawn key={index} name={piece.name} />;
+      case 'steps': return <div className="steps" key={index}>{piece.steps.map((step, at) => <Step key={at} step={step} since={since} />)}</div>;
     }
   });
-  flush();
-  return shown;
 }
 
 export function Question({ text, selection, images = [], onEdit }: {
@@ -119,14 +118,11 @@ export const Entry = memo(({ message, planGoesOn, onEdit }: {
       />
     );
   }
-  const steps = meta.tool_history ?? [];
-  const parts: RunPart[] = meta.parts
-    ?? [...(message.content ? [{ type: 'text' as const, text: message.content }] : []), ...steps.map((_, index) => ({ type: 'tool' as const, index }))];
   const error = meta.error ?? meta.error_card?.body;
   return (
     <div className="reply">
       <Thoughts text={meta.thinking} />
-      <Reply parts={parts} steps={steps} />
+      <Reply pieces={savedPieces(message)} />
       {meta.plan && !planGoesOn && <PlanProgress plan={meta.plan} />}
       {error && <p className="problem" role="alert">{error}</p>}
       {meta.cancelled && <p className="quiet">Stopped</p>}

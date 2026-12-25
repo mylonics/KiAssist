@@ -407,11 +407,6 @@ async function saveLocalSettings(update: { backend?: string; nCtx?: number | nul
   if (result.success) localSettings.value = result;
 }
 
-/** Ask the app to open Settings on the Models tab (optionally a provider). */
-export function openModelSettings(provider?: string) {
-  window.dispatchEvent(new CustomEvent('kiassist-open-settings', { detail: { tab: 'models', provider } }));
-}
-
 export function useProviders() {
   return {
     // state

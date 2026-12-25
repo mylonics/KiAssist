@@ -1,8 +1,11 @@
-/** The dock: a chat beside the schematic that knows what is selected. */
+/** The dock: a chat beside KiCad that knows what is selected there, and pages for parts, the board and the check. */
 import { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import { place } from '../shared/backend';
+import { piecesOf } from '../shared/runs';
 import type { SessionMessage } from '../types/backend';
 import { Asking, PlanProgress } from './Asking';
+import { Board, BoardActions } from './Board';
+import { useBoard } from './boardStore';
 import { Approval } from './Changes';
 import { Chats } from './Chats';
 import { Check } from './Check';
@@ -39,19 +42,23 @@ function useFollow(change: unknown, isChat: boolean) {
   return { area, onScroll, jump: () => { follow.current = true; } };
 }
 
-const VIEWS = [['chat', 'Chat'], ['parts', 'Parts'], ['check', 'Check']] as const;
+const VIEWS = [['chat', 'Chat'], ['parts', 'Parts'], ['board', 'Board'], ['check', 'Check']] as const;
 
 function Tabs() {
   const dock = useDock();
+  const board = useBoard();
+  const { hasBoardPage, project } = dock;
+  useEffect(() => { if (hasBoardPage && project) void board.read(); }, [board, hasBoardPage, project]);
   const errors = dock.check?.findings.filter(finding => finding.severity === 'error').length ?? 0;
   const hints = {
     chat: dock.view !== 'chat' && (dock.run?.approval || dock.run?.question) ? 'waits for you' : '',
     parts: '',
+    board: board.count ? String(board.count) : '',
     check: dock.check?.running ? '…' : errors ? String(errors) : '',
   };
   return (
     <nav className="tabs">
-      {VIEWS.map(([view, label]) => (
+      {VIEWS.filter(([view]) => view !== 'board' || hasBoardPage).map(([view, label]) => (
         <button type="button" key={view} aria-pressed={dock.view === view} onClick={() => dock.show(view)}>
           {label}{hints[view] && <span className="badge">{hints[view]}</span>}
         </button>
@@ -88,8 +95,8 @@ function Header() {
 function Notice() {
   const dock = useDock();
   if (!dock.connected) return <p className="notice" role="status">KiAssist is not running. Start it, and this goes on by itself.</p>;
-  // Finding and placing parts needs no model.
-  if (dock.provider && !dock.provider.ready && dock.view !== 'parts') {
+  // Parts and the board need no model.
+  if (dock.provider && !dock.provider.ready && dock.view !== 'parts' && dock.view !== 'board') {
     return (
       <p className="notice">
         {dock.provider.not_ready_reason || 'No AI model is set up.'}{' '}
@@ -112,7 +119,7 @@ function Empty() {
   const dock = useDock();
   const inPanel = place === 'panel';
   return (
-    <div className="empty">
+    <div className="nothing">
       <p>{dock.documents.length || inPanel
         ? 'Select something in KiCad and say what should happen with it, or ask about the design.'
         : 'No design is open in KiCad, or its API is off. KiAssist’s settings under “KiCad” show how to connect.'}
@@ -122,14 +129,12 @@ function Empty() {
   );
 }
 
-function Chat({ history }: { history: SessionMessage[] }) {
+function Chat() {
   const dock = useDock();
-  const { run } = dock;
+  const { run, before: history } = dock;
   const edit = useCallback((message: SessionMessage) => dock.edit(message), [dock]);
-  const asks = run && (run.approval || run.question);
   // A plan that goes on is shown once, where it is now.
   const plans = [...history.map(message => message.meta?.plan?.title), run?.plan?.title];
-  const idle = run && !run.done && !asks && !run.tool_history.some(step => step.running);
   return (
     <div className="chat" onClick={dock.followName}>
       {!history.length && !run && dock.connected && <Empty />}
@@ -144,8 +149,8 @@ function Chat({ history }: { history: SessionMessage[] }) {
           <Question text={run.user_text} selection={run.selection} images={run.images} />
           <div className="reply">
             <Thoughts text={run.thinking} />
-            <Reply parts={run.parts} steps={run.tool_history} since={dock.activitySince} />
-            {idle && <p className="quiet"><Working label={run.activity ?? (run.parts.length ? 'Working' : 'Thinking')} since={dock.activitySince || Date.now()} /></p>}
+            <Reply pieces={piecesOf(run.parts, run.tool_history)} since={dock.activitySince} />
+            {dock.thinking && <p className="quiet"><Working label={run.activity ?? (run.parts.length ? 'Working' : 'Thinking')} since={dock.activitySince || Date.now()} /></p>}
             {run.approval && <Approval run={run} />}
             {run.question && <Asking key={run.question.id} question={run.question} />}
             {run.error && <p className="problem" role="alert">{run.error}</p>}
@@ -160,24 +165,22 @@ function Chat({ history }: { history: SessionMessage[] }) {
 export function Dock() {
   const dock = useDock();
   const { run } = dock;
-  // The saved chat already has the question of the running reply.
-  const history = run
-    ? dock.history.filter(message => message.id !== run.user_message_id && message.id !== run.assistant_message_id)
-    : dock.history;
   const { area, onScroll, jump } = useFollow(run ?? dock.history, dock.view === 'chat');
   return (
     <div className="dock">
       <Header />
       <main ref={area} onScroll={onScroll}>
         <div>
-          {dock.view === 'chat' && <Chat history={history} />}
+          {dock.view === 'chat' && <Chat />}
           {dock.view === 'parts' && <Parts />}
+          {dock.view === 'board' && <Board />}
           {dock.view === 'check' && <Check />}
           {dock.view === 'chats' && <Chats />}
         </div>
       </main>
       <Notice />
       {dock.view === 'parts' && <PartActions />}
+      {dock.view === 'board' && <BoardActions />}
       {dock.view === 'chat' && (
         <div>
           {run?.plan?.agreed && <PlanProgress plan={run.plan} />}
