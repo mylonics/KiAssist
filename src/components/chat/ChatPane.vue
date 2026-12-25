@@ -2,11 +2,13 @@
 /** The chat, as every window shows it: what was said, the running reply, what waits, and the message box. */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { WaitingMessage } from '../../types/backend';
+import { useBeside } from '../../composables/useBeside';
 import { useChat } from '../../composables/useChat';
 import { useKiCad } from '../../composables/useKiCad';
 import { useObserved } from '../../composables/useObserved';
 import { useProviders } from '../../composables/useProviders';
 import { piecesOf } from '../../shared/runs';
+import { clickedPage, readingsOf } from '../../shared/sheets';
 import Notices from '../Notices.vue';
 import WhoAnswers from '../WhoAnswers.vue';
 import ApprovalCard from './ApprovalCard.vue';
@@ -35,6 +37,15 @@ const nothingSaid = computed(() => !chat.value.before.length && !chat.value.run)
 const choosing = computed(() => nothingSaid.value && needsSetup.value && providersLoaded.value);
 /** The plan of each message; one that goes on is shown once, where it is now. */
 const plans = computed(() => [...chat.value.before.map(message => message.meta?.plan?.title), chat.value.run?.plan?.title]);
+
+/** The datasheets that were read in this chat, which a reply can name later too. */
+const readings = computed(() => readingsOf([...chat.value.before.flatMap(message => message.meta?.tool_history ?? []), ...(chat.value.run?.tool_history ?? [])]));
+const { openSheet } = useBeside();
+function clicked(event: MouseEvent) {
+  const place = clickedPage(event.target);
+  if (place) openSheet(place);
+  else chat.value.clicked(event);
+}
 
 /** What the model of each provider can take in, known from its last reply. */
 const room = ref<Record<string, number>>({});
@@ -105,7 +116,7 @@ defineExpose({ focus, newChat, nothingSaid });
   <div class="pane">
     <div ref="area" class="area" @scroll.passive="onScroll">
       <EarlierChats v-if="earlier" @open="earlier = false" />
-      <div v-show="!earlier" ref="talk" class="chat" @click.capture="chat.clicked">
+      <div v-show="!earlier" ref="talk" class="chat" @click.capture="clicked">
         <div v-if="nothingSaid && chat.connected" class="nothing">
           <template v-if="choosing">
             <h2>Choose who answers</h2>
@@ -116,14 +127,14 @@ defineExpose({ focus, newChat, nothingSaid });
         </div>
 
         <ChatEntry
-          v-for="(message, index) in chat.before" :key="message.id" :message="message" :names="chat.names" :busy="chat.busy"
+          v-for="(message, index) in chat.before" :key="message.id" :message="message" :names="chat.names" :readings="readings" :busy="chat.busy"
           :go-on="index === chat.before.length - 1 && !chat.run ? chat.goOnLabel(message) : ''"
           :plan-goes-on="plans.lastIndexOf(message.meta?.plan?.title) > index" @sent="emit('sent', $event)"
         />
         <template v-if="chat.run">
           <ChatQuestion :text="chat.run.user_text" :selection="chat.run.selection" :images="chat.run.images" />
           <div class="reply">
-            <ChatReply :pieces="piecesOf(chat.run.parts, chat.run.tool_history)" :names="chat.names" :thoughts="chat.run.thinking" :since="chat.activitySince" />
+            <ChatReply :pieces="piecesOf(chat.run.parts, chat.run.tool_history)" :names="chat.names" :readings="readings" :thoughts="chat.run.thinking" :since="chat.activitySince" />
             <p v-if="chat.thinking" class="quiet">
               <WorkingText :label="(chat.run.activity ?? (chat.run.parts.length ? 'Working' : 'Thinking')).replace(/…$/, '')" :since="chat.activitySince" />
             </p>

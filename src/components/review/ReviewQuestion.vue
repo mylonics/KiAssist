@@ -1,17 +1,17 @@
 <script setup lang="ts">
 /** The changes that wait for an answer, large, one by one. */
 import { computed, nextTick, ref } from 'vue';
-import DiscardForm from '../components/chat/DiscardForm.vue';
-import DraftDetails from '../components/chat/DraftDetails.vue';
-import { useChat } from '../composables/useChat';
-import { useObserved } from '../composables/useObserved';
-import { backend } from '../shared/backend';
-import { checkResult } from '../shared/drafts';
-import type { ApprovalRequest, PictureComment } from '../types/backend';
+import { useComments } from '../../composables/useBeside';
+import { useChat } from '../../composables/useChat';
+import { useObserved } from '../../composables/useObserved';
+import { checkResult, nameOf } from '../../shared/drafts';
+import type { ApprovalDecision, ApprovalRequest, PictureComment } from '../../types/backend';
+import DiscardForm from '../chat/DiscardForm.vue';
+import DraftDetails from '../chat/DraftDetails.vue';
 import ReviewCanvas from './ReviewCanvas.vue';
-import { nameOf } from './useDock';
 
-const props = defineProps<{ request: ApprovalRequest }>();
+const props = defineProps<{ request: ApprovalRequest; /** It stands beside the chat, and not in a window of its own. */ beside?: boolean }>();
+const emit = defineEmits<{ /** The user answered.  If *more* is true, the assistant is to correct it. */ answer: [more: boolean] }>();
 
 const chat = useObserved(useChat());
 const drafts = computed(() => props.request.changes.filter(change => change.draft));
@@ -36,7 +36,7 @@ async function toggle(index: number) {
 }
 
 // ----------------------------------------------------------------- comments
-const comments = ref<PictureComment[]>([]);
+const comments = useComments(props.request.id);
 const written = computed(() => comments.value.filter(comment => comment.text.trim()));
 const list = ref<HTMLElement | null>(null);
 async function add(comment: PictureComment) {
@@ -48,11 +48,10 @@ async function add(comment: PictureComment) {
 // ------------------------------------------------------------------- answer
 const sent = ref(false);
 const discarding = ref(false);
-async function answer(decision: 'allow' | 'deny', reason = '') {
+async function answer(decision: ApprovalDecision, reason = '') {
   sent.value = true;
-  // With comments the window stays open for the corrected draft.
-  const hasMore = written.value.length || reason;
-  if (await chat.value.answer(decision, reason, written.value) && !hasMore) await backend.close_review().catch(() => null);
+  emit('answer', decision === 'deny' && Boolean(written.value.length || reason));
+  await chat.value.answer(decision, reason, written.value);
   sent.value = false;
 }
 </script>
@@ -86,9 +85,13 @@ async function answer(decision: 'allow' | 'deny', reason = '') {
     </ol>
     <h2>Checks on the draft</h2>
     <DraftDetails :draft="draft" />
+    <p v-if="beside" class="actions">
+      <button v-if="request.can_allow_edits && !written.length" type="button" class="link" :disabled="sent" title="Removing something always asks." @click="answer('allow_edits')">Allow this and further edits in this chat</button>
+      <button type="button" class="link" @click="chat.review()">Show it in its own window</button>
+    </p>
     <p v-if="chat.problem" class="problem" role="alert">{{ chat.problem }}</p>
   </aside>
-  <footer>
+  <footer class="answer">
     <span>
       <b>{{ draft.changes.length === 1 ? 'One change' : `${draft.changes.length} changes` }} for {{ file }}</b>
       <span class="quiet">One Undo takes all of it back. {{ checkResult(draft) }}.</span>

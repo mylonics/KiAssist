@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from types import MappingProxyType
-from typing import Any, Callable, Dict, Mapping
+from typing import Any, Callable, Dict, Mapping, Optional
 
 from .chat_tools import ASK_USER_NAME, PROPOSE_PLAN_NAME, UPDATE_PLAN_NAME
 from .context.tool_results import PAGE_TOOL_NAME
@@ -128,6 +128,22 @@ def _datasheet(data: Mapping[str, Any]) -> str:
     pages = [entry["page"] for entry in data.get("pages") or data.get("found") or []]
     named = f", page {', '.join(map(str, dict.fromkeys(pages)))}" if pages else ""
     return f"{data['datasheet']['title']}{named}"
+
+
+def shows(name: str, content: str) -> Optional[Dict[str, Any]]:
+    """Return what the user can open beside the chat after a call: pages of a datasheet, or curves."""
+    if name not in ("datasheet_read", "simulate_circuit"):
+        return None
+    try:
+        data = json.loads(content)["data"]
+        if name == "simulate_circuit":
+            over = {"transient": "over time", "ac": "over frequency"}[data["analysis"]]
+            return {"simulation": data["simulation"], "title": f"{', '.join(data['results'])} {over}"}
+        sheet = data["datasheet"]
+        pages = list(dict.fromkeys(entry["page"] for entry in data.get("pages") or data.get("found") or []))
+        return {"datasheet": sheet["id"], "title": sheet["title"], "of": sheet["pages"], "pages": pages}
+    except (ValueError, KeyError, TypeError):
+        return None  # a mistake, or an analysis without curves
 
 
 def _firmware(data: Mapping[str, Any]) -> str:

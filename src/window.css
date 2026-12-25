@@ -12,6 +12,7 @@ h3 {
 }
 
 /* What stands beside its text, or in a card, is no title of a page. */
+.beside h2,
 dialog h2,
 .card h3 {
   font-size: 15px;

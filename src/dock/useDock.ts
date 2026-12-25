@@ -6,6 +6,7 @@ import { useKiCad } from '../composables/useKiCad';
 import { useObserved } from '../composables/useObserved';
 import { useProviders } from '../composables/useProviders';
 import { backend, onEvent, place, startView } from '../shared/backend';
+import { nameOf } from '../shared/drafts';
 import type { DockView, KiCadDocument } from '../types/backend';
 import { parts } from './parts';
 
@@ -16,11 +17,6 @@ const earlier = ref(false);
 function folderOf(path: string): string {
   const clean = path.replace(/\\/g, '/').replace(/\/+$/, '');
   return (clean.endsWith('.kicad_pro') ? clean.slice(0, clean.lastIndexOf('/')) : clean).toLowerCase();
-}
-
-/** The name of a file or folder, without KiCad's extension. */
-export function nameOf(path: string): string {
-  return path.split(/[\\/]/).filter(Boolean).pop()?.replace(/\.kicad_(pro|sch|pcb)$/, '') ?? path;
 }
 
 const useProject = (document: KiCadDocument) => useChat().attempt(backend.set_project_path(document.project_dir));

@@ -4,6 +4,7 @@ import { computed, ref, watch } from 'vue';
 import { useChat } from '../../composables/useChat';
 import { useObserved } from '../../composables/useObserved';
 import { useWindow } from '../../composables/useWindow';
+import BesideChat from '../beside/BesideChat.vue';
 import MenuButton from '../MenuButton.vue';
 import ChatPane from './ChatPane.vue';
 import ContextSent from './ContextSent.vue';
@@ -49,14 +50,14 @@ function use(example: string) {
       <button type="button" :aria-pressed="earlier" @click="earlier = !earlier">{{ earlier ? 'Back to the chat' : 'Earlier chats' }}</button>
       <button type="button" :disabled="chat.busy || pane?.nothingSaid" @click="pane?.newChat()">New chat</button>
     </header>
-    <ChatPane ref="pane" v-model:earlier="earlier" @sent="sentWith = $event">
+    <BesideChat><ChatPane ref="pane" v-model:earlier="earlier" @sent="sentWith = $event">
       <template #empty>
         <h2>What should happen with your design?</h2>
         <p class="quiet">The assistant reads the schematic and the board, and drafts changes. You see every change before it goes into your design.</p>
         <ul class="examples"><li v-for="example in EXAMPLES" :key="example"><button type="button" @click="use(example)">{{ example }}</button></li></ul>
       </template>
       <template #end><DescribeProject /></template>
-    </ChatPane>
+    </ChatPane></BesideChat>
     <ContextSent v-if="sentWith !== null" :text="sentWith" @close="sentWith = null" />
   </div>
 </template>
