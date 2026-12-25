@@ -60,6 +60,8 @@ class Attention:
 
     def _follow(self, event: Event) -> None:
         kind = event["type"]
+        if kind in ("run_started", "run_finished") and event["run"]["side"]:
+            return  # its answer is short, and does not end what the user waits for
         if kind == "run_started":
             self._about = event["run"]["user_text"]
             self._plan("")

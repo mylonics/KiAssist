@@ -614,23 +614,6 @@ figcaption {
   background: none;
 }
 
-/* Earlier chats */
-
-.chats button {
-  display: grid;
-  width: 100%;
-  padding: 9px 12px;
-  border: 0;
-  border-bottom: 1px solid var(--line);
-  border-radius: 0;
-  text-align: start;
-  overflow-wrap: anywhere;
-}
-
-.chats button[aria-current='true'] {
-  background: var(--tint);
-}
-
 /* Pages that are chosen with a button each. */
 .tabs {
   display: flex;

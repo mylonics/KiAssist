@@ -33,7 +33,7 @@ export function startDock() {
     // The button in the PCB Editor was pressed again.
     else if (event.type === 'dock_view' && place === 'window') view.value = event.view;
     // The first design that is open is most likely the one to work on.
-    else if (event.type === 'kicad' && documents.value.length && !chat.project && !chat.busy) void useProject(documents.value[0]);
+    else if (event.type === 'kicad' && documents.value.length && !chat.project && !chat.occupied) void useProject(documents.value[0]);
   });
 }
 
@@ -64,7 +64,7 @@ export function useDock() {
     /** Ask the assistant, in a chat of its own. */
     ask(text: string, shown = '') {
       // While a reply runs it only waits, so the user can go on where they are.
-      if (!chat.value.busy) {
+      if (!chat.value.occupied) {
         earlier.value = false;
         view.value = 'chat';
       }

@@ -131,7 +131,9 @@ class TestStreamLifecycle:
         stop()
         count = len(late)
         api.new_chat_session()
-        assert len(late) == count and early[-1] == {"type": "session", "session_id": api.current_session_id}
+        assert len(late) == count and early[-1] == {
+            "type": "session", "session_id": api.current_session_id, "run": None, "elsewhere": None, "side": None,
+        }
         assert api.get_active_session()["messages"] == []  # the new chat, not the one before
 
     def test_selection_goes_to_the_model_but_not_into_the_bubble(self, api, monkeypatch):

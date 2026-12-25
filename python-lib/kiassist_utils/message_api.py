@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 from xml.etree import ElementTree
 
+from .ai.base import AIImage
 from .config_store import kiassist_home, project_store
 from .context.skills import list_skills, read_skill
 from .datasheets import find_datasheet
@@ -35,9 +36,39 @@ _CANNOT = (
 #: Files that another page of KiAssist takes.
 _PART_FILES = (".zip", ".kicad_sym", ".kicad_mod", ".step", ".stp")
 
+_IMAGE_TYPES = ("image/png", "image/jpeg", "image/webp", "image/gif")
+_MAX_IMAGES = 6
+_MAX_IMAGE_BYTES = 5 * 1024 * 1024
+
 #: A part or net that was picked in the message box, such as ``@U2``.
 _PICKED = re.compile(r"(?<![^\s(])@([^\s@,;()]*[^\s@,;().:!?])")
 _SKILL = re.compile(r"/([\w-]+)(?:\s+(.*))?", re.DOTALL)
+
+
+def read_images(urls: Optional[Sequence[str]], sees: bool = True) -> List[AIImage]:
+    """Return the pictures in ``data:`` URLs that a window sent.
+
+    Raises:
+        ValueError: They cannot be sent, for example as the model does not see.
+    """
+    images = []
+    for url in urls or []:
+        head, _, content = str(url).partition(",")
+        media_type = head.removeprefix("data:").removesuffix(";base64")
+        if media_type not in _IMAGE_TYPES or not head.endswith(";base64"):
+            raise ValueError("Only PNG, JPEG, WebP and GIF pictures can be added.")
+        try:
+            data = base64.b64decode(content, validate=True)
+        except ValueError:
+            raise ValueError("A picture could not be read.") from None
+        if len(data) > _MAX_IMAGE_BYTES:
+            raise ValueError("A picture is too large. 5 MB is the limit.")
+        images.append(AIImage(data, media_type))
+    if len(images) > _MAX_IMAGES:
+        raise ValueError(f"At most {_MAX_IMAGES} pictures fit into a message.")
+    if images and not sees:
+        raise ValueError("This model cannot see pictures. Choose another model or leave them out.")
+    return images
 
 
 def _folder(project: Optional[str]) -> Path:

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-/** The pages of the window, and the project they are about. */
+/** The pages of the window, the project they are about, and its chats. */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useChat } from '../composables/useChat';
 import { useDesign } from '../composables/useDesign';
@@ -9,6 +9,7 @@ import { useProject, type Project } from '../composables/useProject';
 import { useProviders } from '../composables/useProviders';
 import { useWindow, type Page } from '../composables/useWindow';
 import { errorsOf } from '../shared/findings';
+import ChatList from './chat/ChatList.vue';
 
 const PAGES: { id: Page; name: string; icon: string }[] = [
   { id: 'chat', name: 'Chat', icon: 'M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z' },
@@ -19,7 +20,7 @@ const PAGES: { id: Page; name: string; icon: string }[] = [
 ];
 const SHOWN_RECENT = 6;
 
-const { page } = useWindow();
+const { page, showChat } = useWindow();
 const { project, others, loaded, error, choose, browse, describing, waiting, describe } = useProject();
 const { status: setup, ready } = useKiCadSetup();
 const { review } = useDesign();
@@ -44,11 +45,18 @@ watch(() => chat.value.run, (run) => {
 });
 watch(page, (now) => { if (now === 'chat') unseen.value = ''; });
 const hint = computed(() => {
-  const { run, busy } = chat.value;
+  const { occupied, busy, elsewhere } = chat.value;
+  const run = busy ? chat.value.run : elsewhere;
   if (page.value === 'chat') return '';
-  if (busy && (run?.approval || run?.question) || describing.value === 'questioning') return 'waits for you';
-  return busy || waiting.value ? 'working' : unseen.value;
+  if (occupied && (run?.approval || run?.question) || describing.value === 'questioning') return 'waits for you';
+  return occupied || waiting.value ? 'working' : unseen.value;
 });
+
+async function newChat() {
+  // An empty chat is a new one already.
+  if (chat.value.history.length || chat.value.run) await chat.value.newChat();
+  showChat();
+}
 
 /** One sentence about what KiCad does with the project. */
 const state = computed(() => {
@@ -126,14 +134,18 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <button
-      v-for="entry in PAGES" :key="entry.id" type="button" :class="['page-link', entry.id]"
-      :aria-current="page === entry.id ? 'page' : undefined" @click="page = entry.id"
-    >
-      <svg viewBox="0 0 16 16" aria-hidden="true"><path :d="entry.icon" /></svg><span>{{ entry.name }}</span>
-      <span v-if="entry.id === 'chat' && hint" :class="['hint', hint]" role="status">{{ hint }}</span>
-      <span v-if="entry.id === 'design' && errors" class="count" :title="`${errors} ${errors === 1 ? 'error' : 'errors'}`">{{ errors }}</span>
-    </button>
+    <template v-for="entry in PAGES" :key="entry.id">
+      <!-- A small window has no room for them; the page of the chat shows them there. -->
+      <section v-if="entry.id === 'settings'" class="chats" aria-label="Chats">
+        <header class="row"><h4>Chats</h4><button type="button" class="link" @click="newChat">New chat</button></header>
+        <div class="scrolls"><ChatList @open="showChat" /></div>
+      </section>
+      <button type="button" :class="['page-link', entry.id]" :aria-current="page === entry.id ? 'page' : undefined" @click="page = entry.id">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path :d="entry.icon" /></svg><span>{{ entry.name }}</span>
+        <span v-if="entry.id === 'chat' && hint" :class="['hint', hint]" role="status">{{ hint }}</span>
+        <span v-if="entry.id === 'design' && errors" class="count" :title="`${errors} ${errors === 1 ? 'error' : 'errors'}`">{{ errors }}</span>
+      </button>
+    </template>
   </nav>
 </template>
 
@@ -175,12 +187,14 @@ onBeforeUnmount(() => {
   color: var(--bad);
   overflow-wrap: anywhere;
 }
-button {
+.project button,
+.page-link {
   border: 0;
   background: none;
   text-align: start;
 }
-button:hover:not(:disabled, .link, [aria-current]) {
+.project button:hover:not(:disabled, .link),
+.page-link:hover:not([aria-current]) {
   background: color-mix(in srgb, var(--ink) 6%, transparent);
 }
 svg {
@@ -220,8 +234,24 @@ svg {
   color: var(--accent);
   font-weight: 600;
 }
-.settings {
-  margin-top: auto;
+/* The chats take what the pages leave. */
+.chats {
+  display: grid;
+  flex: 1;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-height: 0;
+  margin-top: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.chats > header {
+  justify-content: space-between;
+  padding-inline: 8px;
+}
+.chats > .scrolls {
+  margin-inline: -8px;
+  padding: 4px 8px 6px;
+  overflow: hidden auto;
 }
 .count,
 .hint {
@@ -311,6 +341,12 @@ svg {
   }
   .name svg {
     width: 12px;
+  }
+  .chats {
+    display: none;
+  }
+  .settings {
+    margin-top: auto;
   }
   .page-link {
     position: relative;

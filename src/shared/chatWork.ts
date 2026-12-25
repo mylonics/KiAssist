@@ -1,19 +1,22 @@
 /** The chat: what was said, the reply that is written right now, and what the user wants to send. */
 import type {
-  Added, ApprovalDecision, BackendEvent, KiCadSelection, MessageDraft, PictureComment, RunAnswer, RunState, SessionInfo, SessionMessage,
+  Added, ApprovalDecision, BackendEvent, KiCadSelection, MessageDraft, PictureComment, OpenRuns, RunAnswer, RunState, SessionInfo, SessionMessage,
   WaitingMessage,
 } from '../types/backend';
 import { backend, onEvent, place } from './backend';
 import { clickedName, knownNames, NO_NAMES, type KnownNames } from './names';
 import { Observable } from './observable';
 import { applyEvent } from './runs';
-import { clock } from './times';
+import { ago, clock } from './times';
 
 const EMPTY: MessageDraft = { text: '', images: [] };
 /** Where the page keeps what is written in its message box. */
 const WRITTEN = `kiassist-written-${place || 'main'}`;
 /** Seconds after the end of a limit, as clocks differ a little. */
 const A_MOMENT = 30;
+
+/** Within a sentence, "Yesterday" is "yesterday", but "Monday" stays. */
+const lower = (when: string) => when.replace(/^(Just|Yesterday)/, word => word.toLowerCase());
 
 export const isEmpty = (draft: MessageDraft) => !draft.text.trim() && !draft.images.length && !draft.added?.length;
 
@@ -24,6 +27,11 @@ export class ChatWork extends Observable {
   run: RunState | null = null;
   /** When the current activity began. */
   activitySince = 0;
+  /** The running reply of another chat. */
+  elsewhere: RunState | null = null;
+  /** The question that was asked beside the reply, with its answer. */
+  side: RunState | null = null;
+  sideSince = 0;
   project: string | null = null;
   editsAllowed = false;
   selection: KiCadSelection | null = null;
@@ -37,7 +45,11 @@ export class ChatWork extends Observable {
   /** Messages that are sent later. */
   waiting: WaitingMessage[] = [];
   sessions: SessionInfo[] = [];
+  /** The chats with the words that the user looks for, or null while they look for nothing. */
+  found: SessionInfo[] | null = null;
   sessionId: string | null = null;
+  /** Chats whose reply ended while another chat was open, and how. */
+  unseen: Record<string, 'Answered' | 'Failed'> = {};
   names: KnownNames = NO_NAMES;
 
   /** The user reads something further up, or opened it.  The chat does not move to its end then, and nothing in it gets shorter. */
@@ -46,6 +58,9 @@ export class ChatWork extends Observable {
   unfolded: string | null = null;
 
   private loads = 0;
+  private words = '';
+  /** Somebody looks at the list of chats. */
+  private listed = false;
   private namesFrom = 0;
 
   start() {
@@ -57,10 +72,37 @@ export class ChatWork extends Observable {
     return Boolean(this.run && !this.run.done);
   }
 
-  /** What was said before the running reply.  The saved chat already has its question. */
-  get before(): SessionMessage[] {
+  /** A reply is running, here or in another chat.  There is only one at a time. */
+  get occupied(): boolean {
+    return this.busy || Boolean(this.elsewhere);
+  }
+
+  /** Where the saved chat has the question of the running reply. */
+  private get asking(): number {
     const { run } = this;
-    return run ? this.history.filter(message => message.id !== run.user_message_id && message.id !== run.assistant_message_id) : this.history;
+    return run ? this.history.findIndex(message => message.id === run.user_message_id) : -1;
+  }
+
+  /** What was said before the running reply. */
+  get before(): SessionMessage[] {
+    return this.asking < 0 ? this.history : this.history.slice(0, this.asking);
+  }
+
+  /** What was asked beside the running reply so far. */
+  get beside(): SessionMessage[] {
+    return this.asking < 0 ? [] : this.history.slice(this.asking + 1).filter(message => message.meta?.beside);
+  }
+
+  /** What the open chat is called. */
+  get title(): string {
+    const first = this.history.find(message => message.role === 'user' && !message.ui_only);
+    const session = this.sessions.find(({ session_id: id }) => id === this.sessionId);
+    // Without a name, the list has the start of the first message only.
+    return ((session?.named && session.title) || first?.content || session?.title || this.run?.user_text || '').trim();
+  }
+
+  nameOf(sessionId: string | null): string {
+    return this.sessions.find(session => session.session_id === sessionId)?.title ?? '';
   }
 
   /** The assistant does something besides its steps and its text. */
@@ -80,19 +122,26 @@ export class ChatWork extends Observable {
         this.sessionId = event.session_id;
         this.editsAllowed = event.edits_allowed;
         this.waiting = event.waiting;
-        this.setRun(event.run?.done ? null : event.run);
+        this.setRuns(event);
         void this.loadNames();
         void this.loadHistory();
+        this.reloadChats();
         break;
       case 'project':
         this.project = event.path;
         this.names = NO_NAMES;
+        this.unseen = {};
         void this.loadNames();
-        this.leaveChat();
+        this.leaveChat({ run: null, elsewhere: null, side: null });
+        this.reloadChats();
+        break;
+      case 'chats':
+        this.reloadChats();
         break;
       case 'session':
         this.sessionId = event.session_id;
-        this.leaveChat();
+        if (event.session_id) delete this.unseen[event.session_id];
+        this.leaveChat(event);
         break;
       case 'waiting':
         this.waiting = event.waiting;
@@ -106,21 +155,57 @@ export class ChatWork extends Observable {
         this.selection = event.selection;
         break;
       case 'run_started':
-        this.setRun(event.run);
-        if (event.run.replaces) void this.loadHistory();
+        this.sessionId ??= event.run.session_id;
+        if (event.run.session_id !== this.sessionId) {
+          if (!event.run.side) this.elsewhere = event.run;
+        } else if (event.run.side) {
+          this.setSide(event.run);
+        } else {
+          this.setRun(event.run);
+          if (this.side?.done) this.setSide(null);
+          if (event.run.replaces) void this.loadHistory();
+        }
+        if (!event.run.side) this.reloadChats();
         break;
       case 'run_finished':
+        if (event.run.side) {
+          if (event.run.session_id !== this.sessionId) break;
+          this.setSide(event.run);
+          void this.loadHistory();
+          break;
+        }
+        this.reloadChats();
+        if (event.run.session_id !== this.sessionId) {
+          this.elsewhere = null;
+          if (!event.run.cancelled) this.unseen = { ...this.unseen, [event.run.session_id]: event.run.error ? 'Failed' : 'Answered' };
+          void this.loadNames();
+          break;
+        }
         this.setRun(event.run);
         if (this.reading) this.unfolded = event.run.assistant_message_id;
         void this.loadHistory(event.run);
         void this.loadNames();
         break;
       default:
-        if (!this.run) return;
-        if (event.type === 'activity') this.activitySince = Date.now();
-        applyEvent(this.run, event);
-        this.run = { ...this.run, parts: [...this.run.parts], tool_history: [...this.run.tool_history] };
+        for (const which of ['run', 'elsewhere', 'side'] as const) {
+          const run = this[which];
+          if (!run || !('stream_id' in event) || event.stream_id !== run.stream_id) continue;
+          if (event.type === 'activity') this[which === 'side' ? 'sideSince' : 'activitySince'] = Date.now();
+          applyEvent(run, event);
+          this[which] = { ...run, parts: [...run.parts], tool_history: [...run.tool_history] };
+        }
     }
+  }
+
+  private setRuns({ run, elsewhere, side }: OpenRuns) {
+    this.setRun(run?.done ? null : run);
+    this.elsewhere = elsewhere;
+    this.setSide(side);
+  }
+
+  private setSide(side: RunState | null) {
+    this.side = side;
+    this.sideSince = side ? Date.now() - side.activity_ms : 0;
   }
 
   private setRun(run: RunState | null) {
@@ -129,9 +214,9 @@ export class ChatWork extends Observable {
   }
 
   /** Another chat is shown from now on. */
-  private leaveChat() {
+  private leaveChat(runs: OpenRuns) {
     this.reading = false;
-    this.setRun(null);
+    this.setRuns(runs);
     void this.loadHistory();
   }
 
@@ -232,6 +317,8 @@ export class ChatWork extends Observable {
   }
 
   private begin(draft: MessageDraft, selection: KiCadSelection | null) {
+    // It gets its turn after the reply in the other chat.
+    if (this.elsewhere) return this.later({ ...draft, selection });
     return this.attempt(backend.start_stream_message(
       draft.text, null, this.raw, draft.replaces ?? null, selection, draft.images, draft.shown ?? '', draft.added,
     ));
@@ -244,6 +331,22 @@ export class ChatWork extends Observable {
     const kept = await this.later({ ...draft, selection });
     if (!kept) this.giveBack(draft);
     return kept;
+  }
+
+  /** Ask beside the running reply, which goes on.  Returns the id of the answer, or nothing if there is none. */
+  async askBeside(): Promise<string> {
+    const { draft, sentSelection: selection } = this;
+    this.setDraft(EMPTY);
+    const result = await backend.ask_side(draft.text.trim(), selection, draft.images, draft.added)
+      .catch((reason: Error) => ({ success: false, error: reason.message, code: undefined, stream_id: '' }));
+    // The reply has just ended, so nothing is in the way.
+    const sent = await (result.code === 'finished' ? this.begin(draft, selection) : this.attempt(Promise.resolve(result)));
+    if (!sent) this.giveBack(draft);
+    return result.stream_id ?? '';
+  }
+
+  stopSide() {
+    return this.attempt(backend.stop_side());
   }
 
   /** Give a message to the backend.  If it cannot be sent, it waits there and says why. */
@@ -267,7 +370,7 @@ export class ChatWork extends Observable {
   /** When a message is sent that waits, and where. */
   sentWhen(message: WaitingMessage): string {
     const here = message.apart || !message.session_id || message.session_id === this.sessionId;
-    const when = message.at ? `At ${clock(message.at)}` : this.busy && here ? 'After this reply' : 'Waits';
+    const when = message.at ? `At ${clock(message.at)}` : !this.occupied || !here ? 'Waits' : this.busy ? 'After this reply' : 'After the other reply';
     return when + (message.apart ? ', in a chat of its own' : here ? '' : ', in another chat');
   }
 
@@ -382,10 +485,47 @@ export class ChatWork extends Observable {
 
   // ---------------------------------------------------------------- chats
 
+  /** Read the list of chats, and keep it up to date from then on. */
   async loadSessions() {
+    this.listed = true;
+    const { project } = this;
     const result = await backend.get_sessions().catch(() => null);
+    if (project !== this.project) return;
     this.sessions = result?.sessions ?? [];
     this.changed();
+  }
+
+  private reloadChats() {
+    if (!this.listed) return;
+    void this.loadSessions();
+    if (this.words) void this.search(this.words);
+  }
+
+  /** Show only the chats in which *words* are. */
+  async search(words: string) {
+    this.words = words.trim();
+    const found = this.words ? (await backend.get_sessions(null, this.words).catch(() => null))?.sessions ?? [] : null;
+    if (this.words !== words.trim()) return; // the user typed on
+    this.found = found;
+    this.changed();
+  }
+
+  /** What to say about a chat in the list, and how much that matters. */
+  stateOf({ session_id: id, ended, last_at: last }: SessionInfo, now: number): { text: string; kind: 'waits' | 'busy' | 'new' | 'failed' | '' } {
+    const run = [this.run, this.elsewhere].find(one => one && !one.done && one.session_id === id);
+    if (run) return run.approval || run.question ? { text: 'Waits for you', kind: 'waits' } : { text: 'Working', kind: 'busy' };
+    const unseen = this.unseen[id];
+    if (unseen) return { text: `${unseen}, ${lower(ago(last, now))}`, kind: unseen === 'Failed' ? 'failed' : 'new' };
+    const how = { failed: 'Failed', stopped: 'Stopped', '': '' }[ended];
+    return { text: how ? `${how}, ${lower(ago(last, now))}` : ago(last, now), kind: '' };
+  }
+
+  renameChat(sessionId: string, title: string) {
+    return this.attempt(backend.rename_chat(sessionId, title));
+  }
+
+  deleteChat(sessionId: string) {
+    return this.attempt(backend.delete_chat(sessionId));
   }
 
   openChat(sessionId: string) {

@@ -226,6 +226,8 @@ export type RunPart = { type: 'text' | 'user' | 'note'; text: string; added?: st
 export interface RunState {
   stream_id: string;
   session_id: string;
+  /** It answers a question beside another reply, and only reads. */
+  side: boolean;
   provider: string;
   model: string;
   user_text: string;
@@ -370,14 +372,24 @@ export interface Skill {
 /** The pages of the dock that can be asked for. */
 export type DockView = 'chat' | 'parts' | 'board' | 'check';
 
+/** The replies as the open chat shows them. */
+export interface OpenRuns {
+  run: RunState | null;
+  /** The running reply of another chat. */
+  elsewhere: RunState | null;
+  /** The answer beside the reply, while it is written. */
+  side: RunState | null;
+}
+
 /** What happens in KiAssist, for every window. */
 export type BackendEvent =
-  | { type: 'state'; project_path: string | null; session_id: string | null; edits_allowed: boolean; run: RunState | null; review: DesignReview; waiting: WaitingMessage[] }
+  | { type: 'state'; project_path: string | null; session_id: string | null; edits_allowed: boolean; review: DesignReview; waiting: WaitingMessage[] } & OpenRuns
   | { type: 'waiting'; waiting: WaitingMessage[] }
   | { type: 'disconnected' }
   | { type: 'project'; path: string }
   | { type: 'providers' }
-  | { type: 'session'; session_id: string | null }
+  | { type: 'session'; session_id: string | null } & OpenRuns
+  | { type: 'chats' }
   | { type: 'edits_allowed'; session_id: string; allowed: boolean }
   | { type: 'draft'; draft_id: string }
   | { type: 'dock_view'; view: DockView }
@@ -1074,8 +1086,13 @@ export interface SessionInfo {
   message_count: number;
   /** How many of them the user wrote. */
   question_count: number;
-  /** First user message (truncated). */
+  /** The name of the chat, or else its first message, cut off.  Missing if that has no text. */
   title?: string;
+  named: boolean;
+  /** How the last reply ended, if that was not its end. */
+  ended: '' | 'failed' | 'stopped';
+  /** After a search, the text around what was found; empty if that is the title. */
+  found?: string;
 }
 
 export interface SessionsResult extends ApiResult {
@@ -1085,6 +1102,8 @@ export interface SessionsResult extends ApiResult {
 
 /** Display metadata persisted with an assistant turn. */
 export interface SessionMessageMeta {
+  /** The question that this answers, if it was asked beside a running reply. */
+  beside?: string;
   provider?: string;
   model?: string;
   log_id?: string | null;
@@ -1379,7 +1398,11 @@ export interface BackendApi {
   /** While a reply runs the project stays, unless the reply may be stopped. */
   set_project_path: (path: string, stop?: boolean) => Promise<ApiResult & { changed?: boolean; code?: 'busy' }>;
   // Session management
-  get_sessions: (projectPath?: string) => Promise<SessionsResult>;
+  get_sessions: (projectPath?: string | null, words?: string) => Promise<SessionsResult>;
+  rename_chat: (sessionId: string, title: string) => Promise<ApiResult>;
+  delete_chat: (sessionId: string) => Promise<ApiResult & { code?: 'busy' }>;
+  ask_side: (message: string, selection?: KiCadSelection | null, images?: string[], added?: Added[]) => Promise<ApiResult & { stream_id?: string; code?: 'finished' | 'busy' }>;
+  stop_side: () => Promise<ApiResult>;
   resume_session: (sessionId: string, projectPath?: string) => Promise<ResumeSessionResult>;
   get_active_session: () => Promise<ResumeSessionResult>;
   rewind_session: (messageId: string) => Promise<ApiResult & { removed?: number }>;

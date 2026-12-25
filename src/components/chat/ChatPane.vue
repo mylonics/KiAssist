@@ -12,13 +12,14 @@ import { clickedPage, readingsOf } from '../../shared/sheets';
 import Notices from '../Notices.vue';
 import WhoAnswers from '../WhoAnswers.vue';
 import ApprovalCard from './ApprovalCard.vue';
+import AskedBeside from './AskedBeside.vue';
 import AskingCard from './AskingCard.vue';
 import ChatComposer from './ChatComposer.vue';
 import ChatEntry from './ChatEntry.vue';
 import ChatFailure from './ChatFailure.vue';
+import ChatList from './ChatList.vue';
 import ChatQuestion from './ChatQuestion.vue';
 import ChatReply from './ChatReply.vue';
-import EarlierChats from './EarlierChats.vue';
 import PlanProgress from './PlanProgress.vue';
 import WorkingText from './WorkingText.vue';
 
@@ -30,6 +31,17 @@ const chat = useObserved(useChat());
 useKiCad(); // follows what is selected
 const { notice, setNotice, needsSetup, providerReady, providersLoaded } = useProviders();
 
+/** The last reply; what was asked beside it can come after it. */
+const lastReply = computed(() => (chat.value.run ? '' : [...chat.value.before].reverse().find(message => !message.meta?.beside)?.id));
+/** A side question is being answered, and its page is not shown. */
+const asideHidden = computed(() => Boolean(chat.value.side && !chat.value.side.done && besidePage.value !== 'side'));
+/** What the reply in another chat is about. */
+const otherChat = computed(() => {
+  const { elsewhere } = chat.value;
+  const name = elsewhere ? chat.value.nameOf(elsewhere.session_id) || elsewhere.user_text : '';
+  return name.length > 60 ? `${name.slice(0, 59)}…` : name;
+});
+
 const composer = ref<InstanceType<typeof ChatComposer> | null>(null);
 
 const nothingSaid = computed(() => !chat.value.before.length && !chat.value.run);
@@ -40,7 +52,7 @@ const plans = computed(() => [...chat.value.before.map(message => message.meta?.
 
 /** The datasheets that were read in this chat, which a reply can name later too. */
 const readings = computed(() => readingsOf([...chat.value.before.flatMap(message => message.meta?.tool_history ?? []), ...(chat.value.run?.tool_history ?? [])]));
-const { openSheet } = useBeside();
+const { openSheet, openSide, page: besidePage } = useBeside();
 function clicked(event: MouseEvent) {
   const place = clickedPage(event.target);
   if (place) openSheet(place);
@@ -104,20 +116,20 @@ watch(earlier, async (now) => {
 const named = (text: string, added: string[] = []) => [text, ...added].filter(Boolean).join('\n') || 'Picture';
 const focus = () => composer.value?.focus();
 async function newChat() {
-  if (await chat.value.newChat()) earlier.value = false;
+  if (nothingSaid.value || await chat.value.newChat()) earlier.value = false;
   void focus();
 }
 async function edit(message: WaitingMessage) {
   await chat.value.editWaiting(message);
   void focus();
 }
-defineExpose({ focus, newChat, nothingSaid });
+defineExpose({ focus, newChat });
 </script>
 
 <template>
   <div class="pane">
     <div ref="area" class="area" @scroll.passive="onScroll">
-      <EarlierChats v-if="earlier" @open="earlier = false" />
+      <div v-if="earlier" class="earlier"><ChatList @open="earlier = false" /></div>
       <div v-show="!earlier" ref="talk" class="chat" @click.capture="clicked">
         <div v-if="nothingSaid && chat.connected" class="nothing">
           <template v-if="choosing">
@@ -130,11 +142,12 @@ defineExpose({ focus, newChat, nothingSaid });
 
         <ChatEntry
           v-for="(message, index) in chat.before" :key="message.id" :message="message" :names="chat.names" :readings="readings" :busy="chat.busy"
-          :go-on="index === chat.before.length - 1 && !chat.run ? chat.goOnLabel(message) : ''"
+          :go-on="message.id === lastReply ? chat.goOnLabel(message) : ''"
           :plan-goes-on="plans.lastIndexOf(message.meta?.plan?.title) > index" @sent="emit('sent', $event)"
         />
         <template v-if="chat.run">
           <ChatQuestion :text="chat.run.user_text" :selection="chat.run.selection" :images="chat.run.images" :added="chat.run.added" />
+          <AskedBeside v-for="message in chat.beside" :key="message.id" :message="message" />
           <div class="reply">
             <ChatReply :pieces="piecesOf(chat.run.parts, chat.run.tool_history)" :names="chat.names" :readings="readings" :thoughts="chat.run.thinking" :since="chat.activitySince" />
             <p v-if="chat.thinking" class="quiet">
@@ -155,8 +168,17 @@ defineExpose({ focus, newChat, nothingSaid });
       <p v-if="notice" :class="['notice', { problem: notice.kind === 'error' }]" role="status">{{ notice.text }} <button type="button" class="link" @click="setNotice(null)">Dismiss</button></p>
       <p v-if="full >= 80" class="notice">This chat fills {{ full }} % of what the model can take in. A new chat gives it room.</p>
 
+      <p v-if="chat.elsewhere" class="notice" role="status">
+        The assistant {{ chat.elsewhere.approval || chat.elsewhere.question ? 'waits for you' : 'works' }} in “{{ otherChat }}”. What you send here gets its turn after that.
+        <button type="button" class="link" @click="chat.openChat(chat.elsewhere.session_id)">Go there</button>
+      </p>
+
       <PlanProgress v-if="chat.run?.plan?.agreed" :plan="chat.run.plan" />
-      <ul v-if="(chat.busy && chat.run?.corrections.length) || chat.waiting.length" class="waiting">
+      <ul v-if="(chat.busy && chat.run?.corrections.length) || chat.waiting.length || asideHidden" class="waiting">
+        <li v-if="chat.side && asideHidden">
+          <div class="row"><span class="quiet">Answered beside the reply…</span><button type="button" class="link" @click="openSide(chat.side.stream_id)">Show</button></div>
+          <p>{{ named(chat.side.user_text, chat.side.added) }}</p>
+        </li>
         <li v-for="correction in chat.busy ? chat.run!.corrections : []" :key="correction.id">
           <div class="row"><span class="quiet">With the next step</span><button type="button" class="link" @click="chat.withdraw(correction.id)">Take back</button></div>
           <p>{{ named(correction.text, correction.added) }}</p>
@@ -164,7 +186,7 @@ defineExpose({ focus, newChat, nothingSaid });
         <li v-for="message in chat.waiting" :key="message.id">
           <div class="row">
             <span class="quiet when">{{ chat.sentWhen(message) }}</span>
-            <button v-if="!chat.busy" type="button" class="link" :disabled="!providerReady" @click="chat.sendWaiting(message)">Send now</button>
+            <button v-if="!chat.occupied" type="button" class="link" :disabled="!providerReady" @click="chat.sendWaiting(message)">Send now</button>
             <button v-if="!message.shown" type="button" class="link" @click="edit(message)">Edit</button>
             <button type="button" class="link" @click="chat.dropWaiting(message)">Remove</button>
           </div>
@@ -187,6 +209,11 @@ defineExpose({ focus, newChat, nothingSaid });
 }
 .area {
   overflow: hidden auto;
+}
+.earlier {
+  max-width: 720px;
+  margin-inline: auto;
+  padding: 10px;
 }
 .foot {
   position: relative;
