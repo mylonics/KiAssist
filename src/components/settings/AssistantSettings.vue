@@ -87,7 +87,7 @@ onMounted(() => {
           <option v-for="model in availableSecondaryModels" :key="model.id" :value="model.id">{{ model.name }}</option>
         </select>
       </span>
-      <p class="quiet">Describing a project, for example. A quick and cheap one is enough.</p>
+      <p class="quiet">Describing a project and naming chats, for example. A quick and cheap one is enough.</p>
     </dd>
     <dt><label for="steps">Asks after</label></dt>
     <dd>

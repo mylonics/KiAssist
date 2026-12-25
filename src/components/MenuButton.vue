@@ -45,7 +45,7 @@ svg {
   inset: calc(100% + 4px) 0 auto auto;
   display: grid;
   width: max-content;
-  max-width: 320px;
+  max-width: min(320px, 100vw - 48px);
   padding: 5px;
   border: 1px solid var(--line);
   border-radius: 8px;

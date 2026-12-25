@@ -24,6 +24,8 @@ Schema of each line::
                                // the model (e.g. error cards)
     }
 
+Names that the user or a model gave to chats are in ``titles.json`` next to it.
+
 Example usage::
 
     store = ConversationStore("/path/to/project")
@@ -85,6 +87,47 @@ def _tool_result_from_dict(d: Dict[str, Any]) -> AIToolResult:
     )
 
 
+def whole_tool_calls(msgs: List[AIMessage]) -> List[AIMessage]:
+    """Make every assistant tool call be answered by exactly its results.
+
+    OpenAI and Anthropic reject a request (HTTP 400) when an assistant
+    ``tool_calls`` turn is not immediately followed by results for each call
+    id, or when a tool result has no matching call.  History trimming,
+    cancellations and crashes can all produce such orphans; this drops the
+    unmatched halves while keeping any assistant text.
+    """
+    result: List[AIMessage] = []
+    i = 0
+    while i < len(msgs):
+        m = msgs[i]
+        if m.role == "assistant" and m.tool_calls:
+            nxt = msgs[i + 1] if i + 1 < len(msgs) else None
+            if nxt is not None and nxt.role == "tool":
+                result_ids = {tr.tool_call_id for tr in nxt.tool_results}
+                call_ids = {tc.id for tc in m.tool_calls}
+                calls = [tc for tc in m.tool_calls if tc.id in result_ids]
+                results = [tr for tr in nxt.tool_results if tr.tool_call_id in call_ids]
+                if calls and len(calls) == len(m.tool_calls) and len(results) == len(nxt.tool_results):
+                    result.extend((m, nxt))
+                elif calls:
+                    result.append(AIMessage(role="assistant", content=m.content, tool_calls=calls))
+                    result.append(AIMessage(role="tool", tool_results=results))
+                elif m.content:
+                    result.append(AIMessage(role="assistant", content=m.content))
+                i += 2
+                continue
+            if m.content:
+                result.append(AIMessage(role="assistant", content=m.content))
+            i += 1
+            continue
+        if m.role == "tool":
+            i += 1  # orphaned results
+            continue
+        result.append(m)
+        i += 1
+    return result
+
+
 def _message_to_entry(
     session_id: str,
     message: AIMessage,
@@ -118,6 +161,26 @@ def _entry_to_message(entry: Dict[str, Any]) -> AIMessage:
             _tool_result_from_dict(d) for d in entry.get("tool_results", [])
         ],
     )
+
+
+def _shown_text(entry: Dict[str, Any]) -> str:
+    """Return the text of an entry as a window shows it.
+
+    The content of a message can go on with what only the model gets, such as
+    the selection in KiCad.
+    """
+    meta = entry.get("meta") or {}
+    added = ", ".join(one["label"] for one in meta.get("added") or [])
+    return str(meta.get("display_text") or added or entry.get("content") or "")
+
+
+def _around(text: str, word: str) -> str:
+    """Return the piece of *text* with *word* in it, on one line."""
+    text = " ".join(text.split())
+    at = text.lower().find(word)
+    start = max(0, at - 30)
+    start = start and text.rfind(" ", 0, start) + 1
+    return ("\u2026" if start else "") + text[start:start + 120]
 
 
 def _global_home() -> Path:
@@ -205,10 +268,10 @@ class ConversationStore:
         """
         self._ensure_store_dir()
         entry = _message_to_entry(session_id, message, token_count, meta, ui_only)
-        if message.images:
-            entry["images"] = [self._save_image(image) for image in message.images]
-        line = json.dumps(entry, ensure_ascii=False) + "\n"
         with _lock_for(self._history_path):
+            if message.images:
+                entry["images"] = [self._save_image(image) for image in message.images]
+            line = json.dumps(entry, ensure_ascii=False) + "\n"
             with open(self._history_path, "a", encoding="utf-8") as fh:
                 fh.write(line)
 
@@ -329,8 +392,11 @@ class ConversationStore:
                 plan = (entry.get("meta") or {}).get("plan") or plan
         return plan
 
-    def list_sessions(self) -> List[Dict[str, Any]]:
+    def list_sessions(self, words: str = "") -> List[Dict[str, Any]]:
         """Return metadata for every session in the history file.
+
+        Args:
+            words: Return only those with all of these words in what was said.
 
         Returns:
             List of dicts (one per unique session_id) with keys:
@@ -340,29 +406,78 @@ class ConversationStore:
             * ``last_at``    — ISO timestamp of the last message
             * ``message_count`` — total number of messages
             * ``question_count`` — how many of them the user wrote
-            * ``title``      — the first of those, as it was typed
+            * ``title``      — its name, or else the first of those, as it was typed
+            * ``named``      — whether it was given that name
+            * ``ended``      — ``failed`` or ``stopped`` when its last reply was
+            * ``found``      — with *words*, the text around one of them, unless
+              the title has it
         """
+        wanted = words.lower().split()
+        texts: Dict[str, List[str]] = {}
         sessions: Dict[str, Dict[str, Any]] = {}
         for entry in self._iter_entries():
             sid = entry.get("session_id", "")
             ts = entry.get("timestamp", "")
-            if sid not in sessions:
-                sessions[sid] = {
-                    "session_id": sid,
-                    "started_at": ts,
-                    "last_at": ts,
-                    "message_count": 0,
-                    "question_count": 0,
-                }
-            sessions[sid]["last_at"] = ts
-            sessions[sid]["message_count"] += 1
+            session = sessions.setdefault(sid, {
+                "session_id": sid, "started_at": ts, "message_count": 0, "question_count": 0, "named": False, "ended": "",
+            })
+            session["last_at"] = ts
+            session["message_count"] += 1
+            text = "" if entry.get("role") == "tool" else _shown_text(entry)
+            meta = entry.get("meta") or {}
             if entry.get("role") == "user" and entry.get("content"):
-                sessions[sid]["question_count"] += 1
-                # The content can go on with what only the model gets, such as the selection in KiCad.
-                meta = entry.get("meta") or {}
-                title = meta.get("display_text") or ", ".join(one["label"] for one in meta.get("added") or []) or entry["content"]
-                sessions[sid].setdefault("title", str(title)[:80])
-        return list(sessions.values())
+                session["question_count"] += 1
+                session["ended"] = ""
+                session.setdefault("title", text if len(text) <= 80 else f"{text[:79]}\u2026")
+            elif "beside" not in meta:
+                session["ended"] = "failed" if meta.get("error") else "stopped" if meta.get("cancelled") else ""
+            if wanted:
+                texts.setdefault(sid, []).extend((text, str(meta.get("beside") or "")))
+        for sid, title in self._titles().items():
+            if sid in sessions:
+                sessions[sid].update(title=title, named=True)
+        if not wanted:
+            return list(sessions.values())
+        found = []
+        for sid, session in sessions.items():
+            title = session.get("title", "").lower()
+            said = [text.lower() for text in texts[sid]]
+            if all(word in title or any(word in text for text in said) for word in wanted):
+                missing = next((word for word in wanted if word not in title), "")
+                place = next((text for text in texts[sid] if missing in text.lower()), "") if missing else ""
+                found.append({**session, "found": _around(place, missing) if missing else ""})
+        return found
+
+    # ------------------------------------------------------------- names
+
+    @property
+    def _titles_path(self) -> Path:
+        return self._store_dir / "titles.json"
+
+    def _titles(self) -> Dict[str, str]:
+        try:
+            titles = json.loads(self._titles_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return {str(sid): str(title) for sid, title in titles.items()} if isinstance(titles, dict) else {}
+
+    def _write_titles(self, titles: Dict[str, str]) -> None:
+        self._replace(self._titles_path, [json.dumps(titles, ensure_ascii=False, indent=1)])
+
+    def set_title(self, session_id: str, title: str, by_user: bool = True) -> bool:
+        """Give a session a name; without one, it goes by its first message again.
+
+        A name that was found for the user does not replace one that they gave.
+        """
+        with _lock_for(self._history_path):
+            titles = self._titles()
+            if not by_user and session_id in titles:
+                return False
+            titles.pop(session_id, None)
+            if title:
+                titles[session_id] = title
+            self._write_titles(titles)
+        return True
 
     def purge_old(self, max_sessions: int = 100) -> int:
         """Remove the oldest sessions so that at most *max_sessions* remain.
@@ -443,9 +558,17 @@ class ConversationStore:
         replace.  This avoids a fixed ``.jsonl.tmp`` path that two concurrent
         processes could collide on.
         """
+        self._replace(self._history_path, [json.dumps(entry, ensure_ascii=False) for entry in entries])
+        self._remove_unused_images(entries)
+        titles, there = self._titles(), {entry.get("session_id") for entry in entries}
+        if not titles.keys() <= there:
+            self._write_titles({sid: title for sid, title in titles.items() if sid in there})
+
+    def _replace(self, path: Path, lines: List[str]) -> None:
+        """Overwrite *path* with *lines*, all at once."""
         self._ensure_store_dir()
         tmp_fd, tmp_path_str = tempfile.mkstemp(
-            dir=self._history_path.parent, suffix=".tmp"
+            dir=path.parent, suffix=".tmp"
         )
         tmp_path = Path(tmp_path_str)
         try:
@@ -455,10 +578,8 @@ class ConversationStore:
             fh = os.fdopen(tmp_fd, "w", encoding="utf-8")
             tmp_fd = None  # ownership transferred; don't double-close
             with fh:
-                for entry in entries:
-                    fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-            os.replace(tmp_path, self._history_path)
-            self._remove_unused_images(entries)
+                fh.writelines(f"{line}\n" for line in lines)
+            os.replace(tmp_path, path)
         except (OSError, IOError, ValueError):
             if tmp_fd is not None:
                 os.close(tmp_fd)

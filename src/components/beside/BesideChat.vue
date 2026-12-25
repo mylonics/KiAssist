@@ -7,10 +7,11 @@ import { useObserved } from '../../composables/useObserved';
 import ReviewQuestion from '../review/ReviewQuestion.vue';
 import DatasheetPage from './DatasheetPage.vue';
 import PlacedChange from './PlacedChange.vue';
+import SidePage from './SidePage.vue';
 import SimulationPage from './SimulationPage.vue';
 
 const chat = useObserved(useChat());
-const { possible, page, draftId, sheet, simulation, openChange, clear } = useBeside();
+const { possible, page, draftId, sheet, simulation, sideId, openChange, clear } = useBeside();
 onMounted(() => { possible.value = true; });
 onBeforeUnmount(() => { possible.value = false; });
 
@@ -24,6 +25,7 @@ const pages = computed(() => {
   const all: [BesidePage, string, boolean][] = [
     ['change', 'Change', Boolean(request.value || draftId.value || corrected.value)],
     ['sheet', 'Datasheet', Boolean(sheet.value)], ['curves', 'Simulation', Boolean(simulation.value)],
+    ['side', 'Side question', Boolean(sideId.value)],
   ];
   return all.filter(([, , there]) => there);
 });
@@ -42,6 +44,11 @@ watch([() => request.value?.id, () => chat.value.busy], ([id, busy], [before]) =
 watch([() => chat.value.sessionId, () => chat.value.project], ([session, project], [oldSession, oldProject]) => {
   if ((oldSession && session !== oldSession) || project !== oldProject) clear();
 });
+
+// The answer is part of the chat now, and stays there.
+watch(() => chat.value.side?.assistant_message_id, (saved) => { if (saved && sideId.value === chat.value.side?.stream_id) sideId.value = saved; });
+/** The reply asks something that the chat shows, which can be covered. */
+const asks = computed(() => Boolean(chat.value.run?.question || (chat.value.run?.approval && !request.value)));
 
 const close = () => { page.value = null; };
 const area = ref<HTMLElement | null>(null);
@@ -74,6 +81,7 @@ watch(page, async (now, before) => {
           </nav>
           <button type="button" class="link close" @click="close">Close</button>
         </header>
+        <p v-if="asks" class="notice covered" role="status">The assistant waits for you in the chat. <button type="button" class="link" @click="close">Go there</button></p>
         <template v-if="page === 'change'">
           <p v-if="request && draftId" class="notice">Another change waits for your answer. <button type="button" class="link" @click="openChange()">Show it</button></p>
           <PlacedChange v-if="draftId" :key="draftId" :draft-id="draftId" />
@@ -81,6 +89,7 @@ watch(page, async (now, before) => {
           <p v-else class="quiet still">The assistant corrects the change…</p>
         </template>
         <DatasheetPage v-if="sheet" v-show="page === 'sheet'" :place="sheet" @turn="sheet = { ...sheet, page: $event }" />
+        <SidePage v-if="sideId" v-show="page === 'side'" :id="sideId" />
         <SimulationPage v-if="simulation" v-show="page === 'curves'" :id="simulation" :key="simulation" />
       </section>
     </div>
@@ -116,6 +125,9 @@ watch(page, async (now, before) => {
   padding: 8px 10px;
   border-bottom: 1px solid var(--line);
 }
+.covered {
+  margin-top: 10px;
+}
 .still {
   padding: 14px;
 }
@@ -134,7 +146,8 @@ watch(page, async (now, before) => {
     grid-area: 1 / 2;
     border-inline-start: 1px solid var(--line);
   }
-  .back {
+  .back,
+  .covered {
     display: none;
   }
   .close {
