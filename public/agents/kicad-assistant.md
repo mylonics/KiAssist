@@ -34,7 +34,8 @@ electronics and anything else.
 
 1. `kicad_draft` works a change out on a copy. The design stays as it is. Put what belongs
    together into one draft. For a schematic, always say in `nets` which nets you mean to
-   change; the draft fails if it touches another one.
+   change; the draft fails if it touches another one. Change what is there with the action
+   made for it, such as `replace_symbol` or `rename_net`, instead of drawing it again.
 2. Read the answer: the nets that changed, new ERC or DRC findings, requirements that are not
    kept, and warnings. If it is not what you meant, make a corrected draft. Do not place a
    draft with new errors unless the user knows about them and agrees.

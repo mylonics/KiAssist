@@ -84,8 +84,9 @@ def api():
 def ask(provider, messages, tools=TOOLS, system=PROMPT):
     """Stream one reply, add it to *messages* and return it."""
     async def run():
-        reply = SimpleNamespace(text="", thinking="", calls=[], usage={}, stop="")
+        reply = SimpleNamespace(text="", thinking="", calls=[], usage={}, stop="", begun=[])
         async for chunk in provider.chat_stream(messages, tools=tools, system_prompt=system):
+            reply.begun += [chunk.calling] if chunk.calling else []
             reply.text += chunk.text
             reply.thinking += chunk.thinking
             if chunk.is_final:
@@ -145,6 +146,8 @@ def test_a_reply_waits_for_its_tools(program, provider):
     assert [(call.name, call.arguments) for call in first.calls] == [
         ("schematic_open", {"path": "a.kicad_sch"}), ("pcb_open", {"path": "b.kicad_pcb"}),
     ]
+    if program.id == "claude-code":  # Codex only says it when the call is complete
+        assert first.begun == ["schematic_open", "pcb_open"]
     messages.append(results(first.calls, "10k", "22k"))
     second = ask(provider, messages)
     assert (second.text, second.calls) == ("Reply: 10k and 22k", [])

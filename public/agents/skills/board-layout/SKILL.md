@@ -5,7 +5,7 @@ description: Bring a schematic onto the board, set its outline and rules, place 
 
 # Board layout
 
-1. After a schematic change, start with a draft that only has `update_from_schematic`. New parts then lie at the corner of the page.
+1. After a schematic change, start with a draft that only has `update_from_schematic`. New parts then lie at the corner of the page; the others keep their places.
 2. Read positions with `pcb_open` and `pcb_get_footprint` before moving anything, and look at the board with `kicad_picture`. Coordinates are millimetres and y points down. Do not work out distances yourself: `pcb_nearby` measures what is close to a part, a pin or a point, `pcb_free_space` finds where something fits.
 3. A new board needs an outline (`add_outline`) and, if it is screwed down, holes (`add_mounting_holes`). Ask for the size if nobody said it. For an enclosure, take the inner size, screws, bosses and areas to keep free from its drawing and use `fit_enclosure`. `board_fit_print` then makes a PDF to try it on paper.
 4. Set the rules before you place and route: `set_minimums` for the board maker, and net classes for supplies, high voltage and pairs with `set_net_class`. Work the widths out with `calculate`. `pcb_get_rules` shows what is there. A distance that no net class can say, such as creepage between two areas, is a `set_rule`.
@@ -13,8 +13,8 @@ description: Bring a schematic onto the board, set its outline and rules, place 
 6. Capacitors go next to their supply pin on the same side: `move_footprint` with `near` set to the pin (`"U3.7"`) finds the closest free place and turns the supply pad to it. Put all capacitors of an IC into one draft, the smallest first; it says how far each is from its pin. The loop of a switching regulator (input capacitor, switch, diode or low side, ground) has to be as small as possible. Crystals sit next to their pins. Antennas keep the clearance of their datasheet, with `add_keepout`. For supplies read the skill `power-supplies`, for USB, Ethernet, clocks and antennas `fast-signals`.
 7. `pcb_score_placement` says how long the connections are and where they cross. Use it to choose between two placements, not as a goal: what point 6 says comes first.
 8. When a sheet is used several times, lay out one copy and give the others the same layout with `repeat_layout`. Zones and drawings are not copied.
-9. Tracks do not follow a part that moves. Say so, and remove or redraw them in the same draft.
-10. Tracks, widths and vias come from the net classes of the project. Only give a width when the current needs a wider one.
+9. Tracks do not follow a part that moves. Say so, and remove them in the same draft (`remove` with the nets in `tracks_of`), then draw them again.
+10. Tracks, widths and vias come from the net classes of the project. Only give a width when the current needs a wider one. `set_track_width` changes those that are there.
 11. A ground plane is an `add_zone` on GND. Without points it covers the whole board. Zones are filled again in every draft.
 12. Each draft runs DRC. Place it only without new errors.
 

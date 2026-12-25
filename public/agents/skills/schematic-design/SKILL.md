@@ -1,6 +1,6 @@
 ---
 name: schematic-design
-description: Conventions for drawing readable schematics and adding a circuit block. Use before adding more than one or two parts to a schematic.
+description: Conventions for drawing readable schematics and adding a circuit block. Use before adding more than one or two parts to a schematic. For changes to what is drawn already, use circuit-changes.
 ---
 
 # Schematic design

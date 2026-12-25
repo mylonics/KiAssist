@@ -210,6 +210,7 @@ class TestReplies:
         chunks = _stream(_provider(api), HELLO, tools=[TOOL])
         assert "".join(c.thinking for c in chunks) == "Let me look."
         assert "".join(c.text for c in chunks) == "Opening."
+        assert [c.calling for c in chunks if c.calling] == ["schematic_open"]  # before its arguments are there
         assert chunks[-1].is_final
         assert chunks[-1].tool_calls == [AIToolCall("t1", "schematic_open", {"path": "a"})]
         assert chunks[-1].usage["input_tokens"] == 1000

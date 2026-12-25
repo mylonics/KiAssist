@@ -6,10 +6,12 @@ import logging
 import os
 import tempfile
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from ..cancellation import cancel_scope, current_event
 from .changeset import ChangeSet, Item, is_schematic
 from .cli import MIN_API_VERSION, find_kicad_cli, run_kicad_cli
 from .design import find_design, read_current, write_copy
@@ -130,12 +132,22 @@ def sheet_pictures(root: Path, sheets: Dict[str, Any], changes: ChangeSet) -> Li
         sheets: Every sheet by its key, with its ``name`` and ``page``.  Others are left out.
     """
     counts = Counter(item.sheet for item in (*changes.created, *changes.removed, *(a for _, a in changes.updated)))
-    pictures = []
-    for key, _ in Counter({key: count for key, count in counts.items() if key in sheets}).most_common(_MAX_PICTURES):
-        sheet = sheets[key]
-        png = _export(["sch", "export", "png", "--dpi", str(_SHEET_DPI), "--pages", sheet.page], root)
-        pictures.append(_picture(sheet.name, png, _SHEET_DPI, _marks(key, changes), 15 * MM, (110 * MM, 70 * MM)))
-    return pictures
+
+    def draw(key: str) -> Picture:
+        png = _export(["sch", "export", "png", "--dpi", str(_SHEET_DPI), "--pages", sheets[key].page], root)
+        return _picture(sheets[key].name, png, _SHEET_DPI, _marks(key, changes), 15 * MM, (110 * MM, 70 * MM))
+
+    drawn = [key for key, _ in Counter({key: count for key, count in counts.items() if key in sheets}).most_common(_MAX_PICTURES)]
+    if len(drawn) < 2:
+        return [draw(key) for key in drawn]
+    stop = current_event()
+
+    def draw_beside(key: str) -> Picture:
+        with cancel_scope(stop):
+            return draw(key)
+
+    with ThreadPoolExecutor(len(drawn)) as pool:
+        return list(pool.map(draw_beside, drawn))
 
 
 def board_pictures(board: Path, changes: ChangeSet, apart: Sequence[Item] = ()) -> List[Picture]:

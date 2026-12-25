@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 from . import saved_drafts, session
-from .board_edits import SYNC, BoardEditor, sync_settings
+from .board_edits import SYNC, BoardEditor, match_by_reference, sync_settings
 from .board_rules import RULE_EDITS, RuleSet, apply_rules, merged_project, read_rules
 from .changeset import (
     ChangeSet, Item, Snapshot, apply_changes, compare, is_schematic, read_items, sheet_key, still_the_same, take_snapshot,
@@ -118,6 +118,18 @@ class Draft:
             said.append(f"{self.check} finds {new} new error{'s' if new > 1 else ''}.")
         return said
 
+    def _issue(self, issue: Issue) -> Dict[str, Any]:
+        """Return a new finding.  Ids of what this draft adds are left out, since the next one gives others."""
+        new = {item.id for item in self.changes.created}
+        new |= {
+            pin.id.value for item in self.changes.created if hasattr(item.wrapper, "definition") for pin in _connections(item.wrapper)
+        }
+        found = issue.to_dict()
+        found["ids"] = [name for name in found["ids"] if name not in new]
+        if not found["ids"]:
+            del found["ids"]
+        return found
+
     def to_dict(self, *, pictures: bool = False) -> Dict[str, Any]:
         nets = [
             f"{reference}.{pin}: {_shown(new)} (was {_shown(old)})"
@@ -128,7 +140,7 @@ class Draft:
         found: Dict[str, Any] = {
             "draft_id": self.id, "file": str(self.design.root), "state": self.state,
             "changes": self.sentences, "nets": _cut(nets), "warnings": self.warnings(), "check": self.check,
-            "new_issues": _cut([issue.to_dict() for issue in self.new_issues]),
+            "new_issues": _cut([self._issue(issue) for issue in self.new_issues]),
             "fixed_issues": _cut([str(issue) for issue in self.fixed_issues]),
             "issue_count": self.issue_count, "left_out": self.left_out, "only_nets": self.only_nets,
             "about": self.about, "hard_to_read": _cut([str(issue) for issue in self.hard_to_read]),
@@ -137,6 +149,11 @@ class Draft:
         if pictures:
             found["pictures"] = [picture.to_dict() for picture in self.pictures]
         return found
+
+
+def _connections(part: Any) -> Iterable[Any]:
+    """Return the pins of a symbol or the pads of a footprint."""
+    return getattr(part.definition, "pins", None) or getattr(part.definition, "pads", ())
 
 
 def _shown(net: str) -> str:
@@ -316,8 +333,6 @@ def _problems_of_update(answer: Any) -> List[str]:
 def _sync_notes(answer: Any, board: Any, schematic: Any, settings: Any) -> List[str]:
     """Say what is left to do after a board was updated from its schematic."""
     said = _problems_of_update(answer)
-    if answer.new_footprint_count:
-        said.append("New parts are at the corner of the page. They still have to be placed and connected.")
     known = {symbol.reference for symbol in schematic.get_symbols()}
     extra = sorted({
         name for footprint in board.get_footprints()
@@ -343,6 +358,8 @@ def _plain_errors(method: Any) -> Any:
     return wrapped
 
 
+#: kiapi's AMM_REFERENCE: a symbol and its footprint are those with the same reference.
+_BY_REFERENCE = 2
 #: Board edits that put parts somewhere.
 _PLACING = {"move_footprint", "add_footprint", "repeat_layout"}
 
@@ -505,7 +522,7 @@ class DraftStore:
         from kipy.proto.common.types import DocumentType
 
         first = root.with_suffix(".kicad_sch") if sync else root
-        with windowless(first, libraries="footprint" if design.is_board else "symbol") as kicad:
+        with windowless(first, libraries="footprint" if design.is_board else "symbol", scratch=True) as kicad:
             if sync:
                 kicad.open_document(str(root), DocumentType.DOCTYPE_PCB)
             document = kicad.get_board() if design.is_board else kicad.get_schematic()
@@ -520,8 +537,13 @@ class DraftStore:
             old_rules = read_rules(document) if has_rules else None
 
             notes: List[str] = []
+            own_names: List[str] = []
+            was = old_nets
             if sync:
-                notes += _sync_notes(kicad.update_board_from_schematic(sync), document, kicad.get_schematic(), sync)
+                schematic = kicad.get_schematic()
+                if match_by_reference(document, schematic):
+                    sync.match_mode = _BY_REFERENCE
+                notes += _sync_notes(kicad.update_board_from_schematic(sync), document, schematic, sync)
                 sentences: List[str] = []
             else:
                 editor = BoardEditor(document) if design.is_board else SchematicEditor(
@@ -537,6 +559,8 @@ class DraftStore:
                         "never opened. The user can fix that."
                     ) from None
                 notes += editor.notes
+                if isinstance(editor, SchematicEditor):
+                    own_names, was = editor.own_names, editor.with_new_pins(old_nets)
 
             if has_fills or any(change.get("action") in ("add_zone", "route") for change in changes):
                 document.refill_zones(max_poll_seconds=120, poll_interval_seconds=0.05)
@@ -547,15 +571,21 @@ class DraftStore:
             rules = (old_rules, new_rules) if old_rules and (new_rules := read_rules(document)) != old_rules else None
             if not changed and not rules:
                 raise EditError("These changes leave the design as it is.")
-            if only_nets is not None and (surprises := _not_announced(old_nets, new_nets, only_nets)):
+            known = None if only_nets is None else [*only_nets, *own_names]
+            if known is not None and (surprises := _not_announced(was, new_nets, known)):
                 raise EditError(
                     "This would also change pins on nets that are not in nets: " + "; ".join(_cut(surprises))
                     + ". Correct the changes, or name those nets as well if that is what you want."
                 )
             if sync:
                 sentences = _describe_sync(changed, nets)
+                if _new_parts(changed):
+                    notes.insert(0, "New parts are at the corner of the page. They still have to be placed and connected.")
             elif not design.is_board:
-                notes += [f"{' and '.join(joined)} are one net now." for joined in joined_nets(old_nets, new_nets)]
+                notes += [
+                    f"{' and '.join(joined)} are one net now. To move a pin to another net, use disconnect before connect."
+                    for joined in joined_nets(was, new_nets)
+                ]
             issues = run_checks(document, new)
             touched = {item.id for item in (*changed.created, *(after for _, after in changed.updated))}
             marks = [] if design.is_board else new_and_fixed(old_marks, check_legibility(document, touched))[0]

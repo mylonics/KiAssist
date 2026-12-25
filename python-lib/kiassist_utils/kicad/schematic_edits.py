@@ -9,24 +9,23 @@ earlier one added.  Positions are in millimetres, as KiCad shows them.
 from __future__ import annotations
 
 import re
-from collections import defaultdict
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Collection, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from ..cancellation import Cancelled, is_cancelled
-from .changeset import SheetKey, sheet_key
+from .changeset import sheet_key
 from .circuit import reference_key
 from .geometry import (
     GRID, MM, Box, Pin, Point, body_box, definition_pins, drawing_box, field_box, item_box, mm, page_frame,
-    shown_fields, snap, symbol_box, symbol_pins, text_offsets, turned,
+    shown_fields, snap, symbol_box, symbol_pins, text_offsets,
 )
-from .layout import Arrangement, BlockNet, BlockPart, NoRoom, Shape, TextPlace, arrange, text_choices
-from .session import KiCadError
+from .layout import Arrangement, BlockNet, BlockPart, NoRoom, Shape, arrange, text_choices
+from .rewire import Rewiring, joined_nets, pin_nets
+from .symbol_items import (
+    SHAPES, EditError, PinKey, PinNets, pick_pin, place_text, power_types, quarter_turns, set_fields, set_mirror, set_text,
+    turned_box,
+)
 from .values import is_ground, rail_voltage
-
-
-class EditError(KiCadError):
-    """An edit that cannot be made, said so that the model can correct it."""
-
+from .wiring import on_wire
 
 #: ``action: (required, optional)`` keys.
 EDITS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
@@ -37,7 +36,11 @@ EDITS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
     "add_block": (("parts", "connections"), ("near", "x", "y", "sheet")),
     "edit_symbol": (("reference",), ("new_reference", "value", "footprint", "fields", "dnp")),
     "move_symbol": (("reference",), ("x", "y", "rotation", "mirror", "unit")),
+    "replace_symbol": (("reference", "lib_id"), ("value", "footprint", "fields", "pins")),
+    "move_to_sheet": (("references", "sheet"), ()),
     "connect": (("pins",), ("net",)),
+    "disconnect": (("pins",), ()),
+    "rename_net": (("net", "to"), ()),
     "add_wire": (("points",), ("sheet",)),
     "add_label": (("text",), ("x", "y", "pin", "kind", "shape", "direction", "sheet")),
     "add_no_connect": (("pins",), ()),
@@ -51,7 +54,6 @@ _BLOCK_PART = (("name", "lib_id"), ("value", "footprint", "fields", "dnp", "unit
 
 _DIRECTIONS = {"left": 1, "up": 2, "right": 3, "down": 4}
 _OUTWARD = {(-1, 0): 1, (0, -1): 2, (1, 0): 3, (0, 1): 4}
-_SHAPES = {"input": 1, "output": 2, "bidirectional": 3, "tri_state": 4, "passive": 5}
 #: Sides of a sheet by their number in KiCad's API, with the way out.
 _SIDES = {"left": (1, (-1, 0)), "right": (2, (1, 0)), "top": (3, (0, -1)), "bottom": (4, (0, 1))}
 #: A new sheet, and the room between two of its pins.
@@ -59,49 +61,8 @@ _SHEET_SIZE, _SHEET_PITCH = (24 * GRID, 16 * GRID), 2 * GRID
 #: KiCad's frame and the border of its title block.
 _MARGIN = 12 * MM
 
-PinNets = Dict[Tuple[str, str], str]
 
-
-def _power_types() -> Tuple[int, ...]:
-    from kipy.proto.schematic import schematic_types_pb2 as types
-
-    return tuple(
-        number for name, number in types.SchematicSymbolType.items() if "POWER" in name
-    )
-
-
-def pin_nets(schematic: Any) -> PinNets:
-    """Return the net of every pin, by reference and pin number."""
-    names: Dict[Tuple[SheetKey, str], str] = {}
-    for net in schematic.get_netlist():
-        for part in net.sheets:
-            key = sheet_key(part.path)
-            for item in part.items:
-                names[key, item.value] = net.name
-    nets: PinNets = {}
-    for symbol in schematic.get_symbols():
-        key = sheet_key(symbol.path)
-        for pin in symbol.definition.pins:
-            if (name := names.get((key, pin.id.value))) is not None:
-                nets[symbol.reference, pin.number] = name
-    return nets
-
-
-def joined_nets(before: PinNets, after: PinNets) -> List[Tuple[str, ...]]:
-    """Return the nets that were separate before and are one net now."""
-    sources: Dict[str, set] = defaultdict(set)
-    sizes: Dict[str, int] = defaultdict(int)
-    for net in before.values():
-        sizes[net] += 1
-    for pin, net in after.items():
-        old = before.get(pin)
-        # A net with a single pin is just that pin being connected.
-        if old and sizes[old] > 1:
-            sources[net].add(old)
-    return sorted(tuple(sorted(old)) for old in sources.values() if len(old) > 1)
-
-
-class SchematicEditor:
+class SchematicEditor(Rewiring):
     """Makes edits on the copy of a schematic that is open without a window."""
 
     def __init__(self, kicad: Any, schematic: Any, default_sheet: str = "/") -> None:
@@ -116,6 +77,9 @@ class SchematicEditor:
         self._added: List[Tuple[str, str]] = []
         #: Things the user should know that are not errors.
         self.notes: List[str] = []
+        #: Names that KiAssist gave to nets which had none.
+        self.own_names: List[str] = []
+        self._exchanged: List[Tuple[str, Dict[PinKey, PinKey]]] = []
         self._handlers: Dict[str, Callable[..., str]] = {
             name: getattr(self, f"_{name}") for name in EDITS
         }
@@ -194,10 +158,10 @@ class SchematicEditor:
                 pins = _sheet_pins(box)
                 if not pins:
                     raise EditError(f"The sheet {match[1]} has no pins yet. Use add_sheet_pins.")
-                return box, pins[_pick_pin(pins, f"The sheet {match[1]}", match[2])]
+                return box, pins[pick_pin(pins, f"The sheet {match[1]}", match[2])]
         units = self._find(match[1])
         pins = [(unit, pin) for unit in units for pin in symbol_pins(unit) if pin.active]
-        return pins[_pick_pin([pin for _, pin in pins], match[1], match[2])]
+        return pins[pick_pin([pin for _, pin in pins], match[1], match[2])]
 
     def _shown(self, name: str) -> str:
         """Return a part or pin with the reference the part got."""
@@ -288,16 +252,16 @@ class SchematicEditor:
         definition = self._library_symbol(lib_id)
         anchor = self._find(near)[0] if near else None
         sheet_name = self._sheet_of(anchor) if anchor is not None and sheet is None else self._sheet_name(sheet)
-        turns = _quarter_turns(rotation)
+        turns = quarter_turns(rotation)
         if not 1 <= unit <= max(definition.unit_count, 1):
             raise EditError(f"{lib_id} has {definition.unit_count} units, not a unit {unit}.")
 
         if x is not None and y is not None:
             position = snap(x * MM), snap(y * MM)
         elif anchor is not None:
-            position = self._free_place(sheet_name, anchor, _turned_box(drawing_box(definition, unit), turns))
+            position = self._free_place(sheet_name, anchor, turned_box(drawing_box(definition, unit), turns))
         elif x is None and y is None:
-            position = self._free_area(sheet_name, _turned_box(drawing_box(definition, unit), turns), None)
+            position = self._free_area(sheet_name, turned_box(drawing_box(definition, unit), turns), None)
         else:
             raise EditError("Say where: give x and y, or near a part.")
 
@@ -313,8 +277,8 @@ class SchematicEditor:
             self._names[name] = reference
         changed = False
         if mirror:
-            changed |= _set_mirror(symbol, mirror)
-        changed |= _set_fields(symbol, value=value, footprint=footprint, fields=fields, dnp=dnp)
+            changed |= set_mirror(symbol, mirror)
+        changed |= set_fields(symbol, value=value, footprint=footprint, fields=fields, dnp=dnp)
         if changed:
             self._update(sheet_name, [symbol])
         self._added.append((sheet_name, symbol.id.value))
@@ -348,7 +312,7 @@ class SchematicEditor:
                 for places in text_choices(symbol_box(symbol), len(texts)):
                     if not any(place.box(text).overlaps(box) for place, text in zip(places, texts) for box in others):
                         for field, place in zip(now, places):
-                            _place_text(symbol, field, place)
+                            place_text(symbol, field, place)
                         self._update(sheet, [symbol])
                         boxes[name] = _drawn_boxes(symbol)
                         break
@@ -372,7 +336,13 @@ class SchematicEditor:
         if x is not None and y is not None:
             shift = snap((x * MM - drawing.box.left) / 2) * 2, snap((y * MM - drawing.box.top) / 2) * 2
         else:
-            shift = self._free_area(sheet_name, drawing.box, item_box(anchor) if anchor is not None else None)
+            try:
+                shift = self._free_area(sheet_name, drawing.box, item_box(anchor) if anchor is not None else None)
+            except EditError:
+                halves = self._halves(parts, connections)
+                if not halves:
+                    raise
+                return ". ".join(self._add_block(*half, near=near, sheet=sheet_name) for half in halves)
         before = pin_nets(self._schematic)
         self._draw_block(sheet_name, members, nets, drawing, shift)
         self._check_block(members, nets, drawing.names, before)
@@ -391,9 +361,45 @@ class SchematicEditor:
             f" on {sheet_name}" if sheet_name != "/" else ""
         )
 
+    def _halves(
+        self, parts: Sequence[Dict[str, Any]], connections: Sequence[Dict[str, Any]],
+    ) -> List[Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]]:
+        """Cut a block that is too large for the sheet in two, where only names connect the halves."""
+        names = list(dict.fromkeys(str(part["name"]) for part in parts))
+
+        def users(connection: Dict[str, Any]) -> List[str]:
+            return [name for pin in connection["pins"] if (name := str(pin).partition(".")[0]) in names]
+
+        def is_supply(net: str) -> bool:
+            return is_ground(net) or rail_voltage(net) is not None or bool(self._power_symbol(net))
+
+        for holds in (lambda net: not net or not is_supply(net), lambda net: not net):
+            group = {name: number for number, name in enumerate(names)}
+            for connection in connections:
+                if holds(str(connection.get("net", ""))) and (together := {group[name] for name in users(connection)}):
+                    group = {name: min(together) if number in together else number for name, number in group.items()}
+            if len(set(group.values())) > 1:
+                break
+        else:
+            return []
+        # The order of the parts says best what belongs together.
+        order = sorted(set(group.values()))
+        sizes = [sum(number <= cut for number in group.values()) for cut in order[:-1]]
+        cut = min(zip(sizes, order), key=lambda entry: abs(2 * entry[0] - len(names)))[1]
+        halves = []
+        for first in (True, False):
+            mine = {name for name, number in group.items() if (number <= cut) == first}
+            nets = []
+            for connection in connections:
+                pins = [pin for pin in connection["pins"] if (name := str(pin).partition(".")[0]) in mine or first and name not in names]
+                if pins:
+                    nets.append({**connection, "pins": pins})
+            halves.append(([part for part in parts if str(part["name"]) in mine], nets))
+        return halves
+
     def _block_parts(self, parts: Sequence[Dict[str, Any]]) -> List["_Member"]:
         """Look up the parts of a block and give them references."""
-        power, members, references = _power_types(), [], {}
+        power, members, references = power_types(), [], {}
         for part in parts:
             name, unit = str(part["name"]), part.get("unit", 1)
             definition = self._library_symbol(part["lib_id"])
@@ -439,7 +445,7 @@ class SchematicEditor:
     def _block_pin(self, members: List["_Member"], own: List["_Member"], wanted: str) -> Tuple[str, str]:
         first = own[0]
         pins = definition_pins(first.definition)
-        number = pins[_pick_pin(pins, first.name, wanted)].number
+        number = pins[pick_pin(pins, first.name, wanted)].number
         for member in own:
             if any(pin.number == number for pin in member.shape.pins):
                 return member.key, number
@@ -474,13 +480,13 @@ class SchematicEditor:
             position = place.x + dx, place.y + dy
             symbol = self._place(sheet, part["lib_id"], position, place.turns, member.unit, member.reference)
             if place.mirror:
-                _set_mirror(symbol, place.mirror)
-            _set_fields(
+                set_mirror(symbol, place.mirror)
+            set_fields(
                 symbol, value=part.get("value"), footprint=part.get("footprint"), fields=part.get("fields"),
                 dnp=part.get("dnp"),
             )
             for field, text in zip(member.text_fields, place.texts):
-                _place_text(symbol, field, text.moved(dx, dy))
+                place_text(symbol, field, text.moved(dx, dy))
             self._update(sheet, [symbol])
             self._names[member.name] = member.reference
         ends = []
@@ -537,9 +543,9 @@ class SchematicEditor:
         changes = {"value": value, "footprint": footprint, **(fields or {})}
         for symbol in units:
             before = symbol.proto.SerializeToString()
-            _set_fields(symbol, value=value, footprint=footprint, fields=fields, dnp=dnp)
+            set_fields(symbol, value=value, footprint=footprint, fields=fields, dnp=dnp)
             if new_reference:
-                _set_text(symbol, "reference_field", new_reference)
+                set_text(symbol, "reference_field", new_reference)
             if symbol.proto.SerializeToString() != before:
                 self._update(self._sheet_of(symbol), [symbol])
         said = [f"{name} to {text or 'empty'}" for name, text in changes.items() if text is not None]
@@ -551,55 +557,12 @@ class SchematicEditor:
             raise EditError("Nothing to change was given.")
         return f"Set {reference} {', '.join(said)}"
 
-    def _move_symbol(
-        self, reference: str, x: Optional[float] = None, y: Optional[float] = None,
-        rotation: Optional[float] = None, mirror: Optional[str] = None, unit: Optional[int] = None,
-    ) -> str:
-        from kipy.geometry import Vector2
-
-        units = self._find(reference)
-        if unit is not None:
-            units = [s for s in units if s.unit == unit]
-        if len(units) != 1:
-            raise EditError(f"{reference} has {len(units)} matching units. Say which with unit.")
-        symbol = units[0]
-        sheet = self._sheet_of(symbol)
-        old = [pin.position for pin in symbol_pins(symbol) if pin.active]
-        wires = self._wires(self._view(sheet))
-        attached = sum(1 for w in wires for end in w if end in old)
-        if x is not None or y is not None:
-            target = (
-                snap(x * MM) if x is not None else symbol.position.x,
-                snap(y * MM) if y is not None else symbol.position.y,
-            )
-            dx, dy = target[0] - symbol.position.x, target[1] - symbol.position.y
-            for name in ("reference_field", "value_field", "footprint_field", "datasheet_field", "description_field"):
-                _shift(symbol, name, dx, dy)
-            shifted = []
-            for field in symbol.user_fields:
-                text = field.text
-                text.position = Vector2.from_xy(text.position.x + dx, text.position.y + dy)
-                field.text = text
-                shifted.append(field)
-            symbol.user_fields = shifted
-            symbol.position = Vector2.from_xy(*target)
-        if rotation is not None:
-            transform = symbol.transform
-            transform.orientation = _quarter_turns(rotation) + 1
-            symbol.transform = transform
-        if mirror is not None:
-            _set_mirror(symbol, mirror)
-        self._update(sheet, [symbol])
-        if attached:
-            ends = "1 wire end" if attached == 1 else f"{attached} wire ends"
-            self.notes.append(f"Wires do not follow {reference}; {ends} stayed where its pins were.")
-        self._join_wires(sheet, [pin.position for pin in symbol_pins(symbol) if pin.active])
-        return f"Move {reference} to {mm(symbol.position.x)}, {mm(symbol.position.y)}"
-
     def _connect(self, pins: Sequence[str], net: str = "") -> str:
         if isinstance(pins, str) or not pins:
             raise EditError('pins must be a list, for example ["R1.2", "C3.1"].')
         found = [self._pin(name) for name in pins]
+        for symbol, pin in found:
+            self._unmark(self._sheet_of(symbol), pin)
         if net:
             for symbol, pin in found:
                 self._name_net(self._sheet_of(symbol), pin, net)
@@ -612,7 +575,7 @@ class SchematicEditor:
         if len(sheets) > 1:
             raise EditError("These pins are on different sheets. Give a net to connect them by name.")
         for (_, a), (_, b) in zip(found, found[1:]):
-            self._wire_pins(next(iter(sheets)), a, b)
+            self._wire_or_name(next(iter(sheets)), a, b)
         return f"Connect {' to '.join(map(self._shown, pins))}"
 
     def _name_net(self, sheet: str, pin: Pin, net: str) -> None:
@@ -622,7 +585,24 @@ class SchematicEditor:
         if power:
             self._add_power(sheet, pin, power)
             return
-        self._label(sheet, local, pin.position, self._label_kind(net), _OUTWARD.get(pin.outward, 3), "passive")
+        kind, shape = self._label_kind(net), "passive"
+        if kind == "local" and (shape_of_pin := self._missing_label(sheet, local)):
+            kind, shape = "hierarchical", shape_of_pin
+        self._label(sheet, local, pin.position, kind, _OUTWARD.get(pin.outward, 3), shape)
+
+    def _missing_label(self, sheet: str, name: str) -> str:
+        """Return the shape of the pin *name* of a sheet when no label in the sheet belongs to it, or else ``""``."""
+        box = next((
+            box for parent in self._sheets for box in self._view(parent).get_sheet_symbols()
+            if f"{parent}{box.name_field.text.value}/" == sheet
+        ), None)
+        shapes = {number: shape for shape, number in SHAPES.items()}
+        pin = next((pin for pin in box.pins if pin.text.value == name), None) if box is not None else None
+        if pin is None or any(
+            type(label).__name__ == "HierarchicalLabel" and label.text.value == name for label in self._view(sheet).get_labels()
+        ):
+            return ""
+        return shapes.get(pin.shape, "passive")
 
     def _label_kind(self, net: str) -> str:
         """Return the kind of label that the design uses for *net*."""
@@ -636,7 +616,7 @@ class SchematicEditor:
         """Return the library symbol that stands for the supply *net*, or ``""``."""
         from kipy.errors import KiCadError as KipyError
 
-        power = _power_types()
+        power = power_types()
         for symbol in self.symbols:
             if symbol.definition.type in power and symbol.value == net and symbol.definition.id.library:
                 return f"{symbol.definition.id.library}:{symbol.definition.id.name}"
@@ -661,12 +641,38 @@ class SchematicEditor:
             # Beside a part the symbol stays upright, on a short wire.
             turns = 0
             end = (end[0] + pin.outward[0] * 2 * GRID, end[1])
+            if self._share_power(sheet, pin, end, lib_id.partition(":")[2]):
+                return
             self._add_wires(sheet, [(pin.position, end)])
         self._place(sheet, lib_id, end, turns, 1, self._next_reference("#PWR"))
         self._join_wires(sheet, [end])
 
-    def _wire_pins(self, sheet: str, a: Pin, b: Pin) -> None:
-        """Draw a wire between two pins that touches nothing else."""
+    def _share_power(self, sheet: str, pin: Pin, end: Point, net: str) -> bool:
+        """Lead a pin to the power symbol of the pin above or below it, where a second one would lie on it."""
+        wires = self._wires(self._view(sheet))
+        for symbol in self.symbols:
+            x, y = symbol.position.x, symbol.position.y
+            if symbol.value == net and x == end[0] and 0 < abs(y - end[1]) < 4 * GRID and self._power_name(symbol) \
+                    and self._sheet_of(symbol) == sheet and not _runs_along([pin.position, end, (x, y)], wires):
+                nets = pin_nets(self._schematic)
+                allowed = {self._pin_key(pin), *(key for key, name in nets.items() if name == net)}
+                if self._try_route(sheet, [pin.position, end, (x, y)], pin, allowed) is None:
+                    return True
+        return False
+
+    def _try_route(self, sheet: str, route: Sequence[Point], pin: Pin, allowed: Collection[PinKey]) -> Optional[Set[PinKey]]:
+        """Draw a wire from *pin* and keep it if it reaches *allowed* pins only.  Return the others, or ``None``."""
+        wires = self._add_wires(sheet, list(zip(route, route[1:])))
+        after = pin_nets(self._schematic)
+        net = after.get(self._pin_key(pin))
+        touched = {other for other, name in after.items() if name == net} - set(allowed)
+        if not touched and all(after.get(other) == net for other in allowed if other in after):
+            return None
+        self._view(sheet).remove_items(wires)
+        return touched
+
+    def _wire_pins(self, sheet: str, a: Pin, b: Pin, *, clean: bool = False) -> None:
+        """Draw a wire between two pins that touches nothing else, and with *clean* does not run across a part."""
         if a.position == b.position:
             return
         before = pin_nets(self._schematic)
@@ -679,16 +685,17 @@ class SchematicEditor:
         parts = [symbol_box(s).grown(-GRID // 4) for s in self.symbols if self._sheet_of(s) == sheet]
         # KiCad makes one wire of two that lie on each other, and a trial could not be taken back.
         wires_there = self._wires(view)
-        free = [route for route in _routes(a, b) if not _runs_along(route, wires_there)]
+        free = [
+            route for route in _routes(a, b)
+            if not _runs_along(route, wires_there) and not (clean and _crossings(route, parts))
+        ]
         routes = sorted(free, key=lambda route: (_crossings(route, parts), len(route)))
-        touched: set = set()
+        touched: Set[PinKey] = set()
         for route in routes[:12]:
-            wires = self._add_wires(sheet, list(zip(route, route[1:])))
-            after = pin_nets(self._schematic)
-            touched = {pin for pin, net in after.items() if net == after.get(self._pin_key(a))} - expected
-            if not touched and after.get(self._pin_key(a)) == after.get(self._pin_key(b)):
+            result = self._try_route(sheet, route, a, expected)
+            if result is None:
                 return
-            view.remove_items(wires)
+            touched = result
         others = ", ".join(".".join(pin) for pin in sorted(touched)[:6])
         raise EditError(
             f"There is no simple wire between these pins that does not touch {others or 'something else'}. "
@@ -738,7 +745,7 @@ class SchematicEditor:
         needed = []
         for point in dict.fromkeys(points):
             ends = sum(point in wire for wire in wires) + (1 if point in pins else 0)
-            through = sum(_inside(point, wire) for wire in wires)
+            through = sum(on_wire(point, wire) for wire in wires)
             if point not in have and through and ends + 2 * through >= 3 or point not in have and ends >= 3:
                 junction = Junction()
                 junction.position = Vector2.from_xy(*point)
@@ -765,14 +772,15 @@ class SchematicEditor:
     ) -> str:
         if kind not in ("local", "global", "hierarchical"):
             raise EditError("kind must be local, global or hierarchical.")
-        if shape not in _SHAPES:
-            raise EditError(f"shape must be one of {', '.join(_SHAPES)}.")
+        if shape not in SHAPES:
+            raise EditError(f"shape must be one of {', '.join(SHAPES)}.")
         if direction and direction not in _DIRECTIONS:
             raise EditError("direction must be left, right, up or down.")
         spin = _DIRECTIONS.get(direction, 3)
         if pin:
             symbol, found = self._pin(pin)
             name, point = self._sheet_of(symbol), found.position
+            self._unmark(name, found)
             spin = _DIRECTIONS.get(direction) or _OUTWARD.get(found.outward, 3)
         elif x is not None and y is not None:
             name = self._sheet_name(sheet)
@@ -793,7 +801,7 @@ class SchematicEditor:
         label.position = Vector2.from_xy(*point)
         label.spin_style = spin
         if kind != "local":
-            label.shape = _SHAPES[shape]
+            label.shape = SHAPES[shape]
         self._view(sheet).create_items(label)
 
     def _add_no_connect(self, pins: Sequence[str]) -> str:
@@ -802,8 +810,15 @@ class SchematicEditor:
 
         if isinstance(pins, str) or not pins:
             raise EditError('pins must be a list, for example ["U1.7"].')
-        for name in pins:
-            symbol, pin = self._pin(name)
+        found = {name: self._pin(name) for name in pins}
+        wirings = {sheet: self._wiring(sheet) for sheet in {self._sheet_of(symbol) for symbol, _ in found.values()}}
+        for name, (symbol, pin) in found.items():
+            wiring = wirings[self._sheet_of(symbol)]
+            here = [anchor.kind for anchor in wiring.at(pin.position) if anchor.id not in (symbol.id.value, pin.id)]
+            if "no_connect" in here:
+                continue
+            if here or wiring.has_wire(pin.position):
+                raise EditError(f"{self._shown(name)} is connected. Take it off its net first, with disconnect.")
             marker = NoConnectMarker()
             marker.position = Vector2.from_xy(*pin.position)
             self._view(self._sheet_of(symbol)).create_items(marker)
@@ -820,9 +835,13 @@ class SchematicEditor:
             for symbol in self.symbols if symbol.reference.startswith("#") for pin in symbol_pins(symbol)
         }
         ids = list(dict.fromkeys(owners.get(item, item) for item in ids))
-        for reference in references:
-            for symbol in self._find(reference):
-                self._view(self._sheet_of(symbol)).remove_items(symbol)
+        if references:
+            before = self._nets()
+            parts = {symbol.id.value: symbol for reference in references for symbol in self._find(reference)}
+            off = {(symbol.reference, pin.number) for symbol in parts.values() for pin in symbol_pins(symbol)}
+            self._pull_out(list(parts.values()))
+            self._hold_together(before, off)
+            self._no_other_change(before, off=off)
         missing = set(ids)
         for name in self._sheets:
             view = self._view(name)
@@ -831,7 +850,10 @@ class SchematicEditor:
                 view.remove_items(items)
                 missing -= {item.id.value for item in items}
         if missing:
-            raise EditError(f"There is no item with id {sorted(missing)[0]}.")
+            raise EditError(
+                f"There is no item with id {sorted(missing)[0]}. To take pins off a net, use disconnect: it removes the "
+                "wires and labels that are not needed any more."
+            )
         count = f"{len(ids)} item{'s' if len(ids) != 1 else ''}" if ids else ""
         return "Remove " + " and ".join(filter(None, [", ".join(references), count]))
 
@@ -925,7 +947,7 @@ class SchematicEditor:
         made = []
         for name in wanted:
             # Signals come in at the left and go out at the right.
-            at = side or ("right" if shapes[name] == _SHAPES["output"] else "left")
+            at = side or ("right" if shapes[name] == SHAPES["output"] else "left")
             lowest[at] += _SHEET_PITCH
             pin = SheetPin()
             text = pin.text
@@ -1005,7 +1027,7 @@ class _Member:
             raise EditError("mirror must be x, y or none.")
         self.shown = BlockPart(
             self.key, self.shape, reference_key(reference)[0], texts,
-            None if rotation is None else _quarter_turns(rotation), (part.get("mirror") or "").replace("none", ""),
+            None if rotation is None else quarter_turns(rotation), (part.get("mirror") or "").replace("none", ""),
         )
 
 
@@ -1018,19 +1040,6 @@ def _drawn_boxes(item: Any) -> List[Box]:
     return [box.grown(1)] if box else []
 
 
-def _pick_pin(pins: Sequence[Pin], part: str, wanted: str) -> int:
-    """Return the index of the pin with this number, or else with this name."""
-    for key in (lambda p: p.number, lambda p: p.name):
-        found = [index for index, pin in enumerate(pins) if key(pin) == wanted]
-        if len({pins[index].position for index in found}) == 1:
-            return found[0]
-        if found:
-            numbers = ", ".join(pins[index].number for index in found)
-            raise EditError(f"{part} has several pins named {wanted}. Use the number: {numbers}.")
-    listing = ", ".join(f"{p.number} ({p.name})" if p.name and p.name != "~" else p.number for p in pins[:80])
-    raise EditError(f"{part} has no pin {wanted!r} on a placed unit. Its pins are {listing}.")
-
-
 def _check_keys(entry: Any, required: Tuple[str, ...], optional: Tuple[str, ...]) -> None:
     if not isinstance(entry, dict):
         raise EditError(f"{entry!r} must be an object with {', '.join(required)}.")
@@ -1038,28 +1047,6 @@ def _check_keys(entry: Any, required: Tuple[str, ...], optional: Tuple[str, ...]
         raise EditError(f"{', '.join(missing)} is missing.")
     if unknown := [name for name in entry if name not in required + optional]:
         raise EditError(f"{', '.join(unknown)} is not used here. Allowed: {', '.join(required + optional)}.")
-
-
-def _place_text(symbol: Any, field_name: str, place: TextPlace) -> None:
-    """Put a field where *place* says, level however the symbol is turned."""
-    from kipy.geometry import Vector2
-
-    transform = symbol.transform
-    turns = max(transform.orientation - 1, 0), transform.mirror_x, transform.mirror_y
-    angle = 90 if turns[0] % 2 else 0
-    # The way the text runs from its anchor when it is aligned left.
-    runs_right = turned(turned((1, 0), angle // 90), *turns) == (1, 0)
-    align = {"left": 1, "center": 2, "right": 3}[place.align]
-    field = getattr(symbol, field_name)
-    text = field.text
-    attributes = text.attributes
-    attributes.angle = angle
-    attributes.horizontal_alignment = align if runs_right else 4 - align
-    attributes.vertical_alignment = 2
-    text.attributes = attributes
-    text.position = Vector2.from_xy(place.x, place.y)
-    field.text = text
-    setattr(symbol, field_name, field)
 
 
 def check_edit(edit: Any, edits: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]]) -> Dict[str, Any]:
@@ -1110,16 +1097,6 @@ def check_block(parts: Any, connections: Any) -> None:
                 )
 
 
-def _quarter_turns(rotation: float) -> int:
-    if rotation % 90:
-        raise EditError("rotation must be 0, 90, 180 or 270.")
-    return int(rotation // 90) % 4
-
-
-def _turned_box(box: Box, turns: int) -> Box:
-    return Box.around(turned(p, turns) for p in ((box.left, box.top), (box.right, box.bottom)))
-
-
 def _runs_along(route: Sequence[Point], wires: Sequence[Tuple[Point, Point]]) -> bool:
     """True when a part of *route* lies on a wire."""
     for start, end in zip(route, route[1:]):
@@ -1144,12 +1121,21 @@ def _routes(a: Pin, b: Pin) -> List[List[Point]]:
         for stop in stops:
             (ax, ay), (bx, by) = start, stop
             middle_x, middle_y = snap((ax + bx) / 2), snap((ay + by) / 2)
-            for corners in (
+            ways = [
                 [(bx, ay)], [(ax, by)],
                 [(middle_x, ay), (middle_x, by)], [(ax, middle_y), (bx, middle_y)],
-            ):
+            ]
+            # Around what lies between two pins in line.
+            aside = (4 * GRID, -4 * GRID)
+            ways += [[(ax + d, ay), (ax + d, by)] for d in aside if ax == bx]
+            ways += [[(ax, ay + d), (bx, ay + d)] for d in aside if ay == by]
+            for corners in ways:
                 route = _simplified([a.position, start, *corners, stop, b.position])
-                if route not in routes:
+                # KiCad makes one wire of two that lie on each other, so none may turn back on itself.
+                turns_back = any(
+                    p[0] == q[0] == r[0] or p[1] == q[1] == r[1] for p, q, r in zip(route, route[1:], route[2:])
+                )
+                if route not in routes and not turns_back:
                     routes.append(route)
     return routes
 
@@ -1160,7 +1146,7 @@ def _simplified(path: Sequence[Point]) -> List[Point]:
     for point in path:
         if kept and point == kept[-1]:
             continue
-        if len(kept) > 1 and _inside(kept[-1], (kept[-2], point)):
+        if len(kept) > 1 and on_wire(kept[-1], (kept[-2], point)):
             kept.pop()
         kept.append(point)
     return kept
@@ -1170,15 +1156,6 @@ def _crossings(route: Sequence[Point], boxes: Sequence[Box]) -> int:
     """Return how often *route* runs through one of *boxes*."""
     wires = [Box.around(pair).grown(1) for pair in zip(route, route[1:])]
     return sum(wire.overlaps(box) for wire in wires for box in boxes)
-
-
-def _inside(point: Point, wire: Tuple[Point, Point]) -> bool:
-    """True when *point* is on *wire* but not at one of its ends."""
-    (x1, y1), (x2, y2) = wire
-    x, y = point
-    if point in wire or (x2 - x1) * (y - y1) != (y2 - y1) * (x - x1):
-        return False
-    return min(x1, x2) <= x <= max(x1, x2) and min(y1, y2) <= y <= max(y1, y2)
 
 
 def _to_point(value: Any, ends: Iterable[Point]) -> Point:
@@ -1195,71 +1172,3 @@ def _to_point(value: Any, ends: Iterable[Point]) -> Point:
         if abs(end[0] - x) < GRID / 4 and abs(end[1] - y) < GRID / 4:
             return end
     return snap(x), snap(y)
-
-
-def _set_text(symbol: Any, field_name: str, text: str) -> None:
-    field = getattr(symbol, field_name)
-    content = field.text
-    content.value = text
-    field.text = content
-    setattr(symbol, field_name, field)
-
-
-def _shift(symbol: Any, field_name: str, dx: int, dy: int) -> None:
-    from kipy.geometry import Vector2
-
-    field = getattr(symbol, field_name)
-    content = field.text
-    content.position = Vector2.from_xy(content.position.x + dx, content.position.y + dy)
-    field.text = content
-    setattr(symbol, field_name, field)
-
-
-def _set_mirror(symbol: Any, mirror: str) -> bool:
-    if mirror not in ("x", "y", "none"):
-        raise EditError("mirror must be x, y or none.")
-    transform = symbol.transform
-    transform.mirror_x, transform.mirror_y = mirror == "x", mirror == "y"
-    symbol.transform = transform
-    return True
-
-
-def _set_fields(
-    symbol: Any, *, value: Optional[str], footprint: Optional[str], fields: Optional[Dict[str, str]], dnp: Optional[bool],
-) -> bool:
-    """Set the given fields and return whether there were any."""
-    from kipy.schematic_types import SchematicField
-
-    given = dict(fields or {})
-    named = {"value": "value_field", "footprint": "footprint_field", "datasheet": "datasheet_field", "description": "description_field"}
-    if value is not None:
-        given["Value"] = value
-    if footprint is not None:
-        given["Footprint"] = footprint
-    user = {field.name: field for field in symbol.user_fields}
-    for name, text in given.items():
-        if name.lower() == "reference":
-            raise EditError("Change the reference with new_reference.")
-        if name.lower() == "footprint" and text and ":" not in text:
-            raise EditError(f"footprint must be LIBRARY:FOOTPRINT, not {text!r}.")
-        if name.lower() in named:
-            _set_text(symbol, named[name.lower()], str(text))
-            continue
-        field = user.get(name)
-        if field is None:
-            field = SchematicField()
-            field.name = name
-            field.visible = False
-            content = field.text
-            content.position = symbol.position
-            field.text = content
-        content = field.text
-        content.value = str(text)
-        field.text = content
-        user[name] = field
-    symbol.user_fields = list(user.values())
-    if dnp is not None:
-        attributes = symbol.attributes
-        attributes.do_not_populate = dnp
-        symbol.attributes = attributes
-    return bool(given) or dnp is not None

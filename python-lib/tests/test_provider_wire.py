@@ -16,6 +16,7 @@ httpx = pytest.importorskip("httpx2")
 pytest.importorskip("openai")
 pytest.importorskip("google.genai")
 
+from kiassist_utils.ai import chat_completions as completions_module  # noqa: E402
 from kiassist_utils.ai import gemini as gemini_module  # noqa: E402
 from kiassist_utils.ai import openai as openai_module  # noqa: E402
 
@@ -296,6 +297,36 @@ def test_openai_stream(openai):
     assert chunks[-1].is_final and chunks[-1].tool_calls[0].id == "call_1"
     assert chunks[-1].usage["input_tokens"] == 90
     assert [item["type"] for item in chunks[-1].provider_content.items] == ["reasoning", "message", "function_call"]
+
+
+def test_openai_says_at_once_which_tool_it_calls(openai):
+    begun = {**CALL, "arguments": "", "status": "in_progress"}
+    provider, _ = openai(_events(
+        _delta("I move it."), {"type": "response.output_item.added", "sequence_number": 2, "output_index": 1, "item": begun},
+        {"type": "response.completed", "sequence_number": 3, "response": _openai_reply(_said("I move it."), CALL)},
+    ))
+    chunks = _stream(provider, [AIMessage("user", "hi")], tools=[TOOL])
+    assert [chunk.calling for chunk in chunks] == ["", "move_part", ""]
+
+
+def test_other_servers_say_at_once_which_tool_they_call():
+    def piece(**call):
+        return {
+            "id": "c", "object": "chat.completion.chunk", "created": 1, "model": "m",
+            "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, **call}]}, "finish_reason": None}],
+        }
+
+    network = _Network(_events(
+        piece(id="t1", type="function", function={"name": "move_part", "arguments": ""}),
+        piece(function={"arguments": '{"side": '}), piece(function={"arguments": '"back"}'}),
+    ))
+    provider = completions_module.ChatCompletionsProvider(api_key="key", model="m", base_url="http://localhost/v1")
+    provider._async_client = completions_module._openai.AsyncOpenAI(
+        api_key="key", http_client=httpx.AsyncClient(transport=httpx.MockTransport(network)), max_retries=0,
+    )
+    chunks = _stream(provider, [AIMessage("user", "hi")], tools=[TOOL])
+    assert [chunk.calling for chunk in chunks] == ["move_part", ""]
+    assert chunks[-1].tool_calls == [AIToolCall("t1", "move_part", {"side": "back"})]
 
 
 def test_openai_searches(openai):

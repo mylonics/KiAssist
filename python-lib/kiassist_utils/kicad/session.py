@@ -283,18 +283,10 @@ def _environment(extra: Dict[str, str]) -> Iterator[None]:
                     os.environ[name] = value
 
 
-@contextmanager
-def windowless(path: str | os.PathLike = "", *, libraries: str = "") -> Iterator[Any]:
-    """Open *path* in KiCad without a window and yield the ``kipy.KiCad``.
-
-    Args:
-        path:      Schematic or board to open, if any.
-        libraries: ``"symbol"`` or ``"footprint"`` to be able to place parts of
-                   that kind.  Without a window KiCad loads none by itself.
-    """
+def start_windowless(libraries: str = "", path: str | os.PathLike = "") -> Any:
+    """Start a KiCad without a window and return the ``kipy.KiCad``, which the caller has to close."""
     from kipy import KiCad
     from kipy.errors import KiCadError as KipyError
-    from kipy.proto.common.types import LibraryType
 
     cli = find_kicad_cli(MIN_API_VERSION)
     if cli is None:
@@ -305,10 +297,62 @@ def windowless(path: str | os.PathLike = "", *, libraries: str = "") -> Iterator
     except (KipyError, TimeoutError, OSError) as exc:
         raise KiCadError(f"KiCad could not open {Path(path).name or 'without a window'}: {exc}") from exc
     try:
-        if libraries:
-            kind = LibraryType.LT_SYMBOL if libraries == "symbol" else LibraryType.LT_FOOTPRINT
+        _load(kicad, libraries)
+    except BaseException:
+        kicad.close()
+        raise
+    return kicad
+
+
+def _load(kicad: Any, libraries: str) -> None:
+    from kipy.proto.common.types import LibraryType
+
+    kinds = {"symbol": LibraryType.LT_SYMBOL, "footprint": LibraryType.LT_FOOTPRINT}
+    for name, kind in kinds.items():
+        if libraries in (name, "all"):
             kicad.load_all_libraries(kind)
             kicad.wait_for_libraries(kind, interval_ms=50)
+
+
+def _from_spare(path: Path, libraries: str) -> Optional[Any]:
+    """Open *path* in the KiCad that waits, if there is one."""
+    from kipy.errors import KiCadError as KipyError
+    from kipy.proto.common.types import DocumentType
+
+    from .spare import spare
+
+    if not libraries or (kicad := spare.take()) is None:
+        return None
+    is_board = path.suffix == ".kicad_pcb"
+    try:
+        kicad.open_document(str(path), DocumentType.DOCTYPE_PCB if is_board else DocumentType.DOCTYPE_SCHEMATIC)
+        _load(kicad, libraries)  # those of the project
+        return kicad
+    except KipyError as exc:
+        logger.debug("The spare KiCad did not open %s: %s", path.name, exc)
+        kicad.close()
+        return None
+
+
+@contextmanager
+def windowless(path: str | os.PathLike = "", *, libraries: str = "", scratch: bool = False) -> Iterator[Any]:
+    """Open *path* in KiCad without a window and yield the ``kipy.KiCad``.
+
+    Args:
+        path:      Schematic or board to open, if any.
+        libraries: ``"symbol"`` or ``"footprint"`` to be able to place parts of
+                   that kind, or ``"all"``.  Without a window KiCad loads none by itself.
+        scratch:   *path* is a copy that nobody looks at while KiCad closes, so
+                   there is no need to wait for that.
+    """
+    kicad = _from_spare(Path(path), libraries) if path else None
+    if kicad is None:
+        kicad = start_windowless(libraries, path)
+    try:
         yield kicad
     finally:
-        kicad.close()
+        # Windows does not remove files that are still open.
+        if scratch and sys.platform != "win32":
+            threading.Thread(target=kicad.close, name="kicad-close").start()
+        else:
+            kicad.close()
