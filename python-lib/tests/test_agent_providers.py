@@ -372,6 +372,13 @@ def test_problems_are_explained(program, provider, state, asked, says):
     assert provider._sessions == []
 
 
+def test_the_end_of_a_limit_is_known(provider):
+    """So the chat can offer to go on then."""
+    with pytest.raises(AIProviderError) as caught:
+        ask(provider, [AIMessage("user", "limit")])
+    assert caught.value.resets_at == 2_000_000_000
+
+
 def test_missing_program_is_explained(provider, program, monkeypatch):
     monkeypatch.setenv(program.agent.program.variable, "/nowhere")
     with pytest.raises(AIProviderError, match="is not installed on this computer. Get it at https://"):

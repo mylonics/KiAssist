@@ -8,7 +8,8 @@ in the same way:
 * ``POST /api/<method>``: calls a public method of the backend with a JSON list
   of arguments.  Needs the key.
 * ``/events``: a WebSocket.  The window sends ``{"key": …}`` first and gets the
-  current state, then lists of events (:mod:`.events`).
+  current state, then lists of events (:mod:`.events`).  It also says if it
+  wants to know about KiCad (``kicad``) and if it has the focus (``looking``).
 * ``GET /<key>/.well-known/kicad-remote-provider``: tells KiCad's Remote Symbols
   panel which page to show.
 
@@ -29,7 +30,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
 
 import uvicorn
 from starlette.applications import Starlette
@@ -235,6 +236,8 @@ class LocalServer:
         self.port: int = self._socket.getsockname()[1]
         self.address = f"http://127.0.0.1:{self.port}"
         self.watch = KiCadWatch(api.events, look)
+        #: The windows that have the focus.
+        self._looking: Set[WebSocket] = set()
         routes: List[Any] = [
             Route("/api/{method}", self._call, methods=["POST"]),
             Route("/{key}/.well-known/kicad-remote-provider", self._provider),
@@ -258,6 +261,11 @@ class LocalServer:
         """Return the address of a page, with the key where no server sees it."""
         fragment = "&".join(f"{key}={value}" for key, value in {"key": self._key, **options}.items())
         return f"{(base or self.address).rstrip('/')}/{name}#{fragment}"
+
+    @property
+    def looking(self) -> bool:
+        """True while the user looks at one of KiAssist's windows."""
+        return bool(self._looking)
 
     @property
     def panel_address(self) -> str:
@@ -359,6 +367,8 @@ class LocalServer:
                 elif watching and not wants:
                     self.watch.remove()
                 watching = wants
+                if isinstance(message, dict) and "looking" in message:
+                    (self._looking.add if message["looking"] else self._looking.discard)(window)
                 message = await window.receive_json()
 
         tasks: List[Awaitable[None]] = [asyncio.create_task(send()), asyncio.create_task(receive())]
@@ -366,6 +376,7 @@ class LocalServer:
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
             unsubscribe()
+            self._looking.discard(window)
             if watching:
                 self.watch.remove()
             for task in tasks:

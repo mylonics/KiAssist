@@ -210,9 +210,36 @@ export interface RunState {
   usage: Record<string, number>;
   context_window: number;
   log_id: string | null;
+  /** How long it took, without the time it waited for the user. */
+  worked_ms: number;
   error: string | null;
+  /** When the limit that stopped it is over, in seconds since 1970. */
+  resets_at: number | null;
   cancelled: boolean;
   done: boolean;
+}
+
+/** A message to send later. */
+export interface MessageDraft {
+  text: string;
+  images: string[];
+  selection?: KiCadSelection | null;
+  /** The earlier message that this one takes the place of. */
+  replaces?: string | null;
+  /** What the chat shows for it, when a button wrote the text. */
+  shown?: string;
+  /** It has nothing to do with the chat, and gets one of its own. */
+  apart?: boolean;
+}
+
+/** One that waits, see waiting_api.py. */
+export interface WaitingMessage extends MessageDraft {
+  id: string;
+  session_id: string | null;
+  /** When it is sent, in seconds since 1970.  Without a time it is sent after the running reply. */
+  at: number | null;
+  /** Why it could not be sent. */
+  problem: string;
 }
 
 export interface KiCadDocument {
@@ -284,7 +311,8 @@ export type DockView = 'chat' | 'parts' | 'board' | 'check';
 
 /** What happens in KiAssist, for every window. */
 export type BackendEvent =
-  | { type: 'state'; project_path: string | null; session_id: string | null; edits_allowed: boolean; run: RunState | null; review: DesignReview }
+  | { type: 'state'; project_path: string | null; session_id: string | null; edits_allowed: boolean; run: RunState | null; review: DesignReview; waiting: WaitingMessage[] }
+  | { type: 'waiting'; waiting: WaitingMessage[] }
   | { type: 'disconnected' }
   | { type: 'project'; path: string }
   | { type: 'providers' }
@@ -1011,7 +1039,11 @@ export interface SessionMessageMeta {
   /** What the assistant got, when a button wrote the message and `display_text` is shown for it. */
   asked?: string;
   cancelled?: boolean;
+  /** Missing in chats of earlier versions. */
+  worked_ms?: number;
   error?: string;
+  /** When the limit that stopped the reply is over, in seconds since 1970. */
+  resets_at?: number;
   /** UI-created note (context Q&A, notices). */
   note?: boolean;
   error_card?: { title: string; body: string; openSettingsFor?: string; retryable?: boolean };
@@ -1114,6 +1146,9 @@ export interface BackendApi {
   set_provider: (provider: string, model: string) => Promise<ApiResult>;
   get_step_limit: () => Promise<ApiResult & { steps: number; default: number }>;
   set_step_limit: (steps: number | null) => Promise<ApiResult>;
+  /** If the system tells the user when the assistant needs them. */
+  get_call_back: () => Promise<ApiResult & { on: boolean }>;
+  set_call_back: (on: boolean) => Promise<ApiResult>;
   set_effort: (provider: string, effort: string | null) => Promise<ApiResult & { effort?: string }>;
   // Dual-model (primary / secondary) configuration
   get_model_config: () => Promise<ModelConfigResult>;
@@ -1148,6 +1183,10 @@ export interface BackendApi {
   answer_question: (streamId: string, questionId: string, answer: RunAnswer) => Promise<ApiResult>;
   steer_stream: (message: string, model?: string | null, selection?: KiCadSelection | null) => Promise<StartStreamResult>;
   cancel_stream: (streamId?: string | null) => Promise<ApiResult>;
+  /** Send it at a time, after the running reply, or now if there is none.  Without success it waits and says why. */
+  send_later: (draft: MessageDraft, at?: number | null) => Promise<ApiResult>;
+  send_waiting: (waitingId: string) => Promise<ApiResult & { code?: 'busy' }>;
+  drop_waiting: (waitingId: string) => Promise<ApiResult>;
   get_kicad_setup: () => Promise<KiCadSetup>;
   set_up_kicad: () => Promise<KiCadSetup>;
   get_router: () => Promise<RouterStatus>;
@@ -1267,7 +1306,8 @@ export interface BackendApi {
   validate_project_path: (path: string) => Promise<ProjectValidationResult>;
   browse_for_project: () => Promise<BrowseProjectResult>;
   get_projects_list: () => Promise<ProjectsListResult>;
-  set_project_path: (path: string) => Promise<ApiResult & { changed?: boolean }>;
+  /** While a reply runs the project stays, unless the reply may be stopped. */
+  set_project_path: (path: string, stop?: boolean) => Promise<ApiResult & { changed?: boolean; code?: 'busy' }>;
   // Session management
   get_sessions: (projectPath?: string) => Promise<SessionsResult>;
   resume_session: (sessionId: string, projectPath?: string) => Promise<ResumeSessionResult>;

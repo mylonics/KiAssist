@@ -1,27 +1,21 @@
 /** The chat: what was said, the reply that is written right now, and what the user wants to send. */
 import type {
-  ApprovalDecision, BackendEvent, KiCadSelection, PictureComment, RunAnswer, RunState, SessionInfo, SessionMessage,
+  ApprovalDecision, BackendEvent, KiCadSelection, MessageDraft, PictureComment, RunAnswer, RunState, SessionInfo, SessionMessage,
+  WaitingMessage,
 } from '../types/backend';
-import { backend, onEvent } from './backend';
+import { backend, onEvent, place } from './backend';
 import { clickedName, knownNames, NO_NAMES, type KnownNames } from './names';
 import { Observable } from './observable';
 import { applyEvent } from './runs';
+import { clock } from './times';
 
-/** A message that is written but not sent. */
-export interface Draft {
-  text: string;
-  images: string[];
-  /** The earlier message that this one takes the place of. */
-  replaces?: string;
-  /** What the chat shows for it, when a button wrote the text. */
-  shown?: string;
-  /** It has nothing to do with the chat, and gets one of its own. */
-  apart?: boolean;
-}
+const EMPTY: MessageDraft = { text: '', images: [] };
+/** Where the page keeps what is written in its message box. */
+const WRITTEN = `kiassist-written-${place || 'main'}`;
+/** Seconds after the end of a limit, as clocks differ a little. */
+const A_MOMENT = 30;
 
-const EMPTY: Draft = { text: '', images: [] };
-
-export const isEmpty = (draft: Draft) => !draft.text.trim() && !draft.images.length;
+export const isEmpty = (draft: MessageDraft) => !draft.text.trim() && !draft.images.length;
 
 export class ChatWork extends Observable {
   /** False until the backend was reached, and again when it is gone. */
@@ -39,18 +33,22 @@ export class ChatWork extends Observable {
   raw = false;
   problem = '';
   /** What the message box holds. */
-  draft: Draft = EMPTY;
-  /** Messages to send one by one once the reply is finished. */
-  queue: Draft[] = [];
+  draft: MessageDraft = EMPTY;
+  /** Messages that are sent later. */
+  waiting: WaitingMessage[] = [];
   sessions: SessionInfo[] = [];
   sessionId: string | null = null;
   names: KnownNames = NO_NAMES;
 
-  /** What was added to the running reply from this window, by id. */
-  private corrections = new Map<string, Draft>();
+  /** The user reads something further up, or opened it.  The chat does not move to its end then, and nothing in it gets shorter. */
+  reading = false;
+  /** The reply that shows all its steps because of that. */
+  unfolded: string | null = null;
+
   private loads = 0;
 
   start() {
+    this.draft = { text: localStorage.getItem(WRITTEN) ?? '', images: [] };
     onEvent(event => { this.handle(event); this.changed(); });
   }
 
@@ -80,6 +78,7 @@ export class ChatWork extends Observable {
         this.project = event.project_path;
         this.sessionId = event.session_id;
         this.editsAllowed = event.edits_allowed;
+        this.waiting = event.waiting;
         this.setRun(event.run?.done ? null : event.run);
         void this.loadNames();
         void this.loadHistory();
@@ -88,12 +87,14 @@ export class ChatWork extends Observable {
         this.project = event.path;
         this.names = NO_NAMES;
         void this.loadNames();
-        this.queue = this.queue.filter(draft => !draft.apart); // a button asked it about the other project
         this.leaveChat();
         break;
       case 'session':
         this.sessionId = event.session_id;
         this.leaveChat();
+        break;
+      case 'waiting':
+        this.waiting = event.waiting;
         break;
       case 'edits_allowed':
         this.editsAllowed = event.allowed;
@@ -109,9 +110,9 @@ export class ChatWork extends Observable {
         break;
       case 'run_finished':
         this.setRun(event.run);
+        if (this.reading) this.unfolded = event.run.assistant_message_id;
         void this.loadHistory(event.run);
         void this.loadNames();
-        this.goOn(event.run);
         break;
       default:
         if (!this.run) return;
@@ -128,8 +129,7 @@ export class ChatWork extends Observable {
 
   /** Another chat is shown from now on. */
   private leaveChat() {
-    this.giveBack(this.queue.filter(draft => !draft.apart));
-    this.queue = this.queue.filter(draft => draft.apart);
+    this.reading = false;
     this.setRun(null);
     void this.loadHistory();
   }
@@ -175,34 +175,21 @@ export class ChatWork extends Observable {
 
   // -------------------------------------------------------------- sending
 
-  setDraft(draft: Draft) {
+  setDraft(draft: MessageDraft) {
     this.draft = draft;
+    // Text to change an earlier message with means nothing without that message.
+    if (draft.text && !draft.replaces) localStorage.setItem(WRITTEN, draft.text);
+    else localStorage.removeItem(WRITTEN);
     this.changed();
   }
 
-  /** Put messages that were not sent in front of what is in the message box. */
-  private giveBack(drafts: Draft[]) {
-    if (!drafts.length) return;
-    const all = [...drafts, this.draft];
+  /** Put a message that was not sent in front of what is in the message box. */
+  private giveBack(message: MessageDraft) {
+    const both = [message, this.draft];
     this.setDraft({
-      text: all.map(draft => draft.text).filter(Boolean).join('\n\n'), images: all.flatMap(draft => draft.images),
-      replaces: all.find(draft => draft.replaces)?.replaces,
+      text: both.map(draft => draft.text).filter(Boolean).join('\n\n'), images: both.flatMap(draft => draft.images),
+      replaces: message.replaces ?? this.draft.replaces,
     });
-  }
-
-  /** A reply is finished: send what waited for it, and give back what the assistant did not get any more. */
-  private goOn(run: RunState) {
-    const left = run.corrections.map(correction => this.corrections.get(correction.id)).filter(draft => draft !== undefined);
-    this.corrections.clear();
-    if (run.cancelled || run.error) {
-      this.giveBack([...left, ...this.queue.filter(draft => !draft.apart)]);
-      this.queue = this.queue.filter(draft => draft.apart);
-    } else {
-      this.giveBack(left);
-    }
-    // After an error the next one would most likely fail as well.
-    const next = this.queue.find(draft => !draft.apart) ?? this.queue[0];
-    if (next && !run.error) void this.sendQueued(next);
   }
 
   private get sentSelection() {
@@ -216,16 +203,13 @@ export class ChatWork extends Observable {
     let sent = false;
     if (this.busy && !draft.replaces) {
       const result = await backend.correct_stream(draft.text, selection, draft.images).catch(() => null);
-      if (result?.success) {
-        this.corrections.set(result.correction_id ?? '', draft);
-        return true;
-      }
+      if (result?.success) return true;
       if (result && result.code !== 'finished') sent = await this.attempt(Promise.resolve(result));
       else sent = await this.begin(draft, selection);
     } else {
       sent = await this.begin(draft, selection);
     }
-    if (!sent) this.giveBack([draft]);
+    if (!sent) this.giveBack(draft);
     return sent;
   }
 
@@ -234,35 +218,51 @@ export class ChatWork extends Observable {
     const { draft, sentSelection: selection } = this;
     this.setDraft(EMPTY);
     const sent = await this.attempt(backend.steer_stream(draft.text, null, selection));
-    if (!sent) this.giveBack([draft]);
+    if (!sent) this.giveBack(draft);
     return sent;
   }
 
-  private begin(draft: Draft, selection: KiCadSelection | null) {
+  private begin(draft: MessageDraft, selection: KiCadSelection | null) {
     return this.attempt(backend.start_stream_message(draft.text, null, this.raw, draft.replaces ?? null, selection, draft.images, draft.shown ?? ''));
   }
 
   /** Keep the message until the reply is finished. */
-  sendLater() {
-    this.queue = [...this.queue, this.draft];
+  async sendLater(): Promise<boolean> {
+    const { draft, sentSelection: selection } = this;
     this.setDraft(EMPTY);
+    const kept = await this.later({ ...draft, selection });
+    if (!kept) this.giveBack(draft);
+    return kept;
   }
 
-  dropQueued(draft: Draft) {
-    this.queue = this.queue.filter(entry => entry !== draft);
-    this.changed();
+  /** Give a message to the backend.  If it cannot be sent, it waits there and says why. */
+  private later(draft: MessageDraft, at: number | null = null) {
+    return this.attempt(backend.send_later(draft, at).then(() => ({ success: true })));
   }
 
-  /** Send a message that waited.  It goes on waiting if that fails. */
-  async sendQueued(draft: Draft): Promise<boolean> {
-    this.dropQueued(draft);
-    const nothingSaid = !this.history.length && !this.run;
-    const sent = (!draft.apart || nothingSaid || await this.attempt(backend.new_chat_session())) && await this.begin(draft, null);
-    if (!sent) {
-      this.queue = [draft, ...this.queue];
-      this.changed();
-    }
-    return sent;
+  dropWaiting(message: WaitingMessage) {
+    return this.attempt(backend.drop_waiting(message.id));
+  }
+
+  sendWaiting(message: WaitingMessage) {
+    return this.attempt(backend.send_waiting(message.id).then(({ success, code, error }) => ({ success: success || !code, error })));
+  }
+
+  /** Take a message that waits back into the message box. */
+  async editWaiting(message: WaitingMessage) {
+    if (await this.dropWaiting(message)) this.giveBack(message);
+  }
+
+  /** When a message is sent that waits, and where. */
+  sentWhen(message: WaitingMessage): string {
+    const here = message.apart || !message.session_id || message.session_id === this.sessionId;
+    const when = message.at ? `At ${clock(message.at)}` : this.busy && here ? 'After this reply' : 'Waits';
+    return when + (message.apart ? ', in a chat of its own' : here ? '' : ', in another chat');
+  }
+
+  /** What other pages asked for, and is not started yet. */
+  get asked(): number {
+    return this.waiting.filter(message => message.apart && !message.problem).length;
   }
 
   withdraw(correctionId: string) {
@@ -273,19 +273,15 @@ export class ChatWork extends Observable {
 
   /**
    * Ask for something from another place, such as the check of the design.  It gets a chat of its own, once the running
-   * reply is finished; until then it is in the queue.  The chat shows *shown* in place of a long *text*.
+   * reply is finished.  The chat shows *shown* in place of a long *text*.
    */
   ask(text: string, shown = ''): Promise<boolean> {
-    if (this.waits(text)) return Promise.resolve(true);
-    const draft: Draft = { text, shown, images: [], apart: true };
-    this.queue = [...this.queue, draft];
-    this.changed();
-    return this.busy ? Promise.resolve(true) : this.sendQueued(draft);
+    return this.later({ text, shown, images: [], apart: true });
   }
 
   /** It was asked for, and waits for the end of the running reply. */
   waits(text: string): boolean {
-    return this.queue.some(draft => draft.text === text);
+    return this.waiting.some(message => message.text === text && !message.problem);
   }
 
   /** Write an earlier message again; what came after it is replaced. */
@@ -293,13 +289,32 @@ export class ChatWork extends Observable {
     this.setDraft({ text: message.meta?.asked ?? message.content, images: message.images ?? [], replaces: message.id });
   }
 
-  /** Ask again for *reply*, which is replaced. */
-  again(reply: SessionMessage) {
+  /** What *reply* answers, to be asked again in its place. */
+  private askedFor(reply: SessionMessage): MessageDraft | null {
     const earlier = this.history.slice(0, this.history.indexOf(reply)).reverse();
     const asked = earlier.find(message => message.role === 'user' && !message.ui_only);
-    if (!asked) return Promise.resolve(false);
+    if (!asked) return null;
     const { content, images = [], id: replaces, meta } = asked;
-    return this.begin(meta?.asked ? { text: meta.asked, shown: content, images, replaces } : { text: content, images, replaces }, null);
+    return meta?.asked ? { text: meta.asked, shown: content, images, replaces } : { text: content, images, replaces };
+  }
+
+  /** Ask again for *reply*, which is replaced. */
+  again(reply: SessionMessage) {
+    const asked = this.askedFor(reply);
+    return asked ? this.begin(asked, null) : Promise.resolve(false);
+  }
+
+  /** What to do about *reply*, which a limit stopped: go on, by itself once the limit is over. */
+  goOnLabel({ meta }: SessionMessage): string {
+    if (!meta?.resets_at || this.waiting.some(message => message.at && message.session_id === this.sessionId)) return '';
+    return meta.resets_at * 1000 > Date.now() ? `Go on at ${clock(meta.resets_at)}` : 'Go on';
+  }
+
+  goOn(reply: SessionMessage) {
+    const at = (reply.meta.resets_at ?? 0) + A_MOMENT;
+    // It only counts for the chat if something was done or said.
+    const draft = (reply.ui_only && this.askedFor(reply)) || { text: 'Go on where you stopped.', images: [] };
+    return this.later(draft, at * 1000 > Date.now() ? at : null);
   }
 
   stop() {
@@ -359,8 +374,9 @@ export class ChatWork extends Observable {
     return this.attempt(backend.show_in_kicad(references, nets, ids, board));
   }
 
-  /** Follow clicks on parts and nets that are named in a text. */
-  followName = (event: { target: EventTarget | null }) => {
+  /** Follow clicks on parts and nets that are named in a text.  What a click opens stays where it is, so this has to know first. */
+  clicked = (event: { target: EventTarget | null }) => {
+    if ((event.target as Element).closest('details:not([open]) > summary, .work[aria-expanded="false"]')) this.reading = true;
     const name = clickedName(event.target);
     if (name) void this.showInKiCad(name.references, name.nets);
   };

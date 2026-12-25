@@ -59,7 +59,11 @@ class Run:
         self.user_entry_id: Optional[str] = None
         self.assistant_entry_id: Optional[str] = None
         self.error: Optional[str] = None
+        #: When the limit that stopped the reply is over, in seconds since 1970.
+        self.resets_at: Optional[float] = None
         self.cancelled = False
+        #: It was stopped for something else, so nothing that waits for its end is sent.
+        self.followed = False
         self.done = False
         #: Pictures the user sent, as ``data:`` URLs.
         self.images: List[str] = []
@@ -78,6 +82,11 @@ class Run:
         self._activity_since = 0.0
         self._answer: Any = None
         self._answered = threading.Event()
+        self._began = time.monotonic()
+        self._ended: Optional[float] = None
+        #: Since when it waits for the user, and how long it did before.
+        self._asked_at: Optional[float] = None
+        self._waited = 0.0
 
     # ------------------------------------------------------------ watching
 
@@ -108,10 +117,20 @@ class Run:
                 "usage": dict(self.usage),
                 "context_window": self.context_window,
                 "log_id": self.log_id,
+                "worked_ms": self.worked_ms,
                 "error": self.error,
+                "resets_at": self.resets_at,
                 "cancelled": self.cancelled,
                 "done": self.done,
             }
+
+    @property
+    def worked_ms(self) -> int:
+        """How long the reply took, without the time it waited for the user."""
+        with self._events.lock:
+            now = self._ended or time.monotonic()
+            waiting = now - self._asked_at if self._asked_at is not None else 0.0
+            return int((now - self._began - self._waited - waiting) * 1000)
 
     def _publish(self, type: str, **data: Any) -> None:
         self._events.publish(type, stream_id=self.stream_id, **data)
@@ -246,6 +265,15 @@ class Run:
                 self._publish("corrections", corrections=[])
             return taken
 
+    def give_back_corrections(self) -> List[Dict[str, Any]]:
+        """Return what the model did not get before the reply ended.  No more are taken."""
+        with self._events.lock:
+            self._closed = True
+            left, self._corrections = self._corrections, []
+            if left:
+                self._publish("corrections", corrections=[])
+            return left
+
     def set_plan(self, plan: Optional[Dict[str, Any]]) -> None:
         with self._events.lock:
             self.plan = plan
@@ -265,6 +293,7 @@ class Run:
         with self._events.lock:
             self._answer = None
             self._answered.clear()
+            self._asked_at = time.monotonic()
             setattr(self, kind, prompt)
             self._publish(kind, **{kind: prompt})
 
@@ -284,6 +313,8 @@ class Run:
                 prompt = getattr(self, kind)
                 if prompt is not None and prompt["id"] == prompt_id:
                     self._answer = answer
+                    self._waited += time.monotonic() - (self._asked_at or time.monotonic())
+                    self._asked_at = None
                     setattr(self, kind, None)
                     self._publish(kind, **{kind: None})
                     self._answered.set()
@@ -314,5 +345,6 @@ class Run:
             self.question = None
             self.assistant_entry_id = assistant_entry_id
             self.cancelled = self.cancel.is_set()
+            self._ended = time.monotonic()
             self.done = True
             self._events.publish("run_finished", run=self.snapshot())

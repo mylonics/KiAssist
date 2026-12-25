@@ -1,5 +1,6 @@
 /** Keeps a copy of a run up to date with the backend's events. */
 import type { BackendEvent, Plan, RunPart, RunState, SessionMessage, StreamToolEntry } from '../types/backend';
+import { lasting } from './times';
 
 /** Apply *event* to *run*; events of other runs change nothing. */
 export function applyEvent(run: RunState, event: BackendEvent): void {
@@ -91,6 +92,33 @@ export function savedPieces({ content, meta }: SessionMessage): Piece[] {
   const steps = meta?.tool_history ?? [];
   const text: RunPart[] = content ? [{ type: 'text', text: content }] : [];
   return piecesOf(meta?.parts ?? [...text, ...steps.map((_, index) => ({ type: 'tool' as const, index }))], steps);
+}
+
+/** What led to an answer, which is put away behind one line. */
+export interface Work {
+  /** Such as "Worked for 2 min 14 s, 15 steps, 2 did not work". */
+  label: string;
+  hidden: Set<Piece>;
+}
+
+/** Text before a step that is longer than this says more than what comes next. */
+const REMARK = 300;
+/** Fewer lines are shown as they are. */
+const WORTH_IT = 3;
+
+/** Find what of a finished reply can be put away: its steps, and what was said about the next one. */
+export function workOf(pieces: Piece[], milliseconds?: number): Work | null {
+  const answer = pieces.map(piece => piece.type).lastIndexOf('text');
+  const hidden = pieces.filter((piece, index) => piece.type === 'steps' || piece.type === 'note'
+    || (piece.type === 'text' && index !== answer && piece.text.trim().length <= REMARK && pieces[index + 1]?.type === 'steps'));
+  const steps = hidden.flatMap(piece => (piece.type === 'steps' ? piece.steps : []));
+  if (!steps.length || hidden.filter(piece => piece.type !== 'steps').length + steps.length < WORTH_IT) return null;
+  const failed = steps.filter(step => step.is_error).length;
+  const label = [
+    milliseconds ? `Worked for ${lasting(milliseconds)}` : '', `${steps.length} ${steps.length === 1 ? 'step' : 'steps'}`,
+    failed ? `${failed} did not work` : '',
+  ].filter(Boolean).join(', ');
+  return { label, hidden: new Set(hidden) };
 }
 
 /** Where a plan is: the step that is worked on, or how many are finished. */

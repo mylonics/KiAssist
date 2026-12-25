@@ -143,7 +143,7 @@ export function Composer({ onSend }: { onSend: () => void }) {
 export function Waiting() {
   const dock = useDock();
   const corrections = dock.run?.done ? [] : dock.run?.corrections ?? [];
-  if (!corrections.length && !dock.queue.length) return null;
+  if (!corrections.length && !dock.waiting.length) return null;
   return (
     <ul className="waiting">
       {corrections.map(correction => (
@@ -155,14 +155,16 @@ export function Waiting() {
           <p>{correction.text}</p>
         </li>
       ))}
-      {dock.queue.map((draft, index) => (
-        <li key={index}>
+      {dock.waiting.map(message => (
+        <li key={message.id}>
           <div className="row">
-            <span className="quiet">{dock.busy ? 'After this reply' : 'Waits'}{draft.apart && ', in a chat of its own'}</span>
-            {!dock.busy && <button type="button" className="link" disabled={!dock.provider?.ready} onClick={() => dock.sendQueued(draft)}>Start now</button>}
-            <button type="button" className="link" onClick={() => dock.dropQueued(draft)}>Remove</button>
+            <span className="quiet">{dock.sentWhen(message)}</span>
+            {!dock.busy && <button type="button" className="link" disabled={!dock.provider?.ready} onClick={() => dock.sendWaiting(message)}>Send now</button>}
+            {!message.shown && <button type="button" className="link" onClick={() => dock.editWaiting(message)}>Edit</button>}
+            <button type="button" className="link" onClick={() => dock.dropWaiting(message)}>Remove</button>
           </div>
-          <p>{draft.shown || draft.text || 'Picture'}</p>
+          <p>{message.shown || message.text || 'Picture'}</p>
+          {message.problem && <p className="problem" role="alert">{message.problem}</p>}
         </li>
       ))}
     </ul>

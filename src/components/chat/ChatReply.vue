@@ -1,15 +1,29 @@
 <script setup lang="ts">
 /** Text, steps and their outcomes in the order they came. */
+import { computed, ref } from 'vue';
 import { partsPage } from '../../composables/usePartsPage';
 import { useWindow } from '../../composables/useWindow';
 import type { KnownNames } from '../../shared/names';
-import type { Piece } from '../../shared/runs';
+import type { Piece, Work } from '../../shared/runs';
 import ChatQuestion from './ChatQuestion.vue';
 import MessageText from './MessageText.vue';
 import PlacedDraft from './PlacedDraft.vue';
 import ToolStep from './ToolStep.vue';
 
-defineProps<{ pieces: Piece[]; names: KnownNames; /** When the current step began. */ since?: number }>();
+const props = defineProps<{
+  pieces: Piece[]; names: KnownNames; thoughts?: string;
+  /** When the current step began. */
+  since?: number;
+  /** What is put away behind one line, unless it is `unfolded`. */
+  work?: Work | null;
+  unfolded?: boolean;
+}>();
+
+const open = ref(props.unfolded);
+const folded = computed(() => Boolean(props.work) && !open.value);
+/** Each with its place, so that what is open stays open. */
+const shown = computed(() => props.pieces.map((piece, key) => ({ piece, key }))
+  .filter(({ piece }) => !folded.value || !props.work?.hidden.has(piece)));
 
 const { page } = useWindow();
 function look(name: string) {
@@ -19,7 +33,11 @@ function look(name: string) {
 </script>
 
 <template>
-  <template v-for="(piece, index) in pieces" :key="index">
+  <button v-if="work" type="button" class="work" :aria-expanded="!folded" @click="open = !open">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4" /></svg>{{ work.label }}
+  </button>
+  <details v-if="thoughts?.trim() && !folded" class="more thoughts"><summary>Thoughts</summary><MessageText :text="thoughts" /></details>
+  <template v-for="{ piece, key } in shown" :key="key">
     <MessageText v-if="piece.type === 'text'" :text="piece.text" :names="names" />
     <ChatQuestion v-else-if="piece.type === 'user'" :text="piece.text" />
     <p v-else-if="piece.type === 'note'" class="quiet">{{ piece.text }}</p>

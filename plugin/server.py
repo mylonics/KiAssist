@@ -3,7 +3,7 @@
 # # What the tools need from python-lib/pyproject.toml, without the app's window
 # # and AI models, and what kicad-python-nightly needs.  A test compares them.
 # dependencies = [
-#     "mcp>=1.0.0,<2.0.0",
+#     "mcp>=1.19.0,<2.0.0",
 #     "charset-normalizer>=3.0,<3.4.2",
 #     "easyeda2kicad>=0.0.1",
 #     "cloudscraper>=1.2.0",

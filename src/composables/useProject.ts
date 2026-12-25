@@ -1,5 +1,5 @@
 /** The project that KiAssist works on, and the ones to choose from. */
-import { computed, ref, shallowRef, watch } from 'vue';
+import { computed, ref, shallowRef } from 'vue';
 import type { BackendApi, ContextLifecycleState, KiCadInstance, RecentProject } from '../types/backend';
 import { onEvent } from '../shared/backend';
 import { getApi, normalizeError, waitForApi } from './useApi';
@@ -20,11 +20,14 @@ const LOOK_EVERY = 3_000;
 const inKiCad = shallowRef<Project[]>([]);
 const recent = shallowRef<Project[]>([]);
 const chosen = ref('');
+/** What the user wants to open while the assistant works on the open project. */
+const held = shallowRef<Pick<Project, 'name' | 'path'> | null>(null);
 /** False until the projects were read once. */
 const loaded = ref(false);
 const error = ref('');
 
 const same = (one: string, other: string) => one.toLowerCase() === other.toLowerCase();
+const nameOf = (path: string) => path.split(/[\\/]/).pop()!.replace(/\.kicad_pro$/, '');
 /** *path* may be the project's file or its folder. */
 const isAt = (project: Project, path: string) => same(project.path, path) || project.path.toLowerCase().startsWith(`${path.toLowerCase()}/`)
   || project.path.toLowerCase().startsWith(`${path.toLowerCase()}\\`);
@@ -72,9 +75,9 @@ async function look() {
     recent.value = found.recent_projects.map(fromList);
     error.value = '';
     if (wanted) follow(wanted);
-    if (!chosen.value) {
-      if (inKiCad.value.length === 1) chosen.value = inKiCad.value[0].path;
-      else if (!inKiCad.value.length && recent.value.length) chosen.value = recent.value[0].path;
+    if (!chosen.value && !wanted) {
+      const [first] = inKiCad.value.length ? inKiCad.value : recent.value;
+      if (first && inKiCad.value.length < 2) await open(first);
     }
   } catch (reason) {
     error.value = normalizeError(reason);
@@ -84,10 +87,29 @@ async function look() {
   }
 }
 
-function choose(next: Project) {
-  chosen.value = next.path;
-  if (!next.open) getApi()?.add_recent_project(next.path).catch(() => null);
+/** Work on another project.  False while the assistant works on the open one, unless it may be stopped. */
+async function open({ path }: Pick<Project, 'path'>, stop = false): Promise<boolean> {
+  const result = await getApi()?.set_project_path(path, stop);
+  if (!result || result.code === 'busy') return false;
+  if (!result.success) throw new Error(result.error || 'The project could not be opened.');
+  chosen.value = path;
+  wanted = '';
+  return true;
 }
+
+async function choose(next: Pick<Project, 'name' | 'path'> & { open?: boolean }, stop = false) {
+  held.value = null;
+  error.value = '';
+  try {
+    if (!await open(next, stop)) held.value = next;
+    else if (!next.open) void getApi()?.add_recent_project(next.path).catch(() => null);
+  } catch (reason) {
+    error.value = normalizeError(reason);
+  }
+}
+/** Stop the assistant for the project that was asked for. */
+const openHeld = () => (held.value ? choose(held.value, true) : undefined);
+const stay = () => { held.value = null; };
 
 async function browse() {
   const api = getApi();
@@ -100,7 +122,7 @@ async function browse() {
     }
     await api.add_recent_project(result.path);
     await look();
-    chosen.value = result.path;
+    await choose({ path: result.path, name: nameOf(result.path) });
   } catch (reason) {
     error.value = normalizeError(reason);
   }
@@ -147,8 +169,6 @@ let started = false;
 
 function start() {
   started = true;
-  // The chat follows the backend's "project" event.
-  watch(chosen, path => { if (path) getApi()?.set_project_path(path).catch(reason => { error.value = normalizeError(reason); }); });
   onEvent((event) => {
     // The dock can choose a project too.
     if (event.type === 'project' && !(project.value && isAt(project.value, event.path))) follow(event.path);
@@ -161,5 +181,5 @@ function start() {
 
 export function useProject() {
   if (!started) start();
-  return { project, others, loaded, error, look, choose, browse, about, describing, question, waiting, describe, tell, endDescribing };
+  return { project, others, loaded, error, look, choose, browse, held, openHeld, stay, about, describing, question, waiting, describe, tell, endDescribing };
 }

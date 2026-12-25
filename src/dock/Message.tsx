@@ -3,7 +3,7 @@ import { memo, useEffect, useState } from 'react';
 import { renderMarkdown } from '../shared/markdown';
 import type { SessionMessage, StreamToolEntry } from '../types/backend';
 import type { KnownNames } from '../shared/names';
-import { savedPieces, type Piece } from '../shared/runs';
+import { savedPieces, workOf, type Piece, type Work } from '../shared/runs';
 import { PlanProgress } from './Asking';
 import { Placed } from './Changes';
 import { parts } from './partsStore';
@@ -14,7 +14,7 @@ export const Text = memo(({ text, names }: { text: string; names?: KnownNames })
 ));
 
 /** How the model came to its answer, if it says so. */
-export function Thoughts({ text }: { text?: string }) {
+function Thoughts({ text }: { text?: string }) {
   if (!text?.trim()) return null;
   return (
     <details className="more thoughts">
@@ -75,10 +75,15 @@ function Drawn({ name }: { name: string }) {
   );
 }
 
-/** Text and tool calls in the order they came. */
-export function Reply({ pieces, since = 0 }: { pieces: Piece[]; since?: number }) {
+/** Text and tool calls in the order they came.  *work* is put away behind one line, unless it is *unfolded*. */
+export function Reply({ pieces, thoughts, since = 0, work = null, unfolded = false }: {
+  pieces: Piece[]; thoughts?: string; since?: number; work?: Work | null; unfolded?: boolean;
+}) {
   const { names } = useDock();
-  return pieces.map((piece, index) => {
+  const [open, setOpen] = useState(unfolded);
+  const folded = Boolean(work) && !open;
+  const shown = pieces.map((piece, index) => {
+    if (folded && work?.hidden.has(piece)) return null;
     switch (piece.type) {
       case 'text': return <Text key={index} text={piece.text} names={names} />;
       case 'user': return <Question key={index} text={piece.text} />;
@@ -88,6 +93,17 @@ export function Reply({ pieces, since = 0 }: { pieces: Piece[]; since?: number }
       case 'steps': return <div className="steps" key={index}>{piece.steps.map((step, at) => <Step key={at} step={step} since={since} />)}</div>;
     }
   });
+  return (
+    <>
+      {work && (
+        <button type="button" className="work" aria-expanded={open} onClick={() => setOpen(!open)}>
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4" /></svg>{work.label}
+        </button>
+      )}
+      {!folded && <Thoughts text={thoughts} />}
+      {shown}
+    </>
+  );
 }
 
 export function Question({ text, selection, images = [], onEdit }: {
@@ -106,9 +122,13 @@ export function Question({ text, selection, images = [], onEdit }: {
 }
 
 /** An entry of the saved chat. */
-export const Entry = memo(({ message, planGoesOn, onEdit }: {
-  message: SessionMessage; planGoesOn?: boolean; onEdit?: (message: SessionMessage) => void;
+export const Entry = memo(({ message, planGoesOn, unfolded, goOn, onEdit }: {
+  message: SessionMessage; planGoesOn?: boolean; unfolded?: boolean;
+  /** The button to go on after a limit, if there is something to go on with. */
+  goOn?: string;
+  onEdit?: (message: SessionMessage) => void;
 }) => {
+  const dock = useDock();
   const meta = message.meta ?? {};
   if (message.role === 'user') {
     return (
@@ -119,12 +139,13 @@ export const Entry = memo(({ message, planGoesOn, onEdit }: {
     );
   }
   const error = meta.error ?? meta.error_card?.body;
+  const pieces = savedPieces(message);
   return (
     <div className="reply">
-      <Thoughts text={meta.thinking} />
-      <Reply pieces={savedPieces(message)} />
+      <Reply pieces={pieces} thoughts={meta.thinking} work={workOf(pieces, meta.worked_ms)} unfolded={unfolded} />
       {meta.plan && !planGoesOn && <PlanProgress plan={meta.plan} />}
       {error && <p className="problem" role="alert">{error}</p>}
+      {goOn && <p><button type="button" onClick={() => dock.goOn(message)}>{goOn}</button></p>}
       {meta.cancelled && <p className="quiet">Stopped</p>}
     </div>
   );

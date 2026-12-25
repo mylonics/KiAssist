@@ -248,6 +248,16 @@ def path_problem(call: CallReview, roots: Iterable[Path]) -> Optional[str]:
     return None
 
 
+def metadata(name: str) -> Optional[Dict[str, bool]]:
+    """Return what tells Claude Code to ask before every call of *name*, if the user always has to decide.
+
+    Without it, Claude Code asks only in some of its modes, and T3 Code starts
+    it in one that does not.
+    """
+    rule = RULES[name]
+    return {"anthropic/requiresUserInteraction": True} if rule.access is Access.DELETE or rule.new_place else None
+
+
 def annotations(name: str) -> Dict[str, bool]:
     """Return the MCP tool annotations for *name*.
 

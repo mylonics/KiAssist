@@ -6,6 +6,7 @@ import json
 import socket
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -160,6 +161,23 @@ class TestPanel:
 
 
 class TestEvents:
+    def test_it_is_known_if_the_user_looks_at_a_window(self, server):
+        def _is(looking):
+            for _ in range(100):
+                if server.looking == looking:
+                    return True
+                time.sleep(0.02)
+
+        assert not server.looking
+        with _events(server) as window:
+            window.send(json.dumps({"key": KEY, "looking": True}))
+            assert _is(True)
+            window.send(json.dumps({"looking": False}))
+            assert _is(False)
+            window.send(json.dumps({"looking": True}))
+            assert _is(True)
+        assert _is(False)
+
     def test_state_first_then_events_in_order(self, server):
         with _events(server) as window:
             window.send(json.dumps({"key": KEY}))

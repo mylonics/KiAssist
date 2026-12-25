@@ -1,6 +1,7 @@
 <script setup lang="ts">
 /** The chat about the project. */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import type { WaitingMessage } from '../../types/backend';
 import { useChat } from '../../composables/useChat';
 import { useKiCad } from '../../composables/useKiCad';
 import { useObserved } from '../../composables/useObserved';
@@ -19,7 +20,6 @@ import ChatReply from './ChatReply.vue';
 import ContextSent from './ContextSent.vue';
 import DescribeProject from './DescribeProject.vue';
 import EarlierChats from './EarlierChats.vue';
-import MessageText from './MessageText.vue';
 import PlanProgress from './PlanProgress.vue';
 import WorkingText from './WorkingText.vue';
 
@@ -35,7 +35,7 @@ const composer = ref<InstanceType<typeof ChatComposer> | null>(null);
 
 watch(asked, () => {
   earlier.value = false;
-  following = true;
+  chat.value.reading = false;
 });
 
 const title = computed(() => {
@@ -65,30 +65,34 @@ const full = computed(() => {
 const area = ref<HTMLElement | null>(null);
 const talk = ref<HTMLElement | null>(null);
 const away = ref(false);
-let following = true;
 let before = 0;
 let sizes: ResizeObserver | undefined;
 
+const isAtEnd = ({ scrollTop, scrollHeight, clientHeight }: HTMLElement) => scrollHeight - scrollTop - clientHeight < 60;
+
 function toEnd() {
-  following = true;
+  chat.value.reading = false;
   away.value = false;
   area.value?.scrollTo({ top: area.value.scrollHeight });
 }
 function onScroll() {
-  const { scrollTop, scrollHeight, clientHeight } = area.value!;
-  const atEnd = scrollHeight - scrollTop - clientHeight < 60;
+  const { scrollTop } = area.value!;
+  const atEnd = isAtEnd(area.value!);
   // Further from the end without moving up: the chat got longer, the user did not scroll.
-  if (atEnd || scrollTop < before) following = atEnd;
-  away.value = !following;
+  if (atEnd || scrollTop < before) chat.value.reading = !atEnd;
+  away.value = chat.value.reading;
   before = scrollTop;
 }
 onMounted(() => {
   // The chat gets longer with each word, and pictures arrive later.
-  sizes = new ResizeObserver(() => { if (following && !earlier.value) toEnd(); });
+  sizes = new ResizeObserver(() => {
+    if (earlier.value) return;
+    if (chat.value.reading) away.value = !isAtEnd(area.value!);
+    else toEnd();
+  });
   [area.value, talk.value].forEach(element => element && sizes?.observe(element));
 });
 onBeforeUnmount(() => sizes?.disconnect());
-watch(() => chat.value.sessionId, () => { following = true; });
 watch(earlier, async (now) => {
   await nextTick();
   if (now) area.value?.scrollTo({ top: 0 });
@@ -107,6 +111,10 @@ async function copyAll() {
   await navigator.clipboard.writeText(text);
   copied.value = true;
   setTimeout(() => { copied.value = false; }, 2_000);
+}
+async function edit(message: WaitingMessage) {
+  await chat.value.editWaiting(message);
+  void composer.value?.focus();
 }
 function use(example: string) {
   chat.value.setDraft({ text: example, images: [] });
@@ -128,7 +136,7 @@ function use(example: string) {
 
     <div ref="area" class="area" @scroll.passive="onScroll">
       <EarlierChats v-if="earlier" @open="earlier = false" />
-      <div v-show="!earlier" ref="talk" class="chat" @click="chat.followName">
+      <div v-show="!earlier" ref="talk" class="chat" @click.capture="chat.clicked">
         <div v-if="nothingSaid && chat.connected" class="nothing">
           <template v-if="needsSetup && providersLoaded">
             <h2>Choose who answers</h2>
@@ -144,19 +152,19 @@ function use(example: string) {
 
         <ChatEntry
           v-for="(message, index) in chat.before" :key="message.id" :message="message" :names="chat.names" :busy="chat.busy"
+          :go-on="index === chat.before.length - 1 && !chat.run ? chat.goOnLabel(message) : ''"
           :plan-goes-on="plans.lastIndexOf(message.meta?.plan?.title) > index" @sent="sentWith = $event"
         />
         <template v-if="chat.run">
           <ChatQuestion :text="chat.run.user_text" :selection="chat.run.selection" :images="chat.run.images" />
           <div class="reply">
-            <details v-if="chat.run.thinking.trim()" class="more thoughts"><summary>Thoughts</summary><MessageText :text="chat.run.thinking" /></details>
-            <ChatReply :pieces="piecesOf(chat.run.parts, chat.run.tool_history)" :names="chat.names" :since="chat.activitySince" />
+            <ChatReply :pieces="piecesOf(chat.run.parts, chat.run.tool_history)" :names="chat.names" :thoughts="chat.run.thinking" :since="chat.activitySince" />
             <p v-if="chat.thinking" class="quiet">
               <WorkingText :label="(chat.run.activity ?? (chat.run.parts.length ? 'Working' : 'Thinking')).replace(/…$/, '')" :since="chat.activitySince" />
             </p>
             <ApprovalCard v-if="chat.run.approval" :request="chat.run.approval" />
             <AskingCard v-if="chat.run.question" :key="chat.run.question.id" :question="chat.run.question" />
-            <ChatFailure v-if="chat.run.error" :error="chat.run.error" :provider="chat.run.provider" />
+            <ChatFailure v-if="chat.run.error" :error="chat.run.error" :provider="chat.run.provider" :resets-at="chat.run.resets_at" />
           </div>
         </template>
         <DescribeProject />
@@ -176,18 +184,20 @@ function use(example: string) {
       <p v-if="full >= 80" class="notice">This chat fills {{ full }} % of what the model can take in. A new chat gives it room.</p>
 
       <PlanProgress v-if="chat.run?.plan?.agreed" :plan="chat.run.plan" />
-      <ul v-if="(chat.busy && chat.run?.corrections.length) || chat.queue.length" class="waiting">
+      <ul v-if="(chat.busy && chat.run?.corrections.length) || chat.waiting.length" class="waiting">
         <li v-for="correction in chat.busy ? chat.run!.corrections : []" :key="correction.id">
           <div class="row"><span class="quiet">With the next step</span><button type="button" class="link" @click="chat.withdraw(correction.id)">Take back</button></div>
           <p>{{ correction.text || 'Picture' }}</p>
         </li>
-        <li v-for="(waiting, index) in chat.queue" :key="index">
+        <li v-for="message in chat.waiting" :key="message.id">
           <div class="row">
-            <span class="quiet">{{ chat.busy ? 'After this reply' : 'Waits' }}{{ waiting.apart ? ', in a chat of its own' : '' }}</span>
-            <button v-if="!chat.busy" type="button" class="link" :disabled="!providerReady" @click="chat.sendQueued(waiting)">Start now</button>
-            <button type="button" class="link" @click="chat.dropQueued(waiting)">Remove</button>
+            <span class="quiet when">{{ chat.sentWhen(message) }}</span>
+            <button v-if="!chat.busy" type="button" class="link" :disabled="!providerReady" @click="chat.sendWaiting(message)">Send now</button>
+            <button v-if="!message.shown" type="button" class="link" @click="edit(message)">Edit</button>
+            <button type="button" class="link" @click="chat.dropWaiting(message)">Remove</button>
           </div>
-          <p>{{ waiting.shown || waiting.text || 'Picture' }}</p>
+          <p>{{ message.shown || message.text || 'Picture' }}</p>
+          <p v-if="message.problem" class="problem" role="alert">{{ message.problem }}</p>
         </li>
       </ul>
       <ChatComposer ref="composer" @sent="earlier = false; toEnd()" />

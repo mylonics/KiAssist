@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set
 import webview
 
 from .api_key import ApiKeyStore
+from .attention import Attention
 from .ai.agent_cli import AgentStatus, JsonProcess
 from .ai.agents import AGENTS, AgentStatuses, describe_agent
 from .ai.base import (
@@ -78,6 +79,7 @@ from .tool_catalog import (
 )
 from .tool_policy import Access, CallReview, outside_read, path_problem, review
 from .tool_runner import ToolRunner, run_round
+from .waiting_api import WaitingCalls
 
 if TYPE_CHECKING:
     pass
@@ -399,7 +401,7 @@ async def _iterate_with_cancel(agen: Any, cancel: threading.Event, poll: float =
             await it.aclose()
 
 
-class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
+class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls):
     """The backend.  Windows call its public methods through :mod:`.server`."""
 
     #: Set by :func:`main`.  Without it there is no dock.
@@ -480,6 +482,8 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
         self._start_design_calls()
         self._start_part_calls()
         self._start_library_calls()
+        self._start_waiting_calls()
+        self._attention = Attention(self.events, self._name_of_project, lambda: self.server is not None and self.server.looking)
         # Chat sessions in which the user allowed edits without asking.
         self._edits_allowed: set[str] = set()
         #: What the user let the assistant read: files outside the project, datasheets from unknown sites.
@@ -901,6 +905,9 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
         """The folder of the current project, whether a file or the folder was chosen."""
         return str(project_folder(self._current_project_path)) if self._current_project_path else None
 
+    def _name_of_project(self) -> str:
+        return Path(self._current_project_path).stem if self._current_project_path else ""
+
     @staticmethod
     def _normalize_project_path(path: str) -> str:
         """Canonical project identity: the resolved project *directory*.
@@ -1224,6 +1231,14 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
         if steps is not None and not (isinstance(steps, int) and 1 <= steps <= 500):
             return {"success": False, "error": "Choose a number from 1 to 500."}
         update_config({ConfigKeys.STEP_LIMIT: steps})
+        return {"success": True}
+
+    def get_call_back(self) -> Dict[str, Any]:
+        """Say if the system tells the user when the assistant needs them, see :mod:`.attention`."""
+        return {"success": True, "on": self._attention.wanted}
+
+    def set_call_back(self, on: bool) -> Dict[str, Any]:
+        update_config({ConfigKeys.CALL_BACK: bool(on)})
         return {"success": True}
 
     def _get_local_base_url(self) -> str:
@@ -2437,6 +2452,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             logger.warning("Stream failed: %s", exc, exc_info=True)
             run.error = str(exc)
+            run.resets_at = getattr(exc, "resets_at", None)
             self._key_was_tried(run.provider, exc)
         finally:
             self._finalize_stream(run, store, final_round_text, last_usage, log_id)
@@ -3056,8 +3072,11 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
             meta["cancelled"] = True
         if error:
             meta["error"] = error
+        if run.resets_at:
+            meta["resets_at"] = run.resets_at
         if run.plan:
             meta["plan"] = run.plan
+        meta["worked_ms"] = run.worked_ms
 
         entry_id: Optional[str] = None
         try:
@@ -3080,12 +3099,18 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
             logger.warning("Failed to persist assistant response: %s", persist_exc)
 
         self._remember_designs(run)
+        for left in run.give_back_corrections():
+            with self.events.lock:
+                self._let_wait(run.session_id, {
+                    "text": left["shown"], "images": [image.data_url for image in left["images"]], "selection": left["selection"],
+                })
         run.finish(entry_id)
 
         if log_id:
             llm_logger.finish(
                 log_id, response_text=display_text, usage=last_usage, error=error or "",
             )
+        self._go_on(run)
 
     def _diagnose_empty_stream(self, provider_name: str) -> str:
         """Explain a stream that ended without text, reasoning or tool calls.
@@ -3390,7 +3415,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
             return {"success": False, "error": str(exc)}
         if pictures and run is not None and not run.sees:
             return {"success": False, "error": _BLIND}
-        correction = run.add_correction(text, message, images=pictures) if run is not None else None
+        correction = run.add_correction(text, message, images=pictures, selection=selection) if run is not None else None
         if correction is None:
             return {"success": False, "code": "finished", "error": "The reply is finished already."}
         return {"success": True, "correction_id": correction}
@@ -3412,19 +3437,25 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
             The :meth:`start_stream_message` result, or an error dict.
         """
         try:
-            run = self._run
-            if run is not None and not run.done:
-                run.cancel.set()
-                if run.thread is not None:
-                    run.thread.join(timeout=20)
-                if not run.done:
-                    return {
-                        "success": False,
-                        "error": "The current response is still stopping; try again in a moment.",
-                    }
+            if not self._stop_and_wait():
+                return {
+                    "success": False,
+                    "error": "The current response is still stopping; try again in a moment.",
+                }
             return self.start_stream_message(message, model, selection=selection)
         except Exception as exc:
             return {"success": False, "error": f"Steer error: {exc}"}
+
+    def _stop_and_wait(self) -> bool:
+        """Stop the running reply because something else follows.  False when it does not end."""
+        run = self._run
+        if run is None or run.done:
+            return True
+        run.followed = True
+        run.cancel.set()
+        if run.thread is not None:
+            run.thread.join(timeout=20)
+        return run.done
 
     def new_chat_session(self) -> dict:
         """Start an empty chat.  The previous one stays in the history.
@@ -3443,14 +3474,19 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
     # Project management
     # ------------------------------------------------------------------
 
-    def set_project_path(self, path: str) -> dict:
+    def set_project_path(self, path: str, stop: bool = False) -> dict:
         """Set the current active project path.
+
+        A running reply reads and changes the project that is open, so it has
+        to end first.
 
         Args:
             path: Path to the ``.kicad_pro`` project file or project directory.
+            stop: Stop the running reply.
 
         Returns:
-            Result dictionary with success status.
+            Result dictionary with success status, or ``code="busy"`` while a
+            reply runs.
         """
         try:
             p = Path(path)
@@ -3468,7 +3504,16 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
             ):
                 return {"success": True, "changed": False}
 
-            self._current_project_path = new_path
+            busy = {
+                "success": False, "code": "busy",
+                "error": "The assistant is still working on the open project. Stop it first.",
+            }
+            if stop and not self._stop_and_wait():
+                return busy
+            with self.events.lock:
+                if self._is_busy:
+                    return busy
+                self._current_project_path = new_path
             # Clear prompt cache so project context refreshes
             self._prompt_builder.clear_cache()
             # Clear cached project context
@@ -3482,6 +3527,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
             self.current_session_id = None
             self._forget_design()
             self.events.publish("project", path=new_path)
+            self._tell_waiting()
             # Rebuild library index with new project dir
             self._library_index.set_project_dir(self._project_dir)
             self._start_library_index(rebuild=True)
@@ -4591,6 +4637,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
                 "edits_allowed": self.current_session_id in self._edits_allowed,
                 "run": run.snapshot() if run is not None and run.session_id == self.current_session_id else None,
                 "review": self._design_review.snapshot(),
+                "waiting": self._waiting_here(),
             }
 
     def get_active_session(self) -> Dict[str, Any]:
@@ -4782,9 +4829,11 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls):
             return
         self._shutdown_done = True
         self._index_timer.cancel()
+        self._look_at_clock()  # not any more
         # Stop any running reply first so it can be saved.
         run = self._run
         if run is not None and not run.done:
+            run.followed = True
             run.cancel.set()
             if run.thread is not None:
                 run.thread.join(timeout=5)

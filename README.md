@@ -46,6 +46,8 @@ KiAssist can answer through Claude Code or Codex. Your Claude or ChatGPT plan th
 
 KiAssist runs the program that you installed and does not see your sign-in. If the program has an API key, for example from `ANTHROPIC_API_KEY` in your environment, it uses that and each request is billed by use. The settings tell you when this is so.
 
+When a limit of your plan is reached, the chat says when it is over. It can go on by itself then, if KiAssist still runs.
+
 ### Use the tools in Claude Code
 
 Needs [uv](https://docs.astral.sh/uv/) and KiCad 11:
@@ -55,7 +57,7 @@ Needs [uv](https://docs.astral.sh/uv/) and KiCad 11:
 /plugin install kiassist@kiassist
 ```
 
-Claude Code then asks before a change goes into your design, and the question lists exactly what changes. Other MCP clients can start the server with `uv run --no-project --script <repository>/plugin/server.py`.
+Claude Code then asks before a change goes into your design, and the question lists exactly what changes. From version 2.1.199 on it also asks in the modes that otherwise allow everything. Other MCP clients can start the server with `uv run --no-project --script <repository>/plugin/server.py`.
 
 ## Development
 
@@ -76,7 +78,7 @@ setup_env.bat              # add --with-engine to pre-download the local-model e
 bash setup_env.sh
 ```
 
-This creates `venv/` and installs `python-lib` in editable mode with the AI and dev extras. It also installs the Node packages and builds the frontend.
+This creates `venv/` and installs `python-lib` in editable mode with the AI and dev extras. It also installs the Node packages and builds the frontend. [T3 Code](https://github.com/pingdotgg/t3code) does this by itself for each new worktree, see `t3.json`.
 
 ### Everyday commands
 
@@ -129,7 +131,7 @@ CI builds all three platforms on every push. The version comes from `python-lib/
 
 API keys are stored in the OS credential store (Windows Credential Manager, macOS Keychain, Secret Service). If no credential store is available, they fall back to `~/.kiassist/config.json`. Environment variables override stored keys: `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `LOCAL_BASE_URL` for the Ollama/LM Studio URL.
 
-**Settings → Assistant** has two choices: who answers in the chat, and who does small tasks such as describing the project. A quick and cheap model is enough for those.
+**Settings → Assistant** has two choices: who answers in the chat, and who does small tasks such as describing the project. A quick and cheap model is enough for those. The system also tells you when the assistant needs an answer or has finished something long while you look at something else; the same page turns that off. On Linux this needs `notify-send`.
 
 ### Claude Code and Codex
 
