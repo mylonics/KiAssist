@@ -11,7 +11,7 @@ from typing import Any, Dict
 
 import pytest
 
-from kiassist_utils import chat_tools
+from kiassist_utils import chat_tools, main as _main
 from kiassist_utils.ai.base import AIImage
 from kiassist_utils.call_guard import CallGuard
 from kiassist_utils.config_keys import ConfigKeys
@@ -379,6 +379,22 @@ class TestPictures:
         assert "base64" not in result.content
         assert [image.data for image in result.images] == ([PNG] if sees else [])
         assert sees or "cannot see" in result.content
+
+    def test_the_chat_goes_on_while_a_picture_is_made(self, api, monkeypatch, ran):  # noqa: F811
+        """Stop and the questions beside the chat need the loop that the reply runs on."""
+        threads = []
+        plain = _main._pictures_of
+
+        def slow(*args):
+            threads.append(threading.current_thread())
+            return plain(*args)
+
+        monkeypatch.setattr(_main, "_pictures_of", slow)
+        _use(api, monkeypatch, _Scripted([_call("schematic_open", path="/a.kicad_sch")]))
+        stream = api.start_stream_message("look")["stream_id"]
+        reply = api._run.thread
+        _wait_done(api, stream)
+        assert len(threads) == 1 and threads[0] is not reply
 
 
 class TestChangedDesign:

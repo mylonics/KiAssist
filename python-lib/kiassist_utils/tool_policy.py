@@ -213,6 +213,9 @@ def _review_draft(name: str, draft_id: str) -> CallReview:
     paths = (str(draft.design.root),)
     if name == "kicad_undo":
         return CallReview(name, Access.WRITE, f"Take back: {draft.summary}", paths)
+    if draft.state != "draft":
+        # It was placed before, and the tool only says so.
+        return CallReview(name, Access.READ, f"Look for the draft {draft_id}", ())
     access = Access.DELETE if draft.removes_parts else Access.WRITE
     return CallReview(name, access, draft.summary, paths, draft=draft)
 

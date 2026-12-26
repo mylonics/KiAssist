@@ -118,7 +118,7 @@ def library_symbol(link: str, discovery: LibraryDiscovery) -> Tuple[Drawing, Sym
     library, _, name = link.partition(":")
     path = discovery.resolve_symbol_library(library)
     try:
-        symbol = SymbolLibrary.load(path).standalone(name) if path else None
+        symbol = SymbolLibrary.load_only(path, name).standalone(name) if path else None
     except (OSError, ValueError) as exc:
         raise KiCadError(f"The library {library} could not be read: {exc}") from exc
     if symbol is None:

@@ -43,6 +43,13 @@ class TestToolList:
     def test_model_starts_with_the_core_tools(self):
         assert set(_names(visible_tools(build_tool_list(SCHEMAS)))) == {*CORE_TOOLS, *CHAT_TOOLS}
 
+    def test_only_the_chat_asks_the_user_about_a_draft_at_once(self):
+        plain = {"name": "kicad_draft", "description": "Work it out.\n", "inputSchema": {"properties": {"path": {}}, "required": ["path"]}}
+        [tool] = [tool for tool in build_tool_list([plain]) if tool["name"] == "kicad_draft"]
+        assert "goes to\nthe user at once" in tool["description"] and list(tool["inputSchema"]["properties"]) == ["path", "place"]
+        assert tool["inputSchema"]["required"] == ["path"]
+        assert list(plain["inputSchema"]["properties"]) == ["path"]
+
     def test_no_tools_when_there_are_no_mcp_tools(self):
         assert build_tool_list([]) == []
 

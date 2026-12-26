@@ -90,7 +90,7 @@ def subject_of_library(symbol: str, footprint: str, project_dir: str | os.PathLi
     path = LibraryDiscovery(project_dir).resolve_symbol_library(library) if name else None
     if path is None:
         raise KiCadError(f"There is no symbol library {library!r}. Give the symbol as LIBRARY:NAME.")
-    known = SymbolLibrary.load(path)
+    known = SymbolLibrary.load_only(path, name)
     found = known.find_by_name(name)
     if found is not None and found.extends:
         found = known.find_by_name(found.extends)

@@ -8,15 +8,18 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import zlib
 from pathlib import Path
 from typing import Any, Dict, List
 
 import pytest
 
+from kiassist_utils.kicad import pictures
 from kiassist_utils.kicad.cli import MIN_API_VERSION, find_kicad_cli, run_kicad_cli
 from kiassist_utils.kicad.drafts import DraftStore, drafts
 from kiassist_utils.kicad.circuit import read_circuit
 from kiassist_utils.kicad.editor import find_items
+from kiassist_utils.kicad.png import cut_png, png_size
 from kiassist_utils.kicad.requirements_check import Requirement, Requirements
 from kiassist_utils.kicad.session import KiCadError, windowless
 from kiassist_utils.kicad_parser.analyzer import LibraryAnalyzer
@@ -160,6 +163,14 @@ class TestSchematic:
         with pytest.raises(KiCadError, match=message):
             drafts.make(str(project / "kicad11.kicad_sch"), [change])
 
+    def test_what_needs_a_look(self, project):
+        path = str(project / "kicad11.kicad_sch")
+        value = [{"action": "edit_symbol", "reference": "R1", "value": "2k2"}]
+        assert not drafts.make(path, value).needs_a_look
+        assert drafts.make(path, CAPACITOR).needs_a_look  # nobody said which nets
+        named = drafts.make(path, CAPACITOR, ["+5V", "GND"])
+        assert named.needs_a_look == bool(named.warnings() or named.new_issues or named.hard_to_read)
+        assert drafts.make(path, CAPACITOR[:1], []).needs_a_look  # its pins are not connected
 
     def test_what_is_hard_to_read_is_said(self, project):
         same_place = [
@@ -265,6 +276,19 @@ class TestBoard:
         assert "missing_footprint" in codes
 
 
+def _ink(png: bytes) -> tuple:
+    """Return the area of a picture from ``cut_png`` that is not empty: left, top, right, bottom."""
+    width, height = png_size(png)
+    data = zlib.decompress(png[png.index(b"IDAT") + 4:png.index(b"IEND") - 8])
+    size = len(data) // height
+    channels = (size - 1) // width
+    rows = [data[y * size + 1:(y + 1) * size] for y in range(height)]
+    empty = rows[0][:channels]
+    drawn = [y for y, row in enumerate(rows) if row != empty * width]
+    across = [x for x in range(width) if any(rows[y][x * channels:(x + 1) * channels] != empty for y in drawn)]
+    return across[0], drawn[0], across[-1], drawn[-1]
+
+
 class TestFinding:
     def test_parts_and_nets(self, project):
         with windowless(project / "kicad11.kicad_sch") as kicad:
@@ -282,6 +306,16 @@ class TestPictures:
         part = _call("kicad_picture", path=str(project / "kicad11.kicad_pcb"), references=["U1"])["data"]
         assert part["shows"] == "Board, front" and len(part["images"][0]) < len(sheet["images"][0])
         assert "R99" in _call("kicad_picture", path=str(project / "kicad11.kicad_sch"), references=["R99"])["message"]
+
+    def test_a_sheet_looks_as_kicad_draws_it(self, project):
+        """It is drawn through a PDF, which is faster.  Marks are at places in KiCad's own picture."""
+        sheet = project / "kicad11.kicad_sch"
+        ours = pictures.sheet_png(sheet, "1", 200)
+        theirs = pictures._export(["sch", "export", "png", "--dpi", "200", "--pages", "1"], sheet)
+        assert all(abs(a - b) <= 1 for a, b in zip(png_size(ours), png_size(theirs)))
+        # Inside the frame, where the parts are.
+        area = (200, 200, png_size(ours)[0] - 200, png_size(ours)[1] // 2)
+        assert all(abs(a - b) <= 2 for a, b in zip(_ink(cut_png(ours, area)), _ink(cut_png(theirs, area))))
 
     def test_a_draft(self, project):
         draft = drafts.make(str(project / "kicad11.kicad_sch"), CAPACITOR)

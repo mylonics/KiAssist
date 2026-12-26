@@ -32,7 +32,7 @@ from .design import (
 from .geometry import MM, Box, item_box
 from .pictures import Picture, board_pictures, sheet_pictures
 from .placement import compare_placements, score_of
-from .legibility import check_legibility
+from .legibility import new_problems
 from .requirements_check import Requirements, check_requirements
 from .schematic_edits import EditError, PinNets, SchematicEditor, joined_nets, pin_nets
 from .session import KiCadError, connect, in_plain_words, libraries_ready, open_document, windowless
@@ -105,6 +105,17 @@ class Draft:
             or item.kind in ("SheetSymbol", "Zone")
             for item in self.changes.removed
         )
+
+    @property
+    def needs_a_look(self) -> bool:
+        """True when the assistant should look at this again before anybody else does.
+
+        A check found something, there is something to say about it, or it does
+        what no check can judge: nets that were not announced, or where parts
+        are on a board.
+        """
+        judged = self.about if self.design.is_board else self.only_nets is None and self.nets
+        return bool(judged or self.warnings() or self.new_issues or self.hard_to_read)
 
     @property
     def summary(self) -> str:
@@ -532,7 +543,6 @@ class DraftStore:
             old = take_snapshot(document)
             old_nets = _pad_nets(old) if design.is_board else pin_nets(document)
             old_issues = run_checks(document, old)
-            old_marks = [] if design.is_board else check_legibility(document)
             has_rules = design.is_board and any(change.get("action") in RULE_EDITS for change in changes)
             old_rules = read_rules(document) if has_rules else None
 
@@ -588,7 +598,7 @@ class DraftStore:
                 ]
             issues = run_checks(document, new)
             touched = {item.id for item in (*changed.created, *(after for _, after in changed.updated))}
-            marks = [] if design.is_board else new_and_fixed(old_marks, check_legibility(document, touched))[0]
+            marks = [] if design.is_board else new_problems(document, old, new, touched)
             places = _places(document, new)
             added, fixed = (
                 new_and_fixed_on_board(old_issues, old, issues, new) if design.is_board else new_and_fixed(old_issues, issues)
@@ -639,7 +649,10 @@ class DraftStore:
         with self._lock:
             draft = self.get(draft_id)
             if draft.state != "draft":
-                raise KiCadError(f"Draft {draft.id} was already {'undone' if draft.state == 'undone' else 'placed'}. Make a new one.")
+                raise KiCadError(
+                    f"Draft {draft.id} was undone. Make a new one." if draft.state == "undone" else
+                    f"Draft {draft.id} is in the design already. There is nothing left to do for it."
+                )
             editor = editor_of(draft.design)
             if editor is None:
                 _rules_can_be_written(draft)

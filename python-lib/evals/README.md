@@ -9,7 +9,7 @@ Run everything from `python-lib/`, with KiCad 11 installed:
 
 ```
 python -m evals list                                    # the tasks
-python -m evals check                                   # test the scorers, without a model, 8 minutes
+python -m evals check                                   # test the scorers, without a model, 4 minutes
 python -m evals run --model claude/sonnet               # all tasks, costs what the model costs
 python -m evals run --model claude-code/sonnet          # with your subscription; also codex/default
 python -m evals run --task fan_switch --repeat 5

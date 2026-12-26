@@ -11,7 +11,7 @@ __all__ = ["stackup_of"]
 
 
 def stackup_of(board: PCBBoard) -> Dict[str, Any]:
-    """Return the layers of *board* with their copper areas, and how far copper layers are apart."""
+    """Return the layers of *board*, read with its fills, with their copper areas, and how far copper layers are apart."""
     whole = _board_area(board.outline)
     layers: List[Dict[str, Any]] = [_layer(material) for material in board.stackup] or [{"name": name} for name in board.layers]
     for layer in layers:

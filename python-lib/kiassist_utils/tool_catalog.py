@@ -23,6 +23,8 @@ from .chat_tools import SCHEMAS as TALKING_TOOLS
 from .context.skills import list_skills, read_skill
 from .context.tool_results import PAGE_TOOL_NAME, PAGE_TOOL_SCHEMA
 
+#: The argument of ``kicad_draft`` that the chat reads itself.
+PLACE = "place"
 LOAD_TOOLS_NAME = "load_tools"
 LOAD_SKILL_NAME = "load_skill"
 
@@ -162,13 +164,34 @@ def _load_skill_schema(project_dir: Optional[Path]) -> List[ToolSchema]:
     }]
 
 
+#: What the chat adds to ``kicad_draft``.  Agents outside KiAssist ask their user themselves, with the changes in the call.
+_PLACE = {
+    "type": "boolean", "default": True,
+    "description": "False to look at the draft yourself first although nothing is wrong with it, or to compare it with another.",
+}
+_ASKED_AT_ONCE = """
+
+A draft that leaves nothing to look at (no new issues, no warnings, nothing hard to read, only nets you named) goes to
+the user at once, who sees it and decides.  Then ``kicad_place`` in the result says what came of it: do not call that
+tool for this draft."""
+
+
+def _draft_schema(schema: ToolSchema) -> ToolSchema:
+    """Return the schema of ``kicad_draft`` for the chat, see ``KiAssistAPI._ready_for_the_user``."""
+    inside = schema["inputSchema"]
+    return {
+        **schema, "description": schema["description"].rstrip() + _ASKED_AT_ONCE,
+        "inputSchema": {**inside, "properties": {**inside.get("properties", {}), PLACE: _PLACE}},
+    }
+
+
 def build_tool_list(schemas: Sequence[ToolSchema], project_dir: Optional[Path] = None) -> List[ToolSchema]:
     """Return every tool for a request, those to be loaded later marked ``deferred``.
 
     The order never changes, because a different tool list makes the provider
     read the whole conversation anew.  A tool that is in no group is always sent.
     """
-    by_name = {schema["name"]: schema for schema in schemas}
+    by_name = {schema["name"]: _draft_schema(schema) if schema["name"] == "kicad_draft" else schema for schema in schemas}
     if not by_name:
         return []
     grouped = [name for group in GROUPS.values() for name in group.tools]

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from kiassist_utils.kicad_parser.sexpr import QStr, serialize
 from kiassist_utils.kicad_parser.symbol_lib import (
     Pin,
     SymbolDef,
@@ -335,3 +336,60 @@ class TestSymbolLibJustifyRoundTrip:
             lib.save(out)
             lib2 = SymbolLibrary.load(out)
         assert lib2.generator_version == "8.0"
+
+
+class TestLoadOnly:
+    """One symbol of a library, without reading the others."""
+
+    @pytest.fixture
+    def file(self, tmp_path):
+        """A library in which one symbol is made from another, as KiCad writes it."""
+        def symbol(name, inside):
+            return f"\n\t(symbol {serialize(QStr(name))}{inside}\n\t)"
+
+        def unit(name, number):
+            return (
+                f'\n\t\t(symbol "{name}_1_1"\n\t\t\t(pin passive line\n\t\t\t\t(at 0 0 0)\n\t\t\t\t(length 2.54)'
+                f'\n\t\t\t\t(name "IN")\n\t\t\t\t(number "{number}")\n\t\t\t)\n\t\t)'
+            )
+
+        file = tmp_path / "Own.kicad_sym"
+        file.write_text("(kicad_symbol_lib\n\t(version 20251024)\n\t(generator \"kicad_symbol_editor\")" + "".join([
+            symbol("Base", unit("Base", "1")), symbol("Base+", unit("Base+", "2")),
+            symbol('Made "5"', '\n\t\t(extends "Base+")\n\t\t(property "Value" "Made")'),
+        ]) + "\n)\n", encoding="utf-8")
+        return file
+
+    @pytest.fixture
+    def whole(self, monkeypatch):
+        """The libraries that were read as a whole."""
+        read, load = [], SymbolLibrary.load.__func__
+        monkeypatch.setattr(SymbolLibrary, "load", classmethod(lambda cls, path: read.append(path) or load(cls, path)))
+        return read
+
+    def test_only_what_is_wanted_is_read(self, file, whole):
+        found = SymbolLibrary.load_only(file, 'Made "5"', "Base")
+        assert [symbol.name for symbol in found.symbols] == ['Made "5"', "Base", "Base+"] and not whole
+        library = SymbolLibrary.load(file)
+        for name in ('Made "5"', "Base"):
+            assert found.standalone(name).to_tree() == library.standalone(name).to_tree()
+            assert found.drawn(name) == library.drawn(name)
+
+    def test_a_name_that_is_not_there(self, file, whole):
+        assert SymbolLibrary.load_only(file, "Bas").find_by_name("Bas") is None
+        assert SymbolLibrary.load_only(file, "Base_1_1").find_by_name("Base_1_1") is None
+        with pytest.raises(FileNotFoundError):
+            SymbolLibrary.load_only(file.with_name("None.kicad_sym"), "Base")
+
+    @pytest.mark.parametrize("change", [
+        lambda text: " ".join(text.split()),
+        lambda text: text.replace("\n\t)", ")"),
+        lambda text: text.replace("\t", "   "),
+        lambda text: text.replace('(symbol "Base+"', '(symbol "Base+")\n\t(symbol "Other"'),
+    ])
+    def test_a_file_that_kicad_did_not_write(self, file, whole, change):
+        """The whole file is read when one symbol cannot be told from the next."""
+        file.write_text(change(file.read_text(encoding="utf-8")), encoding="utf-8")
+        found = SymbolLibrary.load_only(file, "Base+").find_by_name("Base+")
+        assert whole == [file] and found == SymbolLibrary.load(file).find_by_name("Base+")
+        assert SymbolLibrary.load_only(FIXTURE_SYM, "C").find_by_name("C") == SymbolLibrary.load(FIXTURE_SYM).find_by_name("C")

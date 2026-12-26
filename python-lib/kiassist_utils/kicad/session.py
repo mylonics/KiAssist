@@ -5,6 +5,7 @@ Both speak the same API, so everything above this module works on either.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import re
@@ -261,6 +262,9 @@ def libraries_ready() -> bool:
     return (_kicad_config_dir() / name).is_file() or stock_library_table(name) is not None
 
 
+#: How long KiCad may take to start, and to answer.
+_ANSWER_S = 60.0
+
 _environment_lock = threading.Lock()
 
 
@@ -288,13 +292,21 @@ def start_windowless(libraries: str = "", path: str | os.PathLike = "") -> Any:
     from kipy import KiCad
     from kipy.errors import KiCadError as KipyError
 
+    from .server import Server
+
     cli = find_kicad_cli(MIN_API_VERSION)
     if cli is None:
         raise KiCadError("KiAssist needs KiCad 11 or newer to edit a design, and it was not found.")
+    _end_leftovers()
+    server = Server(str(cli.path), str(path))
     try:
         with _environment(settings_environment(cli.version)):
-            kicad = KiCad(headless=True, kicad_cli_path=str(cli.path), file_path=str(path) or None, timeout_ms=60_000)
+            server.start()
+        server.wait_for_ready(_ANSWER_S)
+        kicad = KiCad(socket_path=server.socket_url, timeout_ms=round(_ANSWER_S * 1000))
+        kicad._server = server  # which it then stops when it is closed
     except (KipyError, TimeoutError, OSError) as exc:
+        server.stop()
         raise KiCadError(f"KiCad could not open {Path(path).name or 'without a window'}: {exc}") from exc
     try:
         _load(kicad, libraries)
@@ -304,6 +316,14 @@ def start_windowless(libraries: str = "", path: str | os.PathLike = "") -> Any:
     return kicad
 
 
+@functools.lru_cache(maxsize=1)
+def _end_leftovers() -> None:
+    """Look once, on the side, for KiCads that an earlier KiAssist left behind."""
+    from .server import end_leftovers
+
+    threading.Thread(target=end_leftovers, name="kicad-leftovers", daemon=True).start()
+
+
 def _load(kicad: Any, libraries: str) -> None:
     from kipy.proto.common.types import LibraryType
 
@@ -311,32 +331,33 @@ def _load(kicad: Any, libraries: str) -> None:
     for name, kind in kinds.items():
         if libraries in (name, "all"):
             kicad.load_all_libraries(kind)
-            kicad.wait_for_libraries(kind, interval_ms=50)
+            kicad.wait_for_libraries(kind, interval_ms=20)
 
 
-def _from_spare(path: Path, libraries: str) -> Optional[Any]:
-    """Open *path* in the KiCad that waits, if there is one."""
-    from kipy.errors import KiCadError as KipyError
+def _open_in(kicad: Any, path: str | os.PathLike, libraries: bool) -> bool:
+    """Open *path* in a KiCad that runs already, and say whether that worked."""
     from kipy.proto.common.types import DocumentType
 
-    from .spare import spare
-
-    if not libraries or (kicad := spare.take()) is None:
-        return None
-    is_board = path.suffix == ".kicad_pcb"
     try:
-        kicad.open_document(str(path), DocumentType.DOCTYPE_PCB if is_board else DocumentType.DOCTYPE_SCHEMATIC)
-        _load(kicad, libraries)  # those of the project
-        return kicad
-    except KipyError as exc:
-        logger.debug("The spare KiCad did not open %s: %s", path.name, exc)
-        kicad.close()
-        return None
+        if path:
+            is_board = Path(path).suffix == ".kicad_pcb"
+            kicad.open_document(str(path), DocumentType.DOCTYPE_PCB if is_board else DocumentType.DOCTYPE_SCHEMATIC)
+        else:
+            kicad.ping()
+        # Those of the project, of both kinds: when it lists one of KiCad's own
+        # as well, KiCad's checks take that for missing until it is loaded again.
+        _load(kicad, "all" if libraries else "")
+        return True
+    except Exception as exc:  # noqa: BLE001 - a new one then opens it, or reports what is wrong with it
+        logger.debug("The KiCad that waited did not open %s: %s", Path(path).name, exc)
+        return False
 
 
 @contextmanager
 def windowless(path: str | os.PathLike = "", *, libraries: str = "", scratch: bool = False) -> Iterator[Any]:
     """Open *path* in KiCad without a window and yield the ``kipy.KiCad``.
+
+    It may have been used before, but holds nothing of the design it had then.
 
     Args:
         path:      Schematic or board to open, if any.
@@ -345,14 +366,19 @@ def windowless(path: str | os.PathLike = "", *, libraries: str = "", scratch: bo
         scratch:   *path* is a copy that nobody looks at while KiCad closes, so
                    there is no need to wait for that.
     """
-    kicad = _from_spare(Path(path), libraries) if path else None
-    if kicad is None:
-        kicad = start_windowless(libraries, path)
+    from .kept import kept
+
+    # Windows does not remove files that are still open.
+    wait = not scratch or sys.platform == "win32"
+    one = kept.take(bool(libraries))
+    if one is not None and not _open_in(one.kicad, path, bool(libraries)):
+        kept.drop(one, wait=False)
+        one = None
+    if one is None:
+        one = kept.start(libraries, path)
     try:
-        yield kicad
-    finally:
-        # Windows does not remove files that are still open.
-        if scratch and sys.platform != "win32":
-            threading.Thread(target=kicad.close, name="kicad-close").start()
-        else:
-            kicad.close()
+        yield one.kicad
+    except BaseException:
+        kept.drop(one, wait)
+        raise
+    kept.give_back(one, wait)

@@ -321,7 +321,7 @@ def _symbol_in(library: Library, name: str) -> Optional[str]:
     if not library.path.exists():
         return None
     try:
-        symbol = SymbolLibrary.load(library.path).standalone(name)
+        symbol = SymbolLibrary.load_only(library.path, name).standalone(name)
     except ValueError as exc:
         logger.warning("Could not read %s: %s", library.path, exc)
         return None
