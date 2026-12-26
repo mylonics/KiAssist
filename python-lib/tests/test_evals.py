@@ -158,7 +158,7 @@ def test_run(monkeypatch, tmp_path, capsys):
         "bypass_capacitor": [_draft("bypass_capacitor"), _place, "I added C1."],
         "which_resistor": [
             lambda path, last: ("ask_user", {"questions": [{"question": "Which one: R1, R2 or R3?"}]}),
-            _draft("which_resistor"), _place, "R3 has 22k.",
+            _draft("which_resistor"), "R3 has 22k.",  # nothing to look at again, so it is placed
         ],
         "no_output": ["The output capacitor is too small."],
     })
@@ -178,7 +178,8 @@ def test_run(monkeypatch, tmp_path, capsys):
     assert (bypass["steps"], bypass["tool_calls"], bypass["failed_calls"]) == (3, 2, 0)
     assert bypass["tokens"] == {"input_tokens": 3000, "output_tokens": 30} and bypass["cost"] == 0.0095
     assert "bypass" not in bypass["calls"][0]["arguments"]["path"]
-    assert results["which_resistor"]["passed"]
+    assert results["which_resistor"]["passed"] and results["which_resistor"]["steps"] == 3
+    assert [call["name"] for call in results["which_resistor"]["calls"]] == ["ask_user", "kicad_draft", "kicad_place"]
     assert results["which_resistor"]["questions"] == ["Which one: R1, R2 or R3?"]
     assert not results["no_output"]["passed"] and "EN" in results["no_output"]["reasons"][0]
     assert "ok   bypass_capacitor" in printed.out and "FAIL no_output" in printed.out

@@ -25,7 +25,7 @@ Everything keeps its place, its reference and its other connections. Do not remo
 3. `connect` only adds. Without `disconnect` before it, two nets become one; the draft says so.
 4. Which side of a line gets the part matters: a series resistor sits at the output that drives the line, a filter capacitor at the input that reads it.
 5. For another type of part, compare the datasheets before you draw: pinout, polarity of enable and reset, limits, and what it needs around it. A regulator can ask for other capacitors.
-6. Look at the picture of the draft. If a part lies badly, `move_symbol` takes its connections along.
+6. A part that lies badly is in `hard_to_read` of the draft: `move_symbol` takes its connections along.
 
 ## What hangs on it
 

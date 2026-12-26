@@ -453,7 +453,7 @@ class _Draft:
     """A draft that was made earlier, without KiCad."""
 
     id, state, removes_parts, sync = "d1", "draft", False, None
-    summary = "Add R7"
+    summary, needs_a_look = "Add R7", False
 
     def __init__(self, root: Path) -> None:
         self.design = type("Design", (), {"root": root, "folder": root.parent})()
@@ -525,6 +525,70 @@ class TestPlacingDrafts:
         _use(api, monkeypatch, model)
         _wait_done(api, api.start_stream_message("go")["stream_id"])
         assert ran == [] and "outside the open project" in model.results()[0].content
+
+    def test_a_draft_that_is_in_the_design_is_not_asked_for_again(self, api, monkeypatch, ran, draft):  # noqa: F811
+        draft.state = "files"
+        _use(api, monkeypatch, _Scripted([_call("kicad_place", draft_id="d1")]))
+        _wait_done(api, api.start_stream_message("go")["stream_id"])
+        assert ran == ["kicad_place"]  # which says that there is nothing left to do
+
+    @pytest.fixture
+    def drafted(self, api, monkeypatch, draft) -> List[tuple]:  # noqa: F811
+        """What the tools were called with.  Every draft is that of the fixture."""
+        calls: List[tuple] = []
+
+        async def execute(name: str, arguments: dict):
+            calls.append((name, arguments))
+            data = {"draft_id": "d1", "changes": ["Add R7"]} if name == "kicad_draft" else {"placed": True}
+            return json.dumps({"status": "ok", "data": data}), False
+
+        monkeypatch.setattr(api, "_execute_mcp_tool", execute)
+        return calls
+
+    def test_a_draft_without_problems_goes_to_the_user_at_once(self, api, monkeypatch, drafted):  # noqa: F811
+        model = _Scripted([_call("kicad_draft", path="/a", changes=[], place=True)])
+        _use(api, monkeypatch, model)
+        stream = api.start_stream_message("go")["stream_id"]
+        approval = _approval(api, stream)
+        assert approval["changes"][0]["draft"]["draft_id"] == "d1" and len(model.seen) == 1
+        assert drafted == [("kicad_draft", {"path": "/a", "changes": []})]
+        api.respond_to_approval(stream, approval["id"], "allow")
+        run = api._run
+        steps = _wait_done(api, stream)["tool_history"]
+        assert [name for name, _ in drafted] == ["kicad_draft", "kicad_place"] == [step["name"] for step in steps]
+        assert steps[1]["arguments"] == {"draft_id": "d1"} and run.placed == ["d1"]
+        # For the model it is one call with one answer.
+        [result] = model.results()
+        assert len(model.seen) == 2 and result.tool_call_id == "c1"
+        answer = json.loads(result.content)
+        assert answer["data"]["draft_id"] == "d1" and answer["kicad_place"] == {"status": "ok", "data": {"placed": True}}
+
+    def test_the_model_hears_why_the_user_declined_it(self, api, monkeypatch, drafted):  # noqa: F811
+        model = _Scripted([_call("kicad_draft", path="/a", changes=[])])
+        _use(api, monkeypatch, model)
+        stream = api.start_stream_message("go")["stream_id"]
+        api.respond_to_approval(stream, _approval(api, stream)["id"], "deny", "on the left")
+        steps = _wait_done(api, stream)["tool_history"]
+        assert [name for name, _ in drafted] == ["kicad_draft"]
+        assert [(step["name"], step["is_error"]) for step in steps] == [("kicad_draft", False), ("kicad_place", True)]
+        [result] = model.results()
+        assert not result.is_error and "on the left" in json.loads(result.content)["kicad_place"]
+
+    @pytest.mark.parametrize("why", ["a finding", "place is false", "two drafts", "edits are allowed"])
+    def test_the_model_looks_at_other_drafts_first(self, api, monkeypatch, draft, drafted, why):  # noqa: F811
+        """In a chat in which the user is not asked, nobody else would."""
+        draft.needs_a_look = why == "a finding"
+        calls = [_call("kicad_draft", path="/a", changes=[], **({"place": False} if why == "place is false" else {}))]
+        if why == "two drafts":
+            calls.append(_call("kicad_draft", "c2", path="/a", changes=[]))
+        if why == "edits are allowed":
+            api.current_session_id = _store(api).new_session()
+            api.set_edits_allowed(True)
+        model = _Scripted(calls)
+        _use(api, monkeypatch, model)
+        _wait_done(api, api.start_stream_message("go")["stream_id"])
+        assert {name for name, _ in drafted} == {"kicad_draft"} and "place" not in drafted[0][1]
+        assert "kicad_place" not in model.results()[0].content
 
     def test_unknown_draft(self, api):  # noqa: F811
         assert api.get_draft("d99")["success"] is False

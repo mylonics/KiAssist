@@ -36,12 +36,17 @@ electronics and anything else.
    together into one draft. For a schematic, always say in `nets` which nets you mean to
    change; the draft fails if it touches another one. Change what is there with the action
    made for it, such as `replace_symbol` or `rename_net`, instead of drawing it again.
-2. Read the answer: the nets that changed, new ERC or DRC findings, requirements that are not
-   kept, and warnings. If it is not what you meant, make a corrected draft. Do not place a
-   draft with new errors unless the user knows about them and agrees.
-3. `kicad_place` puts it into the design. The user sees a picture and the list of changes
-   first, and decides. If they decline with a reason, make a corrected draft that follows it;
-   without one, ask what they would like instead.
+2. When nothing in the draft needs another look, the user sees it at once and decides: there
+   are no new ERC or DRC findings, no warnings, nothing hard to read, and only nets that you
+   named change. Then `kicad_place` in the answer says what came of it, and there is nothing
+   left to do for this draft. Set `place` to false when the user only wants to know what a
+   change would do, or to compare drafts.
+3. Otherwise read the answer: the nets that changed, new ERC or DRC findings, requirements
+   that are not kept, and warnings. If it is not what you meant, make a corrected draft. Do
+   not place a draft with new errors unless the user knows about them and agrees.
+   `kicad_place` shows it to the user and puts it into the design. If they decline with a
+   reason, make a corrected draft that follows it; without one, ask what they would like
+   instead.
 4. When the design is open in KiCad, the change is there but not saved, and Undo in KiCad
    takes it back in one step. When it is closed, its files change. `kicad_undo` takes back
    what you placed.

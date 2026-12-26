@@ -75,6 +75,7 @@ from .tool_catalog import (
     CHAT_TOOLS,
     LOAD_SKILL_NAME,
     LOAD_TOOLS_NAME,
+    PLACE,
     answer_chat_tool,
     build_tool_list,
     visible_tools,
@@ -305,6 +306,15 @@ def _pictures_of(tool: str, content: str, sees: bool) -> tuple[str, List[AIImage
         answer["data"]["note"] = "There are pictures, but this model cannot see them. The user does not get them either."
         images = []
     return json.dumps(answer, ensure_ascii=False), images
+
+
+def _with_answer(content: str, placed: AIToolResult) -> str:
+    """Return a tool's answer about a draft together with what came of placing it."""
+    try:
+        said = json.loads(placed.content)
+    except ValueError:
+        said = placed.content  # the user declined
+    return json.dumps({**json.loads(content), "kicad_place": said}, ensure_ascii=False)
 
 
 async def _iterate_with_cancel(agen: Any, cancel: threading.Event, poll: float = 0.2):
@@ -2657,6 +2667,8 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
         repeated = {tc.id: text for tc in calls if (text := guard.refusal(tc.name, tc.arguments))}
         refused = {**await self._check_tool_calls(run, [tc for tc in calls if tc.id not in repeated]), **repeated}
         going: List[str] = []  # what the calls that run now are doing
+        # Several drafts in one step are there to be compared.
+        one_draft = sum(tc.name in DRAFT_TOOLS for tc in calls) == 1
 
         async def run_one(tc: AIToolCall) -> AIToolResult:
             label = tool_texts.running(tc.name)
@@ -2690,9 +2702,31 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
                 step, content, tool_texts.outcome(tc.name, content, is_error, tc.arguments), is_error,
                 int((time.monotonic() - started) * 1000), shows,
             )
+            if one_draft and not is_error and (draft_id := self._ready_for_the_user(run, tc, content)):
+                [placed] = await self._run_tool_calls(
+                    run, [AIToolCall(uuid.uuid4().hex, "kicad_place", {"draft_id": draft_id})], ctx_mgr, guard,
+                )
+                content = _with_answer(content, placed)
             return AIToolResult(tool_call_id=tc.id, content=content, is_error=is_error, tool_names=loaded, images=images)
 
         return await run_round(calls, lambda tc: tc.name, run_one)
+
+    def _ready_for_the_user(self, run: Run, call: AIToolCall, content: str) -> Optional[str]:
+        """Return the draft in the answer to *call* if the user can decide on it right away.
+
+        That is when the model has nothing to look at again.  It would only
+        ask for the same draft to be placed, and take some seconds for it.
+        Where the user lets it change the design without being asked, it does
+        look, as otherwise nobody would.
+        """
+        if call.name not in DRAFT_TOOLS or call.arguments.get(PLACE) is False or run.side or run.cancel.is_set():
+            return None
+        try:
+            draft = drafts.get(json.loads(content)["data"]["draft_id"])
+        except (KiCadError, ValueError, KeyError, TypeError):
+            return None  # too long for one answer, so the model has to read on
+        is_asked = draft.removes_parts or run.session_id not in self._edits_allowed
+        return draft.id if is_asked and not draft.needs_a_look else None
 
     async def _wait_for_user(self, run: Run, ask: Any, prompt: Dict[str, Any]) -> Dict[str, Any]:
         """Show *prompt* and return the user's answer, ``{}`` when they stop the reply."""
@@ -2773,10 +2807,11 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
                 return f"Invalid page request: {exc}", True, [], None
             return json.dumps(page, ensure_ascii=False, default=str), page["status"] == "error", [], None
         access = review(call.name, call.arguments).access
+        arguments = {key: value for key, value in call.arguments.items() if call.name not in DRAFT_TOOLS or key != PLACE}
         execute = self._execute_mcp_tool
         if call.name == "web_search" and run.search_web is not None:
             execute = functools.partial(self._search_web, run.search_web, run.provider, run.model)
-        content, is_error = await self._tool_runner.run(execute, call.name, call.arguments, access, run.cancel)
+        content, is_error = await self._tool_runner.run(execute, call.name, arguments, access, run.cancel)
         images: List[AIImage] = []
         shows: Optional[Dict[str, Any]] = None
         if not is_error:

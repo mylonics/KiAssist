@@ -107,6 +107,17 @@ class Draft:
         )
 
     @property
+    def needs_a_look(self) -> bool:
+        """True when the assistant should look at this again before anybody else does.
+
+        A check found something, there is something to say about it, or it does
+        what no check can judge: nets that were not announced, or where parts
+        are on a board.
+        """
+        judged = self.about if self.design.is_board else self.only_nets is None and self.nets
+        return bool(judged or self.warnings() or self.new_issues or self.hard_to_read)
+
+    @property
     def summary(self) -> str:
         """The change in one line."""
         more = len(self.sentences) - 1
@@ -638,7 +649,10 @@ class DraftStore:
         with self._lock:
             draft = self.get(draft_id)
             if draft.state != "draft":
-                raise KiCadError(f"Draft {draft.id} was already {'undone' if draft.state == 'undone' else 'placed'}. Make a new one.")
+                raise KiCadError(
+                    f"Draft {draft.id} was undone. Make a new one." if draft.state == "undone" else
+                    f"Draft {draft.id} is in the design already. There is nothing left to do for it."
+                )
             editor = editor_of(draft.design)
             if editor is None:
                 _rules_can_be_written(draft)

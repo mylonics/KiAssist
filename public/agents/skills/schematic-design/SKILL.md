@@ -8,7 +8,7 @@ description: Conventions for drawing readable schematics and adding a circuit bl
 Follow what the project does already, then `KIASSIST.md`, then this list.
 
 - Look for a ready circuit with `block_list` first. The action `add_ready` draws it with its values worked out.
-- Otherwise draw each function with one `add_block`; it chooses places and wires. Look at the picture of the draft, and correct what `hard_to_read` lists before you place it.
+- Otherwise draw each function with one `add_block`; it chooses places and wires. When the draft comes back with something in `hard_to_read`, look at its picture and correct that before you place it.
 - Build one function per draft: a regulator with its capacitors and divider, a connector with its protection. The user can judge and undo it as a whole.
 - A circuit of its own that would crowd the sheet, or that is needed several times, goes on a sheet below: `add_sheet`, its parts with `sheet`, hierarchical labels for the signals, then `add_sheet_pins` and `connect`. All of it fits in one draft.
 - Signals run from left to right, higher voltages are at the top, ground is at the bottom.

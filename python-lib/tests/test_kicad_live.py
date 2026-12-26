@@ -163,6 +163,14 @@ class TestSchematic:
         with pytest.raises(KiCadError, match=message):
             drafts.make(str(project / "kicad11.kicad_sch"), [change])
 
+    def test_what_needs_a_look(self, project):
+        path = str(project / "kicad11.kicad_sch")
+        value = [{"action": "edit_symbol", "reference": "R1", "value": "2k2"}]
+        assert not drafts.make(path, value).needs_a_look
+        assert drafts.make(path, CAPACITOR).needs_a_look  # nobody said which nets
+        named = drafts.make(path, CAPACITOR, ["+5V", "GND"])
+        assert named.needs_a_look == bool(named.warnings() or named.new_issues or named.hard_to_read)
+        assert drafts.make(path, CAPACITOR[:1], []).needs_a_look  # its pins are not connected
 
     def test_what_is_hard_to_read_is_said(self, project):
         same_place = [
