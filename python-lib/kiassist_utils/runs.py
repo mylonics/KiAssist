@@ -48,6 +48,8 @@ class Run:
         #: Text, tool calls and corrections in the order they came.
         self.parts: List[Dict[str, Any]] = []
         self.tool_history: List[Dict[str, Any]] = []
+        #: When each of them began.
+        self._tool_began: List[float] = []
         self.activity: Optional[str] = None
         self.approval: Optional[Dict[str, Any]] = None
         #: Questions of the model that wait for :meth:`answer`.
@@ -120,7 +122,7 @@ class Run:
                 "text": self.text,
                 "thinking": self.thinking,
                 "parts": [dict(part) for part in self.parts],
-                "tool_history": [dict(step) for step in self.tool_history],
+                "tool_history": [self._shown_step(index) for index in range(len(self.tool_history))],
                 "activity": self.activity,
                 "activity_ms": int((time.monotonic() - self._activity_since) * 1000) if self.activity else 0,
                 "approval": self.approval,
@@ -202,17 +204,21 @@ class Run:
 
     # --------------------------------------------------------------- tools
 
-    def set_activity(self, label: Optional[str]) -> None:
-        """Say what is going on besides writing, or that nothing is."""
+    def set_activity(self, label: Optional[str], goes_on: bool = False) -> None:
+        """Say what is going on besides writing, or that nothing is.
+
+        With *goes_on* it is what was going on already, in other words.
+        """
         with self._events.lock:
             if label == self.activity:
                 return
             self.activity = label
-            self._activity_since = time.monotonic()
-            self._publish("activity", label=label)
+            if not goes_on:
+                self._activity_since = time.monotonic()
+            self._publish("activity", label=label, ms=int((time.monotonic() - self._activity_since) * 1000))
 
     def start_tool(self, name: str, label: str, arguments: Mapping[str, Any]) -> int:
-        """Show a tool call; returns its number for :meth:`finish_tool`."""
+        """Show a tool call; returns its number for :meth:`tell_stage` and :meth:`finish_tool`."""
         with self._events.lock:
             index = len(self.tool_history)
             step = {
@@ -220,9 +226,27 @@ class Run:
                 "duration_ms": 0, "is_error": False, "result": "", "content_summary": "",
             }
             self.tool_history.append(step)
+            self._tool_began.append(time.monotonic())
             self.parts.append({"type": "tool", "index": index})
-            self._publish("tool", index=index, step=dict(step))
+            self._publish("tool", index=index, step=self._shown_step(index))
             return index
+
+    def tell_stage(self, index: int, stage: str) -> None:
+        """Say what a running tool call is doing right now."""
+        with self._events.lock:
+            step = self.tool_history[index]
+            # A tool that was stopped can go on for a moment after its step has ended.
+            if not step["running"] or step.get("stage", "") == stage:
+                return
+            step["stage"] = stage
+            self._publish("tool", index=index, step=self._shown_step(index))
+
+    def _shown_step(self, index: int) -> Dict[str, Any]:
+        """Return a step for a window.  One that runs says for how long it does."""
+        step = dict(self.tool_history[index])
+        if step["running"]:
+            step["duration_ms"] = int((time.monotonic() - self._tool_began[index]) * 1000)
+        return step
 
     def finish_tool(
         self, index: int, content: str, result: str, is_error: bool, duration_ms: int = 0,
@@ -231,6 +255,7 @@ class Run:
         """End a tool call.  *shows* names what the user can open, see :func:`.tool_texts.shows`."""
         with self._events.lock:
             step = self.tool_history[index]
+            step.pop("stage", None)
             if shows:
                 step["shows"] = shows
             step.update(

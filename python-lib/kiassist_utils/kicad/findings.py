@@ -64,6 +64,13 @@ class Finding:
             "fix": self.fix, "sheet": self.sheet, "ids": list(self.ids), "source": self.source,
         }
 
+    @classmethod
+    def from_dict(cls, saved: Dict[str, Any]) -> "Finding":
+        """Return what :meth:`to_dict` was made of."""
+        return cls(**{
+            name: tuple(value) if isinstance(value, list) else value for name, value in saved.items() if name != "id"
+        })
+
 
 @dataclass
 class Report:

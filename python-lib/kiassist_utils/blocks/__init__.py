@@ -7,10 +7,11 @@ can calculate.
 """
 
 from .library import (
-    READY, READY_EDIT, Block, BlockError, Parameter, Port, ReadyChanges, expand, get, list_blocks, nets_of, save_block, with_ready, written,
+    READY, READY_EDIT, Block, BlockError, Parameter, Port, ReadyChanges, expand, get, list_blocks, meant, nets_of, save_block, with_ready,
+    written,
 )
 
 __all__ = [
-    "READY", "READY_EDIT", "Block", "BlockError", "Parameter", "Port", "ReadyChanges", "expand", "get", "list_blocks", "nets_of", "save_block",
-    "with_ready", "written",
+    "READY", "READY_EDIT", "Block", "BlockError", "Parameter", "Port", "ReadyChanges", "expand", "get", "list_blocks", "meant", "nets_of",
+    "save_block", "with_ready", "written",
 ]

@@ -1,11 +1,10 @@
 ---
 name: part-search
 description: Find a part by what it has to do, compare the options and import the one the user picks. Use for "find me a 24-bit ADC", "which buck converter for 5 V to 3.3 V at 1 A" or "something cheaper than U3", when there is no part number yet.
+tools: part_import
 ---
 
 # Find a part
-
-If its tools are missing, load the group `part_import` with `load_tools`.
 
 1. Know what decides: the values the part has to keep, its package, the price, how many boards. Take what the design and the requirements say, such as the supply it runs from. Ask only for what is missing and matters.
 2. Call `part_search` with the path of the project, the kind of part and its two or three hardest values, in the words of a catalogue. A price limit has its own argument and does not belong into the words. If little comes back, use fewer words or another name for the kind of part.

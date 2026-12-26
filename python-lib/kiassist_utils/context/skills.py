@@ -31,6 +31,7 @@ class Skill:
     instructions: str
     source: str = "KiAssist"  #: or ``"user"`` or ``"project"``
     path: str = ""
+    tools: Tuple[str, ...] = ()  #: groups of tools that come with it, see :mod:`..tool_catalog`
 
 
 def _parse(text: str) -> Tuple[Dict[str, str], str]:
@@ -73,12 +74,18 @@ def _read(path: Path, source: str) -> Optional[Skill]:
     if not (name and description and instructions):
         logger.warning("%s needs a name, a description and instructions.", path)
         return None
-    return Skill(name, description, instructions, source, str(path))
+    tools = tuple(filter(None, (group.strip() for group in fields.get("tools", "").strip("[]").split(","))))
+    return Skill(name, description, instructions, source, str(path), tools)
+
+
+def find_skill(name: str, project_dir: Optional[Path] = None) -> Optional[Skill]:
+    """Return the skill called *name*, or ``None`` when there is none."""
+    return next((skill for skill in list_skills(project_dir) if skill.name == name), None)
 
 
 def read_skill(name: str, project_dir: Optional[Path] = None) -> Optional[str]:
     """Return the instructions of a skill, or ``None`` when there is none called *name*."""
-    skill = next((skill for skill in list_skills(project_dir) if skill.name == name), None)
+    skill = find_skill(name, project_dir)
     if skill is None:
         return None
     if skill.source == "project":  # the project may come from anybody

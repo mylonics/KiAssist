@@ -4,7 +4,7 @@ import { computed } from 'vue';
 import { useBeside } from '../../composables/useBeside';
 import { useChat } from '../../composables/useChat';
 import { useObserved } from '../../composables/useObserved';
-import { piecesOf, savedPieces } from '../../shared/runs';
+import { lastThought, piecesOf, savedPieces } from '../../shared/runs';
 import { clickedPage, readingsOf } from '../../shared/sheets';
 import ChatFailure from '../chat/ChatFailure.vue';
 import ChatQuestion from '../chat/ChatQuestion.vue';
@@ -30,7 +30,7 @@ const answer = computed(() => {
   }
   const message = history.find(({ id }) => id === props.id);
   return message && {
-    selection: '', images: [], added: [], thinking: '', provider: '', activity: null, error: null, resets_at: null, cancelled: false, parts: [], ...message.meta,
+    selection: '', images: [], added: [], thinking: '', thought: '', provider: '', activity: null, error: null, resets_at: null, cancelled: false, parts: [], ...message.meta,
     question: message.meta.beside ?? '', pieces: savedPieces(message), working: false, done: true, tool_history: message.meta.tool_history ?? [],
   };
 });
@@ -50,8 +50,11 @@ function clicked(event: MouseEvent) {
     <div v-if="answer" class="chat" @click.capture="clicked">
       <ChatQuestion :text="answer.question" :selection="answer.selection" :images="answer.images" :added="answer.added.map(one => (typeof one === 'string' ? one : one.label))" />
       <div class="reply">
-        <ChatReply :pieces="answer.pieces" :names="chat.names" :readings="readings" :thoughts="answer.thinking" :since="chat.sideSince" />
-        <p v-if="answer.working" class="quiet"><WorkingText :label="(answer.activity ?? (answer.pieces.length ? 'Working' : 'Thinking')).replace(/…$/, '')" :since="chat.sideSince" /></p>
+        <ChatReply :pieces="answer.pieces" :names="chat.names" :readings="readings" :thoughts="answer.thinking" />
+        <p v-if="answer.working" class="quiet doing">
+          <WorkingText :label="(answer.activity ?? (answer.pieces.length ? 'Working' : 'Thinking')).replace(/…$/, '')" :since="chat.sideSince" />
+          <span v-if="lastThought(answer.thought)" class="thought">{{ lastThought(answer.thought) }}</span>
+        </p>
         <ChatFailure v-if="answer.error" :error="answer.error" :provider="answer.provider" :resets-at="answer.resets_at" />
         <p v-if="answer.cancelled" class="quiet">You stopped this answer.</p>
         <p v-if="!answer.done"><button type="button" @click="chat.stopSide()">Stop this answer</button></p>

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Iterator
 
 #: Files that describe the design, plus the project notes.
-_TRACKED_SUFFIXES = (".kicad_pro", ".kicad_sch", ".kicad_pcb", ".kicad_dru")
+_TRACKED_SUFFIXES = (".kicad_pro", ".kicad_sch", ".kicad_pcb", ".kicad_dru", ".kicad_sym", ".kicad_mod")
 _TRACKED_NAMES = ("KIASSIST.md", "sym-lib-table", "fp-lib-table")
 _SKIPPED_DIRS = ("node_modules", "__pycache__")
 

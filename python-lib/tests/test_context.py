@@ -1204,3 +1204,23 @@ class TestToolExecutorContextIntegration:
             executor.run([AIMessage(role="user", content="hello")])
         )
         assert response.content == "ok"
+
+
+def test_the_projects_own_libraries_are_named_with_their_files(tmp_path, monkeypatch):
+    from kiassist_utils.context.prompts import own_library_lines
+
+    monkeypatch.setenv("KICAD_CONFIG_HOME", str(tmp_path / "nothing"))
+    project = tmp_path / "project"
+    (project / "mine.pretty").mkdir(parents=True)
+    (project / "mine.pretty" / "Pad_2x2.kicad_mod").write_text("()", encoding="utf-8")
+    symbols = "".join(f'\t(symbol "S{number}"\n\t\t(symbol "S{number}_0_1")\n\t)\n' for number in range(33))
+    (project / "mine.kicad_sym").write_text(f"(kicad_symbol_lib\n{symbols})\n", encoding="utf-8")
+    assert own_library_lines(project) == []  # in no table, so KiCad does not know them
+    for table, tag, name in (("sym-lib-table", "sym_lib_table", "mine.kicad_sym"), ("fp-lib-table", "fp_lib_table", "mine.pretty")):
+        rows = f'(lib (name "mine")(type "KiCad")(uri "${{KIPRJMOD}}/{name}")(options "")(descr ""))'
+        lost = '(lib (name "lost")(type "KiCad")(uri "${KIPRJMOD}/lost")(options "")(descr ""))'
+        (project / table).write_text(f"({tag} (version 7) {rows} {lost})", encoding="utf-8")
+    _, first, second = own_library_lines(project)
+    assert first.startswith(f"- symbols `mine` in `{project / 'mine.kicad_sym'}`: S0, S1, S2") and first.endswith("S29 and 3 more")
+    assert "S0_0_1" not in first
+    assert second == f"- footprints `mine` in `{project / 'mine.pretty'}`: Pad_2x2"

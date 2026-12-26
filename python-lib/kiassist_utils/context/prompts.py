@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, TYPE_CHECKING
@@ -100,6 +101,38 @@ _ALREADY_IN_CONTEXT_MSG = "already in context (unchanged)"
 
 # Header used for the project-context section (used for truncation detection).
 _PROJECT_CONTEXT_HEADER = "## Project Context"
+
+
+#: Names of one library in the prompt, and libraries of each kind.  ``library_search`` finds the others.
+_OWN_NAMES, _OWN_LIBRARIES = 30, 8
+#: A symbol of a library; the symbols inside it, its units, stand further to the right.
+_SYMBOL = re.compile(r'^(?:\t| {1,2})\(symbol\s+"((?:[^"\\]|\\.)+)"', re.MULTILINE)
+
+
+def own_library_lines(project_dir: Path) -> List[str]:
+    """Return the libraries of the project itself with their files and contents.
+
+    Those are the ones that a user wants changed.  With their paths at hand,
+    the model does not have to list all libraries of the computer first.
+    """
+    from ..kicad_parser.library import LibraryDiscovery  # lazy import
+
+    discovery, lines = LibraryDiscovery(project_dir), []
+    for thing, table in (("symbols", "sym-lib-table"), ("footprints", "fp-lib-table")):
+        entries = discovery.list_own(table)
+        for entry in entries[:_OWN_LIBRARIES]:
+            path = entry.resolved_path({"KIPRJMOD": str(project_dir)})
+            if path is None or not path.exists():
+                continue
+            if thing == "symbols":
+                names = _SYMBOL.findall(path.read_text(encoding="utf-8", errors="replace")) if path.is_file() else []
+            else:
+                names = sorted(file.stem for file in path.glob("*.kicad_mod"))
+            more = f" and {len(names) - _OWN_NAMES} more" if len(names) > _OWN_NAMES else ""
+            lines.append(f"- {thing} `{entry.nickname}` in `{path}`: {', '.join(names[:_OWN_NAMES]) or 'empty'}{more}")
+        if len(entries) > _OWN_LIBRARIES:
+            lines.append(f"- {len(entries) - _OWN_LIBRARIES} more libraries of {thing}")
+    return ["\n**Libraries of this project:**", *lines] if lines else []
 
 
 class SystemPromptBuilder:
@@ -334,6 +367,10 @@ class SystemPromptBuilder:
                     lines.extend(bom_rows)
 
         # --- Library paths ---
+        try:
+            lines += own_library_lines(project_dir)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("The project's own libraries could not be read: %s", exc)
         try:
             from ..kicad_parser.library import LibraryDiscovery  # lazy import
 

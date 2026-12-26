@@ -9,6 +9,10 @@ Each skill is a folder with a `SKILL.md`: a header with `name` and
 and when to use it. Keep a skill under a page, name the tools it needs, and
 leave out what any engineer knows.
 
+A line `tools:` in the header names the groups of tools that come with the skill, such as
+`tools: board_details, cross_checks`. The groups are in the description of `load_tools`. Without
+this line, the assistant has to load them itself.
+
 The model picks a skill when a task fits its description. You can start one yourself: type `/` in
 the message box and pick it.
 

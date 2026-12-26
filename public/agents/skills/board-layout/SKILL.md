@@ -1,6 +1,7 @@
 ---
 name: board-layout
 description: Bring a schematic onto the board, set its outline and rules, place parts and route. Use for any change to a .kicad_pcb file.
+tools: board_details
 ---
 
 # Board layout
@@ -19,8 +20,6 @@ description: Bring a schematic onto the board, set its outline and rules, place 
 12. Each draft runs DRC. Place it only without new errors.
 
 ## Routing
-
-If a tool is missing, load the group `board_details` with `load_tools`.
 
 1. `route` draws the connections that are missing, for the nets you name or the whole board. Make it a draft of its own, and only when the parts, the outline and the net classes are settled.
 2. The router knows distances and widths, not what a net is for. Draw first what decides if the board works, with `add_track`, or leave it to the user: the loop of a switching regulator, a crystal, an antenna feed, sense lines, USB and other fast pairs. Name these nets. Tracks that are there stay.

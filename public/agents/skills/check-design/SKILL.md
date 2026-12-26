@@ -1,13 +1,14 @@
 ---
 name: check-design
 description: Review a schematic or board for mistakes, with the electrical rules and the datasheets, or get a board ready to order. Use for "check my schematic", "review this" or "is this ready to order".
+tools: schematic_details, cross_checks
 ---
 
 # Check a design
 
 1. Run `design_check` for the electrical rules and the user's requirements, `schematic_run_erc` for ERC and `pcb_run_drc` for a board.
-2. Look at what the rules cannot see. For each IC, compare its pins and the parts around it with the datasheet (`datasheet_read`): supply voltages, enable and boot pins, values of the typical circuit. `design_power_tree` (group `schematic_details`) shows what makes each supply and what hangs on it.
-   - Is the pinout of an IC right? Copy the pin table of its package from the datasheet into `part_check_pins` (group `cross_checks`). Start with parts whose symbol was drawn by hand or imported.
+2. Look at what the rules cannot see. For each IC, compare its pins and the parts around it with the datasheet (`datasheet_read`): supply voltages, enable and boot pins, values of the typical circuit. `design_power_tree` shows what makes each supply and what hangs on it.
+   - Is the pinout of an IC right? Copy the pin table of its package from the datasheet into `part_check_pins`. Start with parts whose symbol was drawn by hand or imported.
    - Is there firmware? `design_firmware_pins` compares its pins with the schematic. The user decides which side is wrong.
    - On a board, is each capacitor at its pin? `pcb_check_decoupling` measures it for all supply pins in one call. Look at the skill `fast-signals` for USB, Ethernet and antennas, and at `power-supplies` for heat and the loop of a switching regulator.
 3. Group the findings by cause. Ten errors are often one mistake. Start with errors that would make the board fail.
@@ -22,7 +23,7 @@ If these tools are missing, load the group `order` with `load_tools`.
 
 1. `order_check` compares the board with its schematic, the design rules and the limits of the board maker. It also names the ICs that nobody compared with their datasheet: offer to do that. `design_bom` lists the parts; with `prices` it asks for stock.
 2. Solve the blockers in the design. The user can accept one with a reason of their own; never do that for them or suggest a reason.
-3. `design_bench_plan` (group `cross_checks`) shows if every supply and the programming connector can be reached with a probe. Test points can only be added now, with `add_footprint` or in the schematic.
+3. `design_bench_plan` shows if every supply and the programming connector can be reached with a probe. Test points can only be added now, with `add_footprint` or in the schematic.
 4. `order_files` makes the files, with the plan for the first tests. Tell the user what was not checked, and to look at the files in a Gerber viewer before they pay.
 
 ## The boards have arrived

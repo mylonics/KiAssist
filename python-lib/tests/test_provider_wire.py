@@ -325,7 +325,8 @@ def test_other_servers_say_at_once_which_tool_they_call():
         api_key="key", http_client=httpx.AsyncClient(transport=httpx.MockTransport(network)), max_retries=0,
     )
     chunks = _stream(provider, [AIMessage("user", "hi")], tools=[TOOL])
-    assert [chunk.calling for chunk in chunks] == ["move_part", ""]
+    assert [chunk.calling for chunk in chunks if chunk.calling] == ["move_part"]
+    assert [chunk.arguments for chunk in chunks if chunk.arguments] == ['{"side": ', '"back"}']
     assert chunks[-1].tool_calls == [AIToolCall("t1", "move_part", {"side": "back"})]
 
 

@@ -2,9 +2,28 @@
 import type { BackendEvent, Plan, RunPart, RunState, SessionMessage, StreamToolEntry } from '../types/backend';
 import { lasting } from './times';
 
+/** Note when the running steps of *run* began, as this window sees it. */
+export function timed(run: RunState): RunState {
+  run.tool_history.forEach(began);
+  return run;
+}
+
+function began(step: StreamToolEntry): StreamToolEntry {
+  if (step.running) step.since = Date.now() - step.duration_ms;
+  return step;
+}
+
+/** The last thing the assistant thought, short enough for a line. */
+export function lastThought(thoughts = ''): string {
+  const lines = thoughts.split('\n').map(line => line.replace(/[*#`_]+/g, '').trim()).filter(Boolean);
+  return lines.pop()?.split(/(?<=[.!?])\s+/).pop() ?? '';
+}
+
 /** Apply *event* to *run*; events of other runs change nothing. */
 export function applyEvent(run: RunState, event: BackendEvent): void {
   if (!('stream_id' in event) || event.stream_id !== run.stream_id) return;
+  if (event.type === 'thinking') run.thought = (run.thought ?? '') + event.text;
+  else if (['text', 'tool', 'activity', 'part'].includes(event.type)) run.thought = '';
   switch (event.type) {
     case 'text': {
       run.text += event.text;
@@ -18,11 +37,11 @@ export function applyEvent(run: RunState, event: BackendEvent): void {
       break;
     case 'tool':
       if (event.index === run.tool_history.length) run.parts.push({ type: 'tool', index: event.index });
-      run.tool_history[event.index] = event.step;
+      run.tool_history[event.index] = began(event.step);
       break;
     case 'activity':
       run.activity = event.label;
-      run.activity_ms = 0;
+      run.activity_ms = event.ms;
       break;
     case 'approval':
       run.approval = event.approval;

@@ -26,6 +26,10 @@ defineProps<{ draft: DraftSummary }>();
     </ul>
   </details>
   <p v-else class="quiet">{{ checkResult(draft) }}</p>
+  <details v-if="draft.design_issues?.length" class="more" open>
+    <summary>What KiAssist's rules find</summary>
+    <ul><li v-for="issue in draft.design_issues" :key="issue.message"><b>{{ issue.severity }}</b> {{ issue.message }} {{ issue.fix }}</li></ul>
+  </details>
   <details v-if="draft.nets.length" class="more">
     <summary>Nets that change{{ draft.only_nets?.length ? `: only ${draft.only_nets.join(', ')}` : '' }}</summary>
     <ul><li v-for="net in draft.nets" :key="net">{{ net }}</li></ul>

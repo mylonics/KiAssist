@@ -194,7 +194,7 @@ class TestOrder:
         assert despite.summary.endswith("although unrouted-1: They are test points")
 
     def test_the_parts(self, schematic, monkeypatch):
-        monkeypatch.setattr(mcp_server, "read_bom", lambda path, boards, prices: bill_of_materials(CIRCUIT, boards))
+        monkeypatch.setattr(mcp_server, "read_bom", lambda path, boards, prices, progress: bill_of_materials(CIRCUIT, boards))
         data = call("design_bom", path=schematic, boards=5)["data"]
         assert data["lines"][0]["needed"] == 5 and outcome("design_bom", json.dumps({"data": data}), False) == "2 parts"
 

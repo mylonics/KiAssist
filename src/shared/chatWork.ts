@@ -6,7 +6,7 @@ import type {
 import { backend, onEvent, place } from './backend';
 import { clickedName, knownNames, NO_NAMES, type KnownNames } from './names';
 import { Observable } from './observable';
-import { applyEvent } from './runs';
+import { applyEvent, timed } from './runs';
 import { ago, clock } from './times';
 
 const EMPTY: MessageDraft = { text: '', images: [] };
@@ -190,7 +190,7 @@ export class ChatWork extends Observable {
         for (const which of ['run', 'elsewhere', 'side'] as const) {
           const run = this[which];
           if (!run || !('stream_id' in event) || event.stream_id !== run.stream_id) continue;
-          if (event.type === 'activity') this[which === 'side' ? 'sideSince' : 'activitySince'] = Date.now();
+          if (event.type === 'activity') this[which === 'side' ? 'sideSince' : 'activitySince'] = Date.now() - event.ms;
           applyEvent(run, event);
           this[which] = { ...run, parts: [...run.parts], tool_history: [...run.tool_history] };
         }
@@ -204,12 +204,12 @@ export class ChatWork extends Observable {
   }
 
   private setSide(side: RunState | null) {
-    this.side = side;
+    this.side = side && timed(side);
     this.sideSince = side ? Date.now() - side.activity_ms : 0;
   }
 
   private setRun(run: RunState | null) {
-    this.run = run;
+    this.run = run && timed(run);
     this.activitySince = run ? Date.now() - run.activity_ms : 0;
   }
 

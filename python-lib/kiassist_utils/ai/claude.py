@@ -676,6 +676,7 @@ class ClaudeProvider(AIProvider):
                                 yield AIChunk(thinking=delta.thinking)
                             elif delta_type == "input_json_delta" and current_call:
                                 raw_inputs[current_call] += delta.partial_json
+                                yield AIChunk(arguments=delta.partial_json)
                     final = await stream.get_final_message()
                 except ValueError as exc:
                     # The SDK could not make sense of a tool input at all, and

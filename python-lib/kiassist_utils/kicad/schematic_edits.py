@@ -1090,6 +1090,23 @@ def _check_keys(entry: Any, required: Tuple[str, ...], optional: Tuple[str, ...]
 _WITHOUT_A_NAME = ("add_block", "add_ready")
 
 
+#: Keys for one thing, and those for several.
+_ONE_AND_MANY = (("net", "nets"), ("reference", "references"), ("pin", "pins"), ("id", "ids"), ("layer", "layers"))
+
+
+def _one_or_many(arguments: Dict[str, Any], allowed: Tuple[str, ...]) -> None:
+    """Take ``net`` for ``nets`` and the other way round, where an action knows only one of the two."""
+    for one, many in _ONE_AND_MANY:
+        if one in arguments and one not in allowed and many in allowed and many not in arguments:
+            value = arguments.pop(one)
+            arguments[many] = value if isinstance(value, list) else [value]
+        elif many in arguments and many not in allowed and one in allowed and one not in arguments:
+            value = arguments[many]
+            if isinstance(value, str) or isinstance(value, list) and len(value) == 1:
+                arguments[one] = value if isinstance(value, str) else value[0]
+                del arguments[many]
+
+
 def check_edit(edit: Any, edits: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]]) -> Dict[str, Any]:
     """Return the arguments of *edit*, or say what is wrong with it."""
     if not isinstance(edit, dict):
@@ -1100,6 +1117,7 @@ def check_edit(edit: Any, edits: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...
     arguments = {k: v for k, v in edit.items() if k != "action" and v is not None}
     if action in _WITHOUT_A_NAME:
         arguments.pop("name", None)
+    _one_or_many(arguments, sum(edits[action], ()))
     _check_keys(arguments, *edits[action])
     for name in ("x", "y", "rotation"):
         if name in arguments and (isinstance(arguments[name], bool) or not isinstance(arguments[name], (int, float))):

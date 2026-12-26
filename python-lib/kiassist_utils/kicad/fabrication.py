@@ -21,6 +21,7 @@ from itertools import count
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
+from ..progress import say
 from . import session
 from .bench import bench_plan, sides_of
 from .boards import read_board
@@ -524,6 +525,7 @@ def make_package(
     try:
         folder.mkdir(parents=True)
         work = _Work(cli.path, source, content.text, folder, found.statistics, found.circuit)
+        say("Making the files")
         with _same_view_settings(source):
             files = _make_files(work, bom, options)
         if source != board.root and "${VCS" in content.text:

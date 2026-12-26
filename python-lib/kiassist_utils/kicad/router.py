@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set,
 
 from ..kicad_parser.pcb import PCBBoard
 from ..kicad_parser.sexpr import SExpr, parse
+from ..progress import say
 from .board_making import add_zone
 from .changeset import Snapshot, take_snapshot
 from .checks import UNCONNECTED, Issue, new_and_fixed, open_connections, run_checks
@@ -91,11 +92,14 @@ def route(board: Any, layer_of: Callable[[str], Any], nets: Sequence[str], notes
             else "every connection of the board is made."
         ))
     limits = json.loads(project.read_text(encoding="utf-8")).get("board", {}).get("design_settings", {}).get("rules", {})
+    open_now = sum(count for net, count in already_open.items() if not nets or net in nets)
+    say(f"Routing {_number(open_now, 'connection')}")
     with tempfile.TemporaryDirectory(prefix="kiassist-route-", ignore_cleanup_errors=True) as folder:
         added = _run_router(router, file, Path(folder).resolve(), nets)
     if not (added.tracks or added.vias or added.zones):
         raise EditError("The router found no way for any of these connections. Move parts apart, or allow more layers.")
 
+    say("Checking what the router did")
     pieces = _put_on_board(board, layer_of, added, limits, notes)
     issues, snapshot = _take_out_what_breaks_rules(board, pieces, known, old)
     return _describe(board, pieces, nets, already_open, open_connections(issues, snapshot), notes)

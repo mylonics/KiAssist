@@ -303,6 +303,10 @@ class TestFinding:
         assert entry["source"] == str(sheet) and entry["pages"] == 4 and entry["date"]
         assert entry["sha256"].startswith(found.id)
 
+    def test_an_id_is_enough_later_in_the_session(self, project):
+        found = find_datasheet(str(write_pdf(project / "abc.pdf", PAGES)), project)
+        assert find_datasheet(found.id) == found
+
     def test_changed_file_is_read_again(self, sheet):
         before = find_datasheet(str(sheet))
         write_pdf(sheet, PAGES[:2])

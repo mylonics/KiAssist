@@ -1,11 +1,10 @@
 ---
 name: symbol-editing
 description: Create or change symbols in a .kicad_sym library. Use for "make a symbol for this chip", "the pin types are wrong" or "add a pin to this symbol".
+tools: symbol_library
 ---
 
 # Edit symbols
-
-If its tools are missing, load the group `symbol_library` with `load_tools`.
 
 - First look for an existing symbol with `library_search`. Never change KiCad's own libraries; copy into the user's.
 - Pin numbers, names and types come from the datasheet, for the exact package. If the table is not available, ask for it. A wrong pinout ruins a board.

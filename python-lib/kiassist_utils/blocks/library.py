@@ -29,7 +29,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 from ..config_store import kiassist_home, project_store
 from ..kicad.schematic_edits import EDITS, EditError, check_block, check_edit
@@ -498,12 +498,39 @@ def list_blocks(project_dir: Union[str, Path, None] = None) -> List[Block]:
     return sorted(blocks.values(), key=lambda block: block.name)
 
 
-def _find(name: str, project_dir: Union[str, Path, None]) -> Tuple[Path, str]:
-    """Return the file of a block and where it is from."""
+def _words(text: str) -> Set[str]:
+    return {word.rstrip("s") for word in re.split(r"[^a-z0-9]+", text.lower()) if word}
+
+
+def meant(name: str, project_dir: Union[str, Path, None] = None) -> List[str]:
+    """Return the blocks that *name* can mean: the one of that name, or those with all of its words.
+
+    ``divider`` is the block ``resistor-divider``, and ``ldo`` can be two.
+    """
+    names = [block.name for block in list_blocks(project_dir)]
+    if name in names:
+        return [name]
+    wanted = _words(str(name))
+    return [one for one in names if wanted <= _words(one)] if wanted else []
+
+
+def _file_of(name: Any, project_dir: Union[str, Path, None]) -> Optional[Tuple[Path, str]]:
     if isinstance(name, str) and _BLOCK_NAME.fullmatch(name):
         for origin, folder in reversed(_folders(project_dir)):
             if (path := folder / f"{name}.json").is_file():
                 return path, origin
+    return None
+
+
+def _find(name: str, project_dir: Union[str, Path, None]) -> Tuple[Path, str]:
+    """Return the file of a block and where it is from."""
+    if found := _file_of(name, project_dir):
+        return found
+    close = meant(name, project_dir)
+    if len(close) == 1 and (found := _file_of(close[0], project_dir)):
+        return found
+    if close:
+        raise BlockError(f"{name!r} can be {' or '.join(close)}. Give one of these names.")
     names = ", ".join(block.name for block in list_blocks(project_dir))
     raise BlockError(f"There is no block {name!r}. There are {names}.")
 
