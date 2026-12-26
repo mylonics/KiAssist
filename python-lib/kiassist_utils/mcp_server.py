@@ -2512,6 +2512,9 @@ def datasheet_read(
     Start with a question: it returns the pages that answer it best. Without
     question and pages it returns the table of contents.
 
+    For a part of the project, start here and not on the web: give its reference. This also
+    finds a PDF that lies beside the project when the part has no datasheet entered.
+
     Args:
         source:       A part of the project such as ``U1``, a web address, the path of a PDF, or the id of a
                       datasheet that was read before.

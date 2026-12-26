@@ -55,14 +55,17 @@ class TestNewFindings:
 @pytest.mark.parametrize("edit, wanted", [
     ({"action": "a", "net": "GND"}, {"nets": ["GND"]}), ({"action": "a", "nets": ["GND"]}, {"nets": ["GND"]}),
     ({"action": "b", "nets": ["GND"]}, {"net": "GND"}), ({"action": "b", "nets": "GND"}, {"net": "GND"}),
+    ({"action": "b", "net": ["GND"]}, {"net": "GND"}), ({"action": "c", "net": "GND"}, {"net": "GND"}),
+    ({"action": "c", "net": ["GND", "+5V"]}, {"nets": ["GND", "+5V"]}),
 ])
 def test_one_or_many(edit, wanted):
-    assert check_edit(edit, {"a": ((), ("nets",)), "b": (("net",), ())}) == wanted
+    assert check_edit(edit, {"a": ((), ("nets",)), "b": (("net",), ()), "c": ((), ("net", "nets"))}) == wanted
 
 
-def test_several_are_not_cut_down_to_one():
+@pytest.mark.parametrize("name", ["net", "nets"])
+def test_several_are_not_cut_down_to_one(name):
     with pytest.raises(EditError):
-        check_edit({"action": "b", "nets": ["GND", "+5V"]}, {"b": (("net",), ())})
+        check_edit({"action": "b", name: ["GND", "+5V"]}, {"b": (("net",), ())})
 
 
 def _led(**more):

@@ -208,6 +208,8 @@ class TestSchematic:
         draft = drafts.make(path, [{"action": "edit_symbol", "references": ["R1", "R2"], "footprint": "Resistor_SMD:R_0402_1005Metric"}], [])
         assert draft.sentences == ["Set R1 and R2 (2 parts): footprint to Resistor_SMD:R_0402_1005Metric"]
         assert len(draft.changes.updated) == 2
+        listed = drafts.make(path, [{"action": "edit_symbol", "reference": ["R1", "R2"], "footprint": "Resistor_SMD:R_0402_1005Metric"}], [])
+        assert listed.sentences == draft.sentences
         for wrong in ({}, {"reference": "R1", "references": ["R2"]}, {"references": "R1"}, {"references": ["R1", "R2"], "new_reference": "R9"}):
             with pytest.raises(KiCadError, match="Change 1"):
                 drafts.make(path, [{"action": "edit_symbol", "value": "1k", **wrong}])
