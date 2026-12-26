@@ -47,7 +47,7 @@ class TestToolList:
     def test_only_the_chat_asks_the_user_about_a_draft_at_once(self):
         plain = {"name": "kicad_draft", "description": "Work it out.\n", "inputSchema": {"properties": {"path": {}}, "required": ["path"]}}
         [tool] = [tool for tool in build_tool_list([plain]) if tool["name"] == "kicad_draft"]
-        assert "goes to\nthe user at once" in tool["description"] and list(tool["inputSchema"]["properties"]) == ["path", "place"]
+        assert "goes to the user at once" in " ".join(tool["description"].split()) and list(tool["inputSchema"]["properties"]) == ["path", "place"]
         assert tool["inputSchema"]["required"] == ["path"]
         assert list(plain["inputSchema"]["properties"]) == ["path"]
 

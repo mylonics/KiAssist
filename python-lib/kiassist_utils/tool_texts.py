@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import re
 from types import MappingProxyType
-from typing import Any, Callable, Dict, List, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 from urllib.parse import urlsplit
 
 from .chat_tools import ASK_USER_NAME, PROPOSE_PLAN_NAME, UPDATE_PLAN_NAME
@@ -270,7 +270,9 @@ def _status(data: Mapping[str, Any]) -> str:
 def _draft(data: Mapping[str, Any]) -> str:
     changes = data.get("changes") or []
     new: List[Any] = [*(data.get("new_issues") or []), *(data.get("design_issues") or [])]
-    return f"{count(len(changes), 'change')}, {count(len(new), 'new finding') if new else 'nothing new in the check'}"
+    unclear = len(data.get("hard_to_read") or [])
+    return f"{count(len(changes), 'change')}, {count(len(new), 'new finding') if new else 'nothing new in the check'}" + (
+        f", {count(unclear, 'thing')} hard to read" if unclear else "")
 
 
 def _datasheet(data: Mapping[str, Any]) -> str:
@@ -396,3 +398,35 @@ def outcome(name: str, content: str, is_error: bool, arguments: Mapping[str, Any
     except (KeyError, TypeError, AttributeError):
         pass  # cut into pages, or a shape this does not know
     return "Done"
+
+
+#: What the model does with the answer of a tool, where that is more than going through it.
+_NEXT = {
+    LOAD_SKILL_NAME: "Following the instructions",
+    LOAD_TOOLS_NAME: "Going on with the new tools",
+    ASK_USER_NAME: "Going on with your answer",
+    PROPOSE_PLAN_NAME: "Going on with your answer",
+    UPDATE_PLAN_NAME: "Going on with the plan",
+    "kicad_place": "The change is in the design, looking at what is left to do",
+    "kicad_undo": "The change is taken back, looking at what is left to do",
+}
+
+
+def considering(steps: Sequence[Mapping[str, Any]]) -> str:
+    """Return what the model has before it after *steps*, the calls that it just got the answers to.
+
+    Some models are silent for seconds then, before they write the next word.
+    """
+    if not steps:
+        return ""
+    last = steps[-1]
+    if last["is_error"]:
+        if str(last.get("result", "")).startswith("You declined"):
+            return "Going on with your answer"
+        return "Looking at what did not work"
+    if last["name"] in _NEXT:
+        return _NEXT[last["name"]]
+    if len(steps) > 1:
+        return f"Going through {len(steps)} results"
+    found = str(last.get("result", ""))
+    return _short(f"Going through the result: {found}", _LABEL_CHARS) if found not in ("", "Done", "Read") else "Going through the result"

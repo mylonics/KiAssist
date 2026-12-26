@@ -2486,6 +2486,8 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
                     saw_thinking = True
                     run.add_thinking(chunk.thinking)
                 if chunk.text:
+                    if not text_this_round:
+                        run.set_activity(None)
                     text_this_round += chunk.text
                     run.add_text(chunk.text)
                 if chunk.calling:
@@ -2535,6 +2537,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
                 role="assistant", content=text_this_round, tool_calls=accumulated_tool_calls,
                 provider_content=provider_content,
             ))
+            known = len(run.tool_history)
             add(AIMessage(role="tool", tool_results=await self._run_tool_calls(
                 run, accumulated_tool_calls, ctx_mgr, guard,
             )))
@@ -2580,6 +2583,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
                         logger.warning("Auto-summarise failed: %s", sum_exc)
                     finally:
                         run.set_activity(None)
+            run.set_activity(tool_texts.considering(run.tool_history[known:]) or None)
 
         run.sent = msgs
         if text_this_round.strip():

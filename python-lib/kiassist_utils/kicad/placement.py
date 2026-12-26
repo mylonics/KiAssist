@@ -144,6 +144,14 @@ def compare_placements(before: Placement, after: Placement) -> str:
     return f"{length}, with {crossing}."
 
 
+def describe_placement(placement: Placement) -> str:
+    """Say in one sentence how good a placement is that has nothing to be compared with."""
+    if not placement.connections:
+        return ""
+    crossings = f"{placement.crossings} crossing{'' if placement.crossings == 1 else 's'}"
+    return f"The connections are {round(placement.length_mm, 1):g} mm long in all, with {crossings}."
+
+
 def _pin(footprint: PCBFootprint, pad: PCBPad) -> _Pin:
     sides = _BOTH if pad.type == "thru_hole" else _BACK if footprint.layer == "B.Cu" else _FRONT
     return _Pin(footprint.reference, pad.number, pad.position.x, pad.position.y, sides)

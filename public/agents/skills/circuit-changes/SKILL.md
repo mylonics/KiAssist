@@ -30,4 +30,4 @@ Everything keeps its place, its reference and its other connections. Do not remo
 ## What hangs on it
 
 - Firmware uses the pins of a microcontroller, and scripts the names of nets. Say which ones changed.
-- A board needs `update_from_schematic` in a draft of its own. Parts keep their places there, but tracks that went to another net stay as they are: remove those with `tracks_of`, and draw or `route` them again. Offer it if the user did not ask for it.
+- A board needs a draft with `update_from_schematic`, once the schematic is changed. Parts keep their places there, but tracks that went to another net stay as they are: remove those with `tracks_of`, and draw or `route` them again. Offer it if the user did not ask for it.
