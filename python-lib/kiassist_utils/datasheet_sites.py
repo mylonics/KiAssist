@@ -8,6 +8,7 @@ A site that is missing here is no problem, the user is asked about it.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -52,6 +53,8 @@ _FORUMS = {"community", "e2e", "ez", "forum", "forums"}
 def address_of(source: Any) -> str:
     """Return the web address that *source* is, or ``""`` for a part, a file or anything else."""
     text = str(source).strip().strip('"<>')
+    if re.match(r"www\.[\w-]+\.\S+$", text, re.IGNORECASE):  # as people write it into a field
+        text = f"https://{text}"
     try:
         return text if urlsplit(text).scheme.lower() in ("http", "https") else ""
     except ValueError:
@@ -71,3 +74,16 @@ def is_known(address: str) -> bool:
     if _FORUMS & set(names[:-2]):
         return False
     return any(".".join(names[start:]) in KNOWN_SITES for start in range(len(names) - 1))
+
+
+#: How a maker is called when its site has another name.
+_CALLED = {"texas", "stmicroelectronics", "maxim", "alpha", "silicon", "central", "monolithic", "advanced", "wurth", "würth", "te"}
+
+
+def is_maker(name: str) -> bool:
+    """Say if *name*, such as ``"Diodes Incorporated"``, is one of the makers in the list."""
+    first = re.match(r"\w+", name.strip().lower())
+    if not first:
+        return False
+    # "ST(Semtech)" is not STMicroelectronics, so two letters are not enough.
+    return first[0] in _CALLED or len(first[0]) > 2 and first[0] in {site.split(".")[0] for site in _MAKERS.split()}

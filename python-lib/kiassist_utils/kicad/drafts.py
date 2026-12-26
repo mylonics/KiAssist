@@ -22,7 +22,7 @@ from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, NamedTuple, Op
 
 from ..progress import say
 from . import saved_drafts, session
-from .board_edits import SYNC, BoardEditor, match_by_reference, sync_settings
+from .board_edits import SYNC, BoardEditor, copy_known_footprints, match_by_reference, sync_settings
 from .board_rules import RULE_EDITS, RuleSet, apply_rules, merged_project, read_rules
 from .changeset import (
     ChangeSet, Item, Snapshot, compare, is_schematic, read_items, sheet_key, still_the_same, take_snapshot,
@@ -507,6 +507,29 @@ def _problems_of_update(answer: Any, incomplete: Collection[str] = ()) -> Tuple[
     return _cut(said) if said or asides else [f"KiCad reports {count} problem{'s' if count > 1 else ''} with the update."], asides
 
 
+def _update_board(kicad: Any, board: Any, schematic: Any, settings: Any) -> Tuple[Any, Dict[str, str]]:
+    """Update a board from its schematic, also with parts whose footprint is on the board but in no library.
+
+    Returns what KiCad says about it, and the parts that were given the footprint of another one, by the new part.
+    """
+    answer = kicad.update_board_from_schematic(settings)
+    missing: Dict[str, List[str]] = {}
+    for line in answer.report.splitlines():
+        if (found := _NOT_FOUND.match(line.strip())) and found[1] == "add":
+            missing.setdefault(found[3], []).append(found[2])
+    copied = copy_known_footprints(board, schematic, missing) if missing else {}
+    return (kicad.update_board_from_schematic(settings) if copied else answer), copied
+
+
+def _copied_from(copied: Mapping[str, str]) -> str:
+    """Say which new parts got the footprint of which one."""
+    by_model: Dict[str, List[str]] = {}
+    for reference, model in copied.items():
+        by_model.setdefault(model, []).append(reference)
+    said = ", ".join(f"{_few(parts)} ha{'s' if len(parts) == 1 else 've'} that of {model}" for model, parts in by_model.items())
+    return f"These footprints are in no library on this computer, so they are copied from parts on the board: {said}."
+
+
 def _few(names: Collection[str]) -> str:
     names = sorted(names, key=reference_key)
     return ", ".join(names[:12]) + (f" and {len(names) - 12} more" if len(names) > 12 else "")
@@ -783,8 +806,11 @@ class DraftStore:
                 schematic = kicad.get_schematic()
                 if match_by_reference(document, schematic):
                     sync.match_mode = _BY_REFERENCE
-                said, asides = _sync_notes(kicad.update_board_from_schematic(sync), document, schematic, sync)
+                answer, copied = _update_board(kicad, document, schematic, sync)
+                said, asides = _sync_notes(answer, document, schematic, sync)
                 notes += said
+                if copied:
+                    asides.append(_copied_from(copied))
                 updated = take_snapshot(document)
                 sentences = _describe_sync(compare(old, updated), old_nets, _pad_nets(updated))
                 if others := changes[1:]:
@@ -968,7 +994,7 @@ class DraftStore:
             with open_document(editor.socket, draft.design.root) as document:
                 if draft.sync:
                     with connect(editor.socket, timeout_ms=60_000) as kicad:
-                        kicad.update_board_from_schematic(draft.sync)
+                        _update_board(kicad, document, kicad.get_schematic(), draft.sync)
                 else:
                     if draft.rules:
                         apply_rules(document, *draft.rules)
@@ -990,6 +1016,7 @@ class DraftStore:
                 draft, "KiCad",
                 f"It is in the open design, not saved yet. Only kicad_undo takes back {_beyond_undo(draft)}; Ctrl+Z in KiCad does not."
                 if draft.rules or draft.setup else
+                "It is in the open design, not saved yet. Edit > Undo in KiCad takes it back, kicad_undo cannot." if draft.sync else
                 f"It is in the open design as {'one step' if steps < 2 else f'{steps} steps'}, not saved yet. "
                 f"{'Ctrl+Z' if steps < 2 else f'{steps} times Ctrl+Z'} in KiCad or kicad_undo takes it back.",
             )

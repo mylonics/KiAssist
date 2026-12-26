@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Sequence, Tuple
@@ -29,7 +30,7 @@ Order = Literal["common", "price"]
 
 #: The most entries JLCPCB gives at once.
 _PAGE = 100
-#: How often a search is repeated with another word left out.  Each takes about two seconds.
+#: How often a search is repeated with another word left out.  Each takes a second or two.
 _REPEATS = 3
 #: Parts of the design, and symbols of the user, that are shown.
 _OWN = 5
@@ -276,20 +277,33 @@ def _in_catalogue(words: List[str], enough: int, progress: Callable[[str], None]
     found: Dict[str, Candidate] = {}
     checked = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-    def ask(question: List[str], basic: bool = False) -> int:
+    def ask(question: List[str], many: bool) -> bool:
+        """Ask for these words and say if there are more parts than JLCPCB gives at once.
+
+        Its basic parts are worth knowing then.  With *many*, they are asked for at the same time.
+        """
         if is_cancelled():
             raise Cancelled("Stopped by the user.")
         search = " ".join(match[1] if (match := _BITS.fullmatch(word)) else word for word in question)
-        progress(f"Asking JLCPCB for {search}{', basic parts' if basic else ''}")
-        rows = jlcpcb_parts(search, _PAGE, specs=True, basic=basic)
+        progress(f"Asking JLCPCB for {search}")
+        pool = ThreadPoolExecutor(2, thread_name_prefix="jlcpcb")
+        try:
+            first = pool.submit(jlcpcb_parts, search, _PAGE, specs=True)
+            basic = pool.submit(jlcpcb_parts, search, _PAGE, specs=True, basic=True) if many else None
+            rows = first.result()
+            full = len(rows) == _PAGE
+            if full:
+                rows = rows + (basic.result() if basic else jlcpcb_parts(search, _PAGE, specs=True, basic=True))
+        finally:  # what is still on its way is not needed
+            pool.shutdown(wait=False, cancel_futures=True)
         for row in rows:
             if row["brand"] != _NO_MAKER and row["lcsc_pn"] not in found:
                 found[row["lcsc_pn"]] = _candidate(row, words, checked)
-        return len(rows)
+        return full
 
+    many = len(words) > 1  # a single word is mostly a part number, and finds few
     for question in _questions(words):
-        if ask(question) == _PAGE:
-            ask(question, basic=True)  # there are more than JLCPCB gave, and these are worth knowing
+        many = ask(question, many)
         if sum(not candidate.not_said for candidate in found.values()) >= enough:
             break
     if not found and not jlcpcb_parts(KNOWN_PART, 1):

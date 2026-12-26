@@ -34,7 +34,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from mcp.server.fastmcp import FastMCP, Image
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from pydantic import ValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +61,7 @@ from .kicad.libraries import check_library
 from .kicad.order_check import check_for_order
 from .kicad.part_check import PartChecks, compare_with_datasheet, subject_of_drawing, subject_of_library, subject_of_part
 from .kicad.part_search import search_parts
+from .kicad.kinds import listed
 from .kicad.pictures import design_picture
 from .kicad.placement import placement_of
 from .kicad.png import data_url
@@ -354,9 +357,17 @@ def schematic_search(path: str, query: str = "", sheet: str = "") -> Dict[str, A
     # A part that is named exactly comes first: R1 before R10.
     found.sort(key=lambda part: part.reference.lower() not in words)
     few = len(found) <= _WHOLE_PARTS
+    said = ""
     if words and not few:
-        short = f"{len(found)} parts match, so their fields are left out. More words, or a sheet, find fewer."
-        note = {"note": " ".join(filter(None, (note.get("note"), short)))}
+        said = f"{len(found)} parts match, so their fields are left out. More words, or a sheet, find fewer."
+    elif words and not found and (nets := [net for net in circuit.nets if all(word in net.lower() for word in words)]):
+        # Supply symbols are no parts, and a model that looks for a net here takes it for missing.
+        said = (
+            f"No part has this, but there are nets with it: {listed(nets, 8)}. schematic_get_nets says what is on them. "
+            "Supply symbols are not listed as parts."
+        )
+    if said:
+        note = {"note": " ".join(filter(None, (note.get("note"), said)))}
     return {**_ok([_part_row(part, whole=bool(words) and few) for part in found]), **note}
 
 
@@ -644,13 +655,21 @@ def footprint_get_details(path: str) -> Dict[str, Any]:
     """Get the full definition of a footprint.
 
     Args:
-        path: Path to a ``.kicad_mod`` file.
+        path: Path to a ``.kicad_mod`` file, or ``library:name`` as a symbol has it.
 
     Returns:
         Its ``pads``, how far they reach, the ``body`` and the ``courtyard`` in mm from the middle, and ``problems``.
     """
+    library, _, name = path.partition(":")
+    if len(library) > 1 and name and not re.search(r"[/\\]", path):
+        folder = LibraryDiscovery().resolve_footprint_library(library)
+        if folder is None:
+            return _err(f"There is no footprint library {library}. library_search with kind footprint finds footprints.")
+        path = str(folder / f"{name}.kicad_mod")
     if err := _validate_path(path, allowed_extensions=frozenset({".kicad_mod"})):
         return _err(err)
+    if not Path(path).is_file():
+        return _err(f"There is no footprint {Path(path).stem} in {Path(path).parent}. library_search with kind footprint finds footprints.")
     try:
         fp = Footprint.load(path)
     except Exception as exc:  # noqa: BLE001
@@ -1630,6 +1649,12 @@ def part_lookup(query: str) -> Dict[str, Any]:
                     "datasheet": jlc["datasheet"], "digikey_pn": "", "mouser_pn": "", "package": jlc["package"],
                 }
             part = {**part, "lcsc_pn": jlc["lcsc_pn"], **availability(jlc)}
+        if part.get("sellers"):  # their addresses are hundreds of letters that lead over Octopart to the shop
+            part = {**part, "sellers": {
+                name: {key: value for key, value in seller.items() if key != "click_url"} for name, seller in part["sellers"].items()
+            }}
+        if part.get("found") and part.get("datasheet") == "":
+            part = {**part, "note": f"No datasheet is named here. datasheet_read looks for one, with the source {part.get('mpn') or q}."}
         return _ok(part)
     except Exception as exc:  # noqa: BLE001
         return _err(f"part_lookup failed: {exc}")
@@ -2047,8 +2072,8 @@ def project_read_memory(project_path: str) -> Dict[str, Any]:
                       directory.
 
     Returns:
-        Dict with ``content`` (the Markdown text) or an error if the file
-        does not exist.
+        Dict with ``content`` (the Markdown text), empty when there are no
+        notes yet.
     """
     if err := _validate_path(project_path):
         return _err(err)
@@ -2058,7 +2083,7 @@ def project_read_memory(project_path: str) -> Dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         return _err(f"Failed to read KIASSIST.md: {exc}")
     if content is None:
-        return _err("KIASSIST.md not found.  Use project_write_memory to create it.")
+        return {**_ok({"path": str(mem.path), "content": ""}), "note": "There are no notes yet. project_write_memory makes the file."}
     return _ok({"path": str(mem.path), "content": content})
 
 
@@ -2411,7 +2436,7 @@ def design_bom(path: str, boards: int = 1, prices: bool = False) -> Dict[str, An
     if err := _validate_path(path, allowed_extensions=_DESIGN):
         return _err(err)
     try:
-        return _ok(read_bom(path, boards, prices=prices, progress=say).to_dict())
+        return _ok(read_bom(path, boards, prices=prices, progress=say).brief())
     except KiCadError as exc:
         return _err(str(exc))
 
@@ -2512,10 +2537,14 @@ def datasheet_read(
     Start with a question: it returns the pages that answer it best. Without
     question and pages it returns the table of contents.
 
+    For a part of the project, start here and not on the web: give its reference. This also
+    finds a PDF that lies beside the project when the part has no datasheet entered, and else asks
+    the maker and LCSC for its part number. ``found`` then says for which part the datasheet is.
+
     Args:
-        source:       A part of the project such as ``U1``, a web address, the path of a PDF, or the id of a
-                      datasheet that was read before.
-        project_path: Absolute path of the project. Needed for a part.
+        source:       A part of the project such as ``U1``, a part number such as ``TPS62902RPJR``, a web address, the
+                      path of a PDF, or the id of a datasheet that was read before.
+        project_path: Absolute path of the project. Needed for a part of it.
         question:     What to look for, for example ``absolute maximum input voltage``.
         pages:        Pages to read in full, for example ``12`` or ``12-14``.
         picture:      Also show the first of these pages as a picture, for a drawing or a graph.
@@ -2626,6 +2655,26 @@ def web_read(address: str, unknown_site: bool = False) -> Dict[str, Any]:
 # ===========================================================================
 
 
+def _wrong_arguments(tool_name: str, args: Dict[str, Any], problem: ValidationError) -> str:
+    """Say what is wrong with the arguments of a call, for the model and the user who reads the step."""
+    takes = mcp._tool_manager.get_tool(tool_name).parameters
+    names, needed = list(takes.get("properties") or {}), takes.get("required") or []
+    missing = [name for name in needed if name not in args]
+    unknown = [name for name in args if name not in names]
+    wrong = [
+        f"{'.'.join(map(str, error['loc']))}: {error['msg'][:1].lower()}{error['msg'][1:]}"
+        for error in problem.errors() if error["loc"] and error["loc"][0] not in missing
+    ]
+    said = [f"{listed(missing)} {'is' if len(missing) == 1 else 'are'} missing"] if missing else []
+    said += [f"there is no argument {listed(unknown)}"] if unknown else []
+    said += list(dict.fromkeys(wrong))[:4]
+    optional = [name for name in names if name not in needed]
+    return (
+        f"{tool_name} did not run: {'; '.join(said) or 'its arguments are wrong'}. "
+        f"It needs {listed(needed, 20) or 'nothing'}{f' and also takes {listed(optional, 20)}' if optional else ''}."
+    )
+
+
 async def in_process_call(tool_name: str, args: Dict[str, Any]) -> Any:
     """Call an MCP tool in-process without going through the stdio transport.
 
@@ -2650,7 +2699,12 @@ async def in_process_call(tool_name: str, args: Dict[str, Any]) -> Any:
             f"MCP tool '{tool_name}' is not registered.  "
             f"Available tools: {sorted(registered)}"
         )
-    raw = await mcp.call_tool(tool_name, args)
+    try:
+        raw = await mcp.call_tool(tool_name, args)
+    except ToolError as exc:
+        if not isinstance(exc.__cause__, ValidationError):
+            raise
+        return _err(_wrong_arguments(tool_name, args, exc.__cause__))
     # FastMCP 1.x returns a (list[ContentBlock], structured_result) tuple.
     # The structured_result dict contains a ``result`` key with the actual
     # return value.  Fall back to parsing the first text content block when

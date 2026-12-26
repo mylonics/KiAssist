@@ -149,12 +149,12 @@ def describe_answers(question: Mapping[str, Any], answers: Optional[Sequence[Any
     """Return the user's answers as the result of ``ask_user``.
 
     *answers* holds one text per question, empty where the user skipped it,
-    or is ``None`` when the user closed the whole card.
+    or is ``None`` when the user pressed "You decide".
     """
     if answers is None:
         return (
-            "The user did not answer. Go on with your defaults if nothing can go wrong, and say which you used. "
-            "Otherwise stop and say what you need."
+            "The user leaves this to you. Take your defaults, or what fits the design best, go on with the task, and say "
+            "what you chose and why. It allows nothing that needs the user's own word, such as an unknown website."
         )
     lines = []
     for number, asked in enumerate(question["questions"]):

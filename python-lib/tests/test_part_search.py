@@ -36,8 +36,14 @@ class Shop:
         monkeypatch.setattr(part_search, "jlcpcb_parts", self)
 
     def __call__(self, keyword, limit=10, *, basic=False, specs=False):
-        self.asked.append(f"{keyword} (basic)" if basic else keyword)
-        return self.answers.get(self.asked[-1], []) if self.up else []
+        asked = f"{keyword} (basic)" if basic else keyword
+        self.asked.append(asked)
+        return self.answers.get(asked, []) if self.up else []
+
+    @property
+    def searches(self):
+        """What it was asked for, without the questions for basic parts that go along."""
+        return [asked for asked in self.asked if not asked.endswith("(basic)")]
 
 
 class Index:
@@ -128,7 +134,7 @@ def test_a_part_with_its_values(monkeypatch):
         category="Analog to Digital Converters (ADC)", url="javascript:alert(1)", datasheet="",
     )]})
     [part] = search_parts("24-bit ADC", quantity=100, limit=1).to_dict()["found"]
-    assert shop.asked == ["24 ADC"]  # as the catalogue writes it
+    assert shop.searches == ["24 ADC"]  # as the catalogue writes it
     assert part["not_said"] == [] and part["unit_price"] == 0.1 and part["lcsc"] == "C28186"
     assert part["specs"]["Features"] == "Multiplexers, Input buffer"
     assert part["url"] == part["datasheet"] == ""  # not a web address
@@ -141,7 +147,7 @@ def test_a_word_that_finds_nothing_is_looked_for_in_the_answers(monkeypatch):
         row("C2", "I2C-ONE", {"Memory Size": "256Kbit", "Interface": "I2C"}, category="EEPROM"),
     ]})
     result = search_parts("EEPROM 256Kbit I2C", limit=1)
-    assert shop.asked == ["EEPROM 256Kbit I2C", "EEPROM 256Kbit"]
+    assert shop.searches == ["EEPROM 256Kbit I2C", "EEPROM 256Kbit"]
     assert numbers(result) == ["C2"] and result.notes == []
 
 
@@ -157,6 +163,10 @@ def test_a_full_answer_is_completed_with_basic_parts(monkeypatch):
     shop = Shop(monkeypatch, {"LDO": many, "LDO (basic)": [row("C5", "BASIC", basic=True), many[0]]})
     assert numbers(search_parts("LDO"))[0] == "C5"
     assert shop.asked == ["LDO", "LDO (basic)"]
+    # Several words find many, so both are asked for at once.
+    shop.answers.update({"LDO 3.3V": many, "LDO 3.3V (basic)": [row("C6", "BASIC", basic=True)]})
+    assert numbers(search_parts("LDO 3.3V"))[0] == "C6"
+    assert sorted(shop.asked[2:]) == ["LDO 3.3V", "LDO 3.3V (basic)"]
 
 
 def test_price(monkeypatch):
@@ -174,7 +184,7 @@ def test_nothing_found_is_not_the_same_as_no_answer(monkeypatch):
     shop = Shop(monkeypatch, {})
     result = search_parts("one two three four five")
     assert not result.found and "nothing that fits" in result.notes[0]
-    assert len(shop.asked) == 5  # all words, three times without one, and if anybody is there
+    assert len(shop.searches) == 5  # all words, three times without one, and if anybody is there
     Shop(monkeypatch, {}, up=False)
     with pytest.raises(KiCadError, match="did not answer"):
         search_parts("LDO")
@@ -199,7 +209,7 @@ def test_it_can_be_stopped(monkeypatch):
 
     with cancel_scope(stop), pytest.raises(Cancelled):
         search_parts("LDO 3.3V 500mA", progress=progress)
-    assert len(shop.asked) == 1
+    assert len(shop.searches) == 1
 
 
 # ------------------------------------------------------- what the user has

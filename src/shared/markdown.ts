@@ -22,34 +22,30 @@ marked.use({
 
 const escapeHtml = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
+/** Blocks and pieces of code, in which a dollar sign is a dollar sign. */
+const CODE = /(```[\s\S]*?(?:```|$)|`[^`\n]+`)/;
+const DISPLAY = /\$\$([\s\S]+?)\$\$/g;
+/** No blank inside the dollar signs and no digit after them: "$5.60 to $7" and "US$5/US$6" are prices. */
+const INLINE = /(?<![\\$\w])\$(?![\s$])([^\n$]*?[^\s$\\])\$(?![\d$])/g;
+
 /**
  * Render LaTeX math expressions using KaTeX.
  * Protects math blocks from the markdown parser by replacing them with
  * placeholders, running marked, then restoring the rendered KaTeX HTML.
  */
-function renderMath(html: string): { text: string; placeholders: string[] } {
+function renderMath(text: string): { text: string; placeholders: string[] } {
   const placeholders: string[] = [];
-  const ph = (i: number) => `\uE000${i}\uE001`; // private characters, which HTML keeps
-
-  html = html.replace(/\$\$([\s\S]+?)\$\$/g, (_match, tex: string) => {
+  const formula = (displayMode: boolean) => (_match: string, tex: string) => {
     try {
-      placeholders.push(katex.renderToString(tex.trim(), { displayMode: true, throwOnError: false }));
+      placeholders.push(katex.renderToString(tex.trim(), { displayMode, throwOnError: false }));
     } catch {
       placeholders.push(`<span class="katex-error">${escapeHtml(tex)}</span>`);
     }
-    return ph(placeholders.length - 1);
-  });
-
-  html = html.replace(/(?<!\$)\$(?!\$)([^\n$]+?)(?<!\$)\$(?!\$)/g, (_match, tex: string) => {
-    try {
-      placeholders.push(katex.renderToString(tex.trim(), { displayMode: false, throwOnError: false }));
-    } catch {
-      placeholders.push(`<span class="katex-error">${escapeHtml(tex)}</span>`);
-    }
-    return ph(placeholders.length - 1);
-  });
-
-  return { text: html, placeholders };
+    return `\uE000${placeholders.length - 1}\uE001`; // private characters, which HTML keeps
+  };
+  const pieces = text.split(CODE).map((piece, at) =>
+    at % 2 ? piece : piece.replace(DISPLAY, formula(true)).replace(INLINE, formula(false)));
+  return { text: pieces.join(''), placeholders };
 }
 
 function restoreMath(html: string, placeholders: string[]): string {

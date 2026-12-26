@@ -169,7 +169,7 @@ def test_the_tools_for_a_board(tmp_path):
     assert rules["data"]["net_classes"][0]["name"] == "Default" and rules["data"]["minimums"]["track_width"] >= 0
     assert outcome("pcb_get_rules", json.dumps(rules), False).startswith("1 net class")
     score = call("pcb_score_placement", path=path)
-    assert score["data"]["connections"] >= 0 and outcome("pcb_score_placement", json.dumps(score), False).startswith("Score ")
+    assert score["data"]["connections"] >= 0 and " mm of connections" in outcome("pcb_score_placement", json.dumps(score), False)
     plan = call("design_bench_plan", path=path)
     assert plan["data"]["steps"] and outcome("design_bench_plan", json.dumps(plan), False).endswith(" steps")
 

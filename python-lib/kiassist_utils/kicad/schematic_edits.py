@@ -791,7 +791,8 @@ class SchematicEditor(Rewiring):
 
     def _place_power(self, sheet: str, net: str, position: Point, turns: int, reference: str = "") -> None:
         """Place the symbol of the supply *net*.  It gets that name where the one in the library stands for another net."""
-        symbol = self._place(sheet, self._power_symbol(net), position, turns, 1, reference or self._next_reference("#PWR"))
+        lib_id = self._power_symbol(net) or "power:VCC"
+        symbol = self._place(sheet, lib_id, position, turns, 1, reference or self._next_reference("#PWR"))
         if symbol.value != net:
             set_text(symbol, "value_field", net)
             self._update(sheet, [symbol])
@@ -1604,11 +1605,19 @@ _ONE_AND_MANY = (("net", "nets"), ("reference", "references"), ("pin", "pins"), 
 
 
 def _one_or_many(arguments: Dict[str, Any], allowed: Tuple[str, ...]) -> None:
-    """Take ``net`` for ``nets`` and the other way round, where an action knows only one of the two."""
+    """Take ``net`` for ``nets`` and the other way round, where an action knows only one of the two.
+
+    Small models also give a list to ``reference`` where ``references`` is meant.
+    """
     for one, many in _ONE_AND_MANY:
-        if one in arguments and one not in allowed and many in allowed and many not in arguments:
+        several = isinstance(arguments.get(one), list)
+        if one in arguments and (several or one not in allowed) and many in allowed and many not in arguments:
             value = arguments.pop(one)
-            arguments[many] = value if isinstance(value, list) else [value]
+            arguments[many] = value if several else [value]
+        elif several and one in allowed:
+            if len(arguments[one]) != 1:
+                raise EditError(f"{one} takes one, not a list. Make a change for each.")
+            arguments[one] = arguments[one][0]
         elif many in arguments and many not in allowed and one in allowed and one not in arguments:
             value = arguments[many]
             if isinstance(value, str) or isinstance(value, list) and len(value) == 1:

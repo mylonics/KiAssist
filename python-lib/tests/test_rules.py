@@ -294,6 +294,11 @@ def test_an_led_at_a_chip_that_can_never_light():
     assert reviewed(parts).findings == []
 
 
+def test_an_led_with_a_pin_that_is_connected_to_nothing():
+    report = check_circuit(circuit(led("", "GND"), chip("U1", "PB1:bidirectional=/LED"), C1))
+    assert not [said for said in report.not_checked if "failed" in said], report.not_checked
+
+
 def test_an_led_current_that_depends_on_the_colour():
     def about(colour):
         return texts([led("Net-(D1-A)", "GND", value=colour), r("R1", "+3V3", "Net-(D1-A)", "10R")])

@@ -673,7 +673,8 @@ def _far_side(circuit: Circuit, net: str, led: Part) -> Tuple[str, float, Option
     seen = {net}
     while not is_rail(circuit, net) and not is_reference(circuit, net):
         links = [link for link in resistors_on(circuit, net) if link.net not in seen]
-        others = [pin for pin in circuit.nets[net] if not circuit.part_of(pin).dnp and pin.part != led.reference
+        # A pin that is not connected is on no net.
+        others = [pin for pin in circuit.nets.get(net, ()) if not circuit.part_of(pin).dnp and pin.part != led.reference
                   and kind_of(circuit.part_of(pin)) not in ("capacitor", "testpoint")
                   and (last is None or pin.part != last.part.reference)]
         if len(links) != 1 or len(others) != 1 or links[0].ohms is None:

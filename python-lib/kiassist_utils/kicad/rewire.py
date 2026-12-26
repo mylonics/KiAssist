@@ -18,6 +18,7 @@ from .circuit import reference_key
 from .geometry import (
     GRID, MM, Box, Pin, Point, definition_pins, drawing_box, item_box, mm, snap, symbol_box, symbol_pins, turned,
 )
+from .kinds import listed
 from .symbol_items import (
     SHAPES, EditError, PinKey, PinNets, pick_pin, power_types, quarter_turns, set_fields, set_mirror, set_text, shift,
     turned_box,
@@ -959,8 +960,11 @@ class Rewiring:
             if labels or boxes:
                 view.update_items([*labels, *boxes])
             for symbol in powers:
-                if supply and supply != f"{symbol.definition.id.library}:{symbol.definition.id.name}":
-                    transform, spot, reference = symbol.transform, _xy(symbol.position), symbol.reference
+                old_kind = self._naming_pins(symbol)
+                if old_kind or supply and supply != f"{symbol.definition.id.library}:{symbol.definition.id.name}":
+                    # The name of an old one is part of its drawing, so it needs another symbol.
+                    transform, reference = symbol.transform, symbol.reference
+                    spot = symbol_pins(symbol)[0].position if old_kind else _xy(symbol.position)
                     view.remove_items(symbol)
                     self._place_power(sheet, to, spot, max(transform.orientation - 1, 0), reference)
                 else:
@@ -968,7 +972,11 @@ class Rewiring:
                     self._update(sheet, [symbol])
             count += len(labels) + len(powers) + len(boxes)
         if not count:
-            raise EditError(f"{name} gets its name from something other than a label. The user can change it in KiCad.")
+            named = sorted({
+                symbol.reference for symbol in self.symbols for pin in symbol.definition.pins if pin.name == old and not symbol.reference.startswith("#")
+            }, key=reference_key)
+            why = f"from a pin of {listed(named, 4)}, which is in the symbol itself" if named else "from something other than a label"
+            raise EditError(f"{name} gets its name {why}. The user can change it in KiCad.")
         after = self._nets().pins
         if left := [
             pin for pin, now in before.pins.items()
@@ -998,8 +1006,23 @@ class Rewiring:
 
     def _power_name(self, symbol: Any) -> str:
         """Return the net a power symbol stands for, ``""`` for other parts and flags."""
-        is_power = symbol.definition.type in power_types() and symbol.definition.id.name != "PWR_FLAG"
-        return symbol.value if is_power else ""
+        if symbol.definition.id.name == "PWR_FLAG":
+            return ""
+        if symbol.definition.type in power_types():
+            return symbol.value
+        return pins[0].name if (pins := self._naming_pins(symbol)) else ""
+
+    @staticmethod
+    def _naming_pins(symbol: Any) -> List[Any]:
+        """Return the pin that names a net in a symbol from before KiCad 6, which knew no power symbols.
+
+        Its name counts, whatever the value of the symbol says.
+        """
+        from kipy.proto.common.types import base_types_pb2 as types
+
+        pins = list(symbol.definition.pins) if symbol.reference.startswith("#") else []
+        is_supply = len(pins) == 1 and pins[0].electrical_type == types.ElectricalPinType.EPT_POWER_INPUT
+        return pins if is_supply and symbol.definition.type not in power_types() else []
 
 
 # ----------------------------------------------------------------- helpers

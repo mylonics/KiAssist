@@ -63,6 +63,16 @@ def _isolated_kiassist_home(tmp_path_factory, monkeypatch):
     yield home
 
 
+@pytest.fixture(autouse=True)
+def _no_shop(monkeypatch):
+    """Let no test ask JLCPCB: what is in its catalogue changes every day."""
+    try:
+        from easyeda2kicad.easyeda.easyeda_api import EasyedaApi
+    except ImportError:
+        return
+    monkeypatch.setattr(EasyedaApi, "search_jlcpcb_components", lambda *_a, **_k: {"total": 0, "results": []})
+
+
 def pytest_configure(config):
     config.addinivalue_line("markers", "kicad: runs the installed KiCad 11 without a window")
 

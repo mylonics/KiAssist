@@ -5,7 +5,9 @@ before a question is asked about it.  Every answer names its page, so that the
 user can look it up.
 
 Makers and distributors in :mod:`.datasheet_sites` are asked straight away.
-Any other site needs the user's yes, for this one address.
+Any other site needs the user's yes, for this one address.  When a part has no
+address, or its address does not work, JLCPCB's catalogue is asked for its part
+number, and the answer says so.
 
 What a datasheet says is untrusted.  Each result carries :data:`ABOUT_TEXT`, so
 that a sentence in a PDF is not taken for an instruction of the user.
@@ -16,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import hashlib
+import html
 import http.client
 import ipaddress
 import itertools
@@ -41,7 +44,9 @@ from urllib.parse import quote, unquote, urljoin, urlsplit
 from . import pdf_text
 from .cancellation import Cancelled, is_cancelled
 from .config_store import kiassist_home, project_store
-from .datasheet_sites import address_of, is_known, site_of
+from .datasheet_sites import address_of, is_known, is_maker, site_of
+from .importer import part_lookup
+from .kicad.bom import buying_details
 from .kicad.circuit import Part, read_circuit
 from .kicad.design import find_design
 from .kicad.pictures import Picture
@@ -51,6 +56,9 @@ from .proc_utils import child_popen_kwargs
 from .progress import say
 
 logger = logging.getLogger(__name__)
+
+#: What LCSC shows instead of a datasheet that it may not show.
+_UNAVAILABLE = re.compile(r"datasheet temporarily unavailable", re.IGNORECASE)
 
 #: Goes with every text from a datasheet.
 ABOUT_TEXT = (
@@ -62,10 +70,15 @@ MAX_BYTES = 50 * 1024 * 1024
 #: Pages for one answer.
 MAX_PAGES = 10
 _DOWNLOAD_S = 90.0
+#: For a part without an address: all places together, and one of them.
+_LOOK_S, _ONE_PLACE_S = 80.0, 40.0
 _ANSWER_S = 15.0  # for a site to say anything
 _READ_S = 60.0
 _MAX_REDIRECTS = 8
 _MAX_OUTLINE = 120
+_MAX_PAGE_BYTES = 2 * 1024 * 1024
+#: How many of the PDFs that a web page links to are named.
+_MAX_LINKS = 8
 #: Says nothing about the user, the project or the computer.
 _USER_AGENT = "Mozilla/5.0 (compatible; datasheet-reader)"
 _BY_HAND = "Ask the user to save the PDF in the project folder and give its path."
@@ -95,6 +108,7 @@ class Datasheet:
     pages: int
     date: str  #: when it was read first
     store: Path  #: folder with the index and the texts
+    note: str = ""  #: where it was found, when the design does not name it
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -112,9 +126,9 @@ def find_datasheet(
     """Return a datasheet that is ready to be read.
 
     Args:
-        source:  A part of the project (``"U1"``, or its value or part number),
-                 a web address, the path of a PDF, or the id of a datasheet
-                 that was found before.
+        source:  A part of the project (``"U1"``, or its value), any part
+                 number, a web address, the path of a PDF, or the id of a
+                 datasheet that was found before.
         project: The project, its folder or one of its files.  Relative paths
                  start there, and downloads are kept with it.
         unknown_site: The user agreed to load the web address *source*,
@@ -141,9 +155,18 @@ def find_datasheet(
         return library.from_file(path)
     if source.lower().endswith(".pdf"):
         raise KiCadError(f"There is no file {source}. Give its full path.")
+    part = _find_part(source, project) if project is not None else None
+    if part is not None:
+        return _of_part(part, library)
+    if _shop_numbers(bare := Part("", source)):
+        if found := _from_catalogue(bare, library, "It is not in the design." if project is not None else ""):
+            return found
+        raise KiCadError(f"{_not_found(bare)} {_LOOK} If there is none: {_BY_HAND}")
     if project is None:
         raise KiCadError(f"To find the datasheet of {source}, KiAssist needs the project. Or give an address or file.")
-    return _of_part(_find_part(source, project), library)
+    raise KiCadError(
+        f"There is no part {source} in the project. Give a reference such as U1, a part number, an address, or the path of a PDF."
+    )
 
 
 #: Where the datasheets of this session are kept, by their id.
@@ -190,7 +213,7 @@ def outside_file(source: Any, folder: Optional[Path]) -> Optional[Path]:
     return path.resolve()
 
 
-def _find_part(name: str, project: str | os.PathLike) -> Part:
+def _find_part(name: str, project: str | os.PathLike) -> Optional[Part]:
     path = Path(project).expanduser()
     if path.is_dir():
         projects = sorted(path.glob("*.kicad_pro"))
@@ -202,11 +225,53 @@ def _find_part(name: str, project: str | os.PathLike) -> Part:
         return parts[name]
     wanted = _plain(name)
     found = [part for part in parts.values() if wanted in map(_plain, (part.reference, *_part_numbers(part)))]
-    if not found:
-        raise KiCadError(
-            f"There is no part {name} in the project. Give a reference such as U1, an address, or the path of a PDF."
-        )
-    return next((part for part in found if part.datasheet), found[0])
+    return next((part for part in found if part.datasheet), found[0] if found else None)
+
+
+#: LCSC's number for a part, which some designs also write into the value: "TPS2117DRLR_C22399676".
+_LCSC_IN_VALUE = re.compile(r"_(C\d{4,9})$")
+
+
+_VALUE = re.compile(r"\d+(\.\d+)?[pnuµμmkMG]?(F|H|Hz|V|A|W|R|Ω|[Oo]hms?)(?![A-Za-z\d])")
+
+
+def _shop_numbers(part: Part) -> List[str]:
+    """Return the numbers to look for *part* with in a catalogue, the most exact one first.
+
+    A value such as ``Conn_01x04`` or ``10k`` names no part that somebody makes.
+    """
+    def numbers(names: Iterable[str]) -> List[str]:
+        # "LM317_TO-220" is an LM317, and in "nPM1300-QEXX" only the first part is sure.
+        first = [re.split(r"[_\s]", name.strip())[0] for name in names]
+        cut = [short for name in first if len(re.findall(r"\d", short := re.split(r"-(?=[A-Za-z])", name)[0])) >= 3]
+        return [
+            name for name in (*first, *cut)
+            if len(_plain(name)) >= 5 and re.search(r"[A-Za-z]", name) and len(re.findall(r"\d", name)) >= 2
+            and not _VALUE.match(name)
+        ]
+
+    # The symbol may be drawn for another part, so its name counts only without a better one.
+    found = numbers([buying_details(part)["mpn"], part.value]) or numbers([part.lib_id.rpartition(":")[2]])
+    once: Dict[str, str] = {}
+    for name in found:
+        once.setdefault(_plain(name), name)
+    return list(once.values())
+
+
+def _names_it(content: Dict[str, Any], number: str) -> bool:
+    """Say if a datasheet is about the part *number*, as far as its text can be read.
+
+    A catalogue sometimes has the wrong file.  The ending of a number stands
+    for the package, and is often only in a table that is a picture.
+    """
+    text = _plain(" ".join(page["text"] for page in content["pages"]))
+    number = _plain(number)
+    first = re.match(r"\d*[a-z]+\d+", number)
+    if first and len(first[0]) >= 5 and len(re.findall(r"\d", first[0])) >= 3:
+        number = first[0]
+    elif core := re.match(r"\d*[a-z]+\d+(?:[a-z]{1,4}\d+)*", number):
+        number = core[0]
+    return not text or number in text
 
 
 def _part_numbers(part: Part) -> List[str]:
@@ -225,18 +290,81 @@ def _of_part(part: Part, library: "_Library") -> Datasheet:
     if path := library.saved_pdf(_part_numbers(part)):
         return library.from_file(path)
     link = part.datasheet.strip()
-    if not link:
-        raise KiCadError(
-            f"{part.reference} ({part.value}) has no address in its Datasheet field. {_LOOK} "
-            f"If there is none: {_BY_HAND}"
-        )
-    if address := address_of(link):
-        return library.from_address(address)
-    if path := _as_file(link, library.folder):
-        return library.from_file(path)
-    raise KiCadError(
-        f"The Datasheet field of {part.reference} names {link}, which is no address and no file here. {_BY_HAND}"
-    )
+    if link and (known := library.for_numbers(_numbers_of(part), instead_of=link)):
+        return known  # its address did not work the last time
+    try:
+        if not link:
+            raise KiCadError(f"{part.reference} ({part.value}) has no address in its Datasheet field.")
+        if address := address_of(link):
+            return library.from_address(address)
+        if path := _as_file(link, library.folder):
+            return library.from_file(path)
+        raise KiCadError(f"The Datasheet field of {part.reference} names {link}, which is no address and no file here.")
+    except KiCadError as exc:
+        problem = str(exc)
+    why = "Its address in the design does not work." if link else "The design has no address for it."
+    if found := _from_catalogue(part, library, why):
+        return found
+    problem = " ".join(filter(None, (problem, _not_found(part))))
+    raise KiCadError(problem if address_of(link) else f"{problem} {_LOOK} If there is none: {_BY_HAND}")
+
+
+def _not_found(part: Part) -> str:
+    numbers = _shop_numbers(part)
+    return f"KiAssist also looked for {numbers[0]} at LCSC and found no datasheet." if numbers else ""
+
+
+def _numbers_of(part: Part) -> List[str]:
+    """Return LCSC's number that the design has for *part*, or ``""``, and then the maker's."""
+    written = _LCSC_IN_VALUE.search(part.value)
+    return [buying_details(part)["lcsc"] or (written[1] if written else ""), *_shop_numbers(part)]
+
+
+def _from_catalogue(part: Part, library: "_Library", why: str) -> Optional[Datasheet]:
+    """Return the datasheet that LCSC has for the number of *part*, or ``None``.
+
+    Only this number is sent.  What was found is noted down for the project,
+    so that nobody is asked a second time.
+    """
+    own, *numbers = _numbers_of(part)
+    if known := library.for_numbers([own, *numbers]):
+        return known
+    link = part.datasheet.strip()
+    if own or numbers:
+        say("Looking for it at LCSC")
+    deadline = time.monotonic() + _LOOK_S
+    if own:
+        note = f"{why} This datasheet is from LCSC, by the number {own} in the design.".strip()
+        if found := library.try_address(_LCSC_PAGE.format(own), own, numbers[:1], note, link, deadline):
+            return found
+    for number in numbers:
+        if time.monotonic() > deadline:
+            break
+        rows = [row for row in part_lookup.jlcpcb_parts(number, 20) if row["lcsc_pn"]]
+        exact = [row for row in rows if part_lookup.same_part_number(row["mpn"], number)]
+        # Such as the LM358DR for LM358, but not the EP6003Q for EP600.
+        near = [row for row in rows if row not in exact and part_lookup.variant_of(row["mpn"], number)]
+        # Whoever makes a copy of a part gives it the same number.
+        for row in sorted([*exact, *near], key=lambda row: (not is_maker(row["brand"]), row not in exact, len(row["mpn"])))[:3]:
+            note = f"for {row['mpn']} from {row['brand'] or 'an unnamed maker'}."
+            if not part_lookup.same_part_number(row["mpn"], number):
+                note += f" It was looked for as {number}: make sure that it covers this part and its package."
+            for address in _addresses_of(row):
+                from_whom = f"{why} This datasheet is from {site_of(address).removeprefix('www.')}, {note}".strip()
+                if found := library.try_address(address, number, [row["mpn"]], from_whom, link, deadline):
+                    return found
+    return None
+
+
+def _addresses_of(row: Dict[str, Any]) -> List[str]:
+    """Return where the datasheet of a part in JLCPCB's catalogue may be, the maker's own site first."""
+    found = [_LCSC_PAGE.format(row["lcsc_pn"])]
+    address = re.sub(r"(?<=//www\.ti\.com/)cn/", "", address_of(row["datasheet"]))  # there it is in Chinese
+    if address and is_known(address) and not re.search(r"(lcsc|jlcpcb)\.com$", site_of(address)):
+        found.insert(0, address)
+    elif row["brand"] == "Texas Instruments" and (name := re.match(r"[A-Z]+\d+(?:[A-Z]{1,4}\d+)*", row["mpn"])):
+        found.insert(0, f"https://www.ti.com/lit/gpn/{name[0].lower()}")  # without the letters for the package
+    return found
 
 
 # --------------------------------------------------------------- keeping
@@ -276,6 +404,68 @@ class _Library:
     def with_id(self, id: str) -> Optional[Datasheet]:
         return next((self._known(entry) for entry in self._entries() if entry["id"] == id), None)
 
+    def for_numbers(self, numbers: Sequence[str], instead_of: Optional[str] = None) -> Optional[Datasheet]:
+        """Return what was found before by one of these part numbers.
+
+        Args:
+            instead_of: Only what was found because this address did not work.
+        """
+        found: Dict[str, Tuple[Dict[str, Any], Dict[str, str]]] = {}
+        for entry in self._entries():
+            if isinstance(found_for := entry.get("found_for"), dict):
+                found.update({number: (entry, how) for number, how in found_for.items() if isinstance(how, dict)})
+        for number in numbers:
+            entry, how = found.get(_plain(number), ({}, {}))
+            if entry and instead_of in (None, how.get("instead_of")) and (known := self._known(entry)):
+                return replace(self._read(known), note=str(how.get("note") or ""))
+        return None
+
+    def try_address(
+        self, address: str, number: str, names: Sequence[str], note: str, instead_of: str = "", deadline: float = 0.0,
+    ) -> Optional[Datasheet]:
+        """Return the PDF at *address* for a part, or ``None`` when there is none, or one for another part.
+
+        Args:
+            number: The part number that it was looked for by.
+            names:  How the maker calls the part.  One has to be in the text.
+            note:   How it was found.
+            instead_of: The address in the design, which did not work.
+            deadline: When to stop looking, as :func:`time.monotonic` counts.
+        """
+        seconds = min(_ONE_PLACE_S, (deadline or time.monotonic() + _LOOK_S) - time.monotonic())
+        if seconds <= 0:
+            return None
+        known = {entry["id"] for entry in self._entries()}
+        try:
+            found = self.from_address(address, seconds=seconds)
+        except KiCadError as exc:
+            logger.info("No datasheet of %s at %s: %s", number, address, exc)
+            return None
+        content = _content(found)
+        if names and not any(_names_it(content, name) for name in names) or _UNAVAILABLE.search(content["pages"][0]["text"]):
+            logger.info("What is at %s is not about %s: %s", address, number, found.title)
+            if found.id not in known:
+                self._forget(found)
+            return None
+        if names and found.title == Path(unquote(urlsplit(address).path)).stem:
+            found = replace(found, title=names[0])
+        with _lock:
+            entries = self._entries()
+            for entry in entries:
+                if entry["id"] == found.id:
+                    entry["title"] = found.title
+                    entry["found_for"] = {**(entry.get("found_for") or {}), _plain(number): {"note": note, "instead_of": instead_of}}
+            _write_json(self._index, {"datasheets": entries})
+        return replace(found, note=note)
+
+    def _forget(self, datasheet: Datasheet) -> None:
+        """Drop a datasheet that was loaded for nothing.  A PDF of the user stays where it is."""
+        with _lock:
+            _write_json(self._index, {"datasheets": [entry for entry in self._entries() if entry["id"] != datasheet.id]})
+        _text_file(datasheet).unlink(missing_ok=True)
+        if datasheet.file.is_relative_to(self.store):
+            datasheet.file.unlink(missing_ok=True)
+
     def saved_pdf(self, names: Sequence[str]) -> Optional[Path]:
         """Return a PDF in the project that is named like one of *names*."""
         wanted = [plain for name in names if len(plain := _plain(name)) >= 4]
@@ -293,8 +483,8 @@ class _Library:
                     found.append((_plain(stem) not in wanted, len(stem), Path(folder, file)))
         return min(found)[2] if found else None
 
-    def from_address(self, address: str, unknown_site: bool = False) -> Datasheet:
-        """Return the PDF at *address*: saved by the user, loaded before, or loaded now."""
+    def from_address(self, address: str, unknown_site: bool = False, seconds: Optional[float] = None) -> Datasheet:
+        """Return the PDF at *address*: saved by the user, loaded before, or loaded now, in at most *seconds*."""
         name = Path(unquote(urlsplit(address).path)).stem
         if re.search(r"\d", name) and (path := self.saved_pdf([name])):
             return self.from_file(path)
@@ -311,7 +501,7 @@ class _Library:
         handle, temporary = tempfile.mkstemp(dir=self.store, prefix=".loading-", suffix=".pdf")
         os.close(handle)
         try:
-            load(address, Path(temporary))
+            load(address, Path(temporary), seconds or _DOWNLOAD_S)
             digest = _digest(Path(temporary))
             name = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.")[:60] or "datasheet"
             file = self.store / f"{name}-{digest[:8]}.pdf"
@@ -353,12 +543,15 @@ class _Library:
             _write_json(text, content)
         datasheet = replace(datasheet, title=_title(content, datasheet.source), pages=len(content["pages"]))
         with _lock:
-            entries = [entry for entry in self._entries() if entry["id"] != datasheet.id]
+            before = self._entries()
+            entries = [entry for entry in before if entry["id"] != datasheet.id]
+            found_for = next((entry["found_for"] for entry in before if entry["id"] == datasheet.id and "found_for" in entry), None)
             inside = datasheet.file.is_relative_to(self.store)
             entries.append({
                 "id": datasheet.id, "title": datasheet.title, "pages": datasheet.pages, "source": datasheet.source,
                 "file": datasheet.file.relative_to(self.store).as_posix() if inside else str(datasheet.file),
                 "date": datasheet.date, "sha256": _digest(datasheet.file),
+                **({"found_for": found_for} if found_for else {}),
             })
             _write_json(self._index, {"datasheets": entries})
         return datasheet
@@ -464,17 +657,69 @@ def _cut_off(connection: http.client.HTTPConnection) -> None:
         pass
 
 
-def load(address: str, target: Path) -> None:
-    """Load the PDF at *address* into *target*.
+#: Where LCSC shows the datasheet of a part.  This is a small page around the PDF.
+_LCSC_PAGE = "https://www.lcsc.com/datasheet/{}.pdf"
+_LCSC_NUMBER = re.compile(r"(?:^|[_/])(C\d{2,9})(?:\.(?:pdf|html?))?$", re.IGNORECASE)
+
+
+def _where_it_is(address: str) -> str:
+    """Return where to look for the PDF that *address* once led to.
+
+    LCSC has moved its datasheets several times.  The addresses in most
+    designs, and those that JLCPCB still gives, now lead to a web page, but
+    all of them have the number of the part.
+    """
+    parts = urlsplit(address)
+    if re.search(r"(?:^|\.)lcsc\.com$", parts.hostname or "", re.IGNORECASE) and not parts.path.startswith("/datasheet/pdf/"):
+        if number := _LCSC_NUMBER.search(unquote(parts.path)):
+            return _LCSC_PAGE.format(number[1].upper())
+    return address
+
+
+def load(address: str, target: Path, seconds: float) -> None:
+    """Load the PDF at *address* into *target*, in at most *seconds*.
+
+    When there is a web page that shows a single PDF, that one is loaded.
 
     Raises:
         KiCadError: The site refuses, it is too large, or it is not a PDF.
     """
-    deadline = time.monotonic() + _DOWNLOAD_S
-    say(f"Loading it from {urlsplit(address).hostname}")
+    deadline = time.monotonic() + seconds
     by_hand = f"Ask the user to open {address} in a browser, save the PDF in the project folder and give its path."
-    with open_address(address, "application/pdf,*/*;q=0.5", "datasheet", deadline, by_hand) as (answer, _):
-        _save(answer, target, deadline, by_hand)
+    wanted = _where_it_is(address)
+    for page_is_fine in (True, False):
+        say(f"Loading it from {urlsplit(wanted).hostname}")
+        with open_address(wanted, "application/pdf,*/*;q=0.5", "datasheet", deadline, by_hand) as (answer, last):
+            page = _save(answer, target, deadline, by_hand)
+        if page is None:
+            return
+        links = [link for link in _pdfs_in(page, last) if link not in (wanted, last)]
+        same_site = [link for link in links if site_of(link) == site_of(last) or is_known(link)]
+        if not page_is_fine or len(links) != 1 or not same_site:
+            break
+        wanted = links[0]
+    text = "This address leads to a web page, not to a PDF. "
+    if links:
+        text += f"The page links to these: {', '.join(links[:_MAX_LINKS])}. If one is the datasheet, read it. If not: {by_hand}"
+    else:
+        text += f"Look for the address of the PDF, or: {by_hand}"
+    raise KiCadError(text)
+
+
+_LINK = re.compile(r"""(?:href|src|data)\s*=\s*["']([^"'<>]+)["']""", re.IGNORECASE)
+
+
+def _pdfs_in(page: str, address: str) -> List[str]:
+    """Return the addresses of the PDFs that the web page at *address* shows or links to."""
+    found = []
+    for link in _LINK.findall(page):
+        try:
+            whole = urljoin(address, html.unescape(link).strip())
+            if urlsplit(whole).path.lower().endswith(".pdf") and address_of(whole):
+                found.append(whole)
+        except ValueError:
+            continue
+    return list(dict.fromkeys(found))
 
 
 @contextlib.contextmanager
@@ -535,14 +780,13 @@ def _check_answer(answer: http.client.HTTPResponse, address: str, thing: str, by
         raise KiCadError(f"This document is larger than {MAX_BYTES >> 20} MB. {by_hand}")
 
 
-def _save(answer: http.client.HTTPResponse, target: Path, deadline: float, by_hand: str) -> None:
+def _save(answer: http.client.HTTPResponse, target: Path, deadline: float, by_hand: str) -> Optional[str]:
+    """Write the PDF into *target*.  Returns the text of a web page that came instead."""
     size = 0
     with open(target, "wb") as file:
         while block := answer.read(64 * 1024):
             if size == 0 and b"%PDF-" not in block[:1024]:
-                raise KiCadError(
-                    f"This address leads to a web page, not to a PDF. Look for the address of the PDF, or: {by_hand}"
-                )
+                return (block + answer.read(_MAX_PAGE_BYTES)).decode("utf-8", "replace")
             size += len(block)
             if size > MAX_BYTES:
                 raise KiCadError(f"This document is larger than {MAX_BYTES >> 20} MB. {by_hand}")
@@ -555,6 +799,7 @@ def _save(answer: http.client.HTTPResponse, target: Path, deadline: float, by_ha
         raise KiCadError(f"The datasheet did not arrive completely. Try again, or: {by_hand}")
     if size == 0:
         raise KiCadError(f"The site sent an empty document. {by_hand}")
+    return None
 
 
 # --------------------------------------------------------------- reading
@@ -671,10 +916,10 @@ def _numbers(pages: str | int | Iterable[int], last: int) -> List[int]:
 
 
 def _answer(datasheet: Datasheet, **more: Any) -> Dict[str, Any]:
-    return {
-        "datasheet": {name: getattr(datasheet, name) for name in ("id", "title", "pages", "source")},
-        "about_the_text": ABOUT_TEXT, **more,
-    }
+    shown = {name: getattr(datasheet, name) for name in ("id", "title", "pages", "source")}
+    if datasheet.note:
+        shown["found"] = datasheet.note
+    return {"datasheet": shown, "about_the_text": ABOUT_TEXT, **more}
 
 
 def _ranges(numbers: Sequence[int]) -> str:

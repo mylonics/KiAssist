@@ -11,8 +11,10 @@ import socket
 import struct
 import threading
 import time
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Dict, List, Sequence, Tuple
 
 import pytest
@@ -21,7 +23,8 @@ from kiassist_utils import datasheets
 from kiassist_utils.datasheets import (
     ABOUT_TEXT, _is_public, find_datasheet, outline, page_picture, read_pages, search,
 )
-from kiassist_utils.datasheet_sites import address_of, is_known
+from kiassist_utils.datasheet_sites import address_of, is_known, is_maker
+from kiassist_utils.importer.part_lookup import variant_of
 from kiassist_utils.kicad.circuit import Circuit, Part
 from kiassist_utils.kicad.session import KiCadError
 
@@ -400,6 +403,37 @@ class TestLoading:
         assert find_datasheet(address, tmp_path, unknown_site=True).pages == 4
         assert find_datasheet("U1", tmp_path).pages == 4 and len(_Site.asked) == 1
 
+    @pytest.mark.parametrize("address, there", [
+        ("https://lcsc.com/product-detail/Timer_Texas-Instruments-TPL5010DDCR_C473912.html", "C473912"),
+        ("https://www.lcsc.com/datasheet/lcsc_datasheet_2405141143_UMW-SN74LVC1G14DBVR_C434069.pdf", "C434069"),
+        ("https://datasheet.lcsc.com/lcsc/1811081616_onsemi-FQA46N15_C898221.pdf", "C898221"),
+        ("https://www.lcsc.com/datasheet/c25804.pdf", "C25804"),
+    ])
+    def test_where_lcsc_has_it_now(self, address, there):
+        assert datasheets._where_it_is(address) == f"https://www.lcsc.com/datasheet/{there}.pdf"
+
+    @pytest.mark.parametrize("address", [
+        "https://datasheet.lcsc.com/datasheet/pdf/3d52206cf4131a45e53164542f3a699e.pdf?productCode=C401039",
+        "https://www.ti.com/lit/ds/symlink/x_C1234.pdf", "https://www.lcsc.com/search?q=lm358", "https://notlcsc.com/a_C1234.pdf",
+    ])
+    def test_other_addresses_stay(self, address):
+        assert datasheets._where_it_is(address) == address
+
+    def test_page_that_shows_one_pdf(self, site, tmp_path):
+        page = f'<a href="/about.html">x</a><iframe src="{site}/part.pdf?code=C1&amp;a=b"></iframe><a href="/part.html">y</a>'
+        _Site.answers["/part.html"] = (200, {"Content-Type": "text/html"}, page.encode())
+        _Site.answers["/part.pdf?code=C1&a=b"] = _Site.answers["/part.pdf"]
+        assert find_datasheet(f"{site}/part.html", tmp_path).pages == 4
+
+    def test_page_with_several_names_them(self, site, tmp_path):
+        page = '<a href="/one.pdf">Datasheet</a><a href="docs/two.pdf">Guide</a>'
+        _Site.answers["/part"] = (200, {}, page.encode())
+        with pytest.raises(KiCadError, match=f"web page.*links to these: {site}/one.pdf, {site}/docs/two.pdf"):
+            find_datasheet(f"{site}/part", tmp_path)
+        _Site.answers["/part"] = (200, {}, b'<a href="https://unknown.example/one.pdf">Datasheet</a>')
+        with pytest.raises(KiCadError, match="links to these: https://unknown.example/one.pdf"):
+            find_datasheet(f"{site}/part", tmp_path)
+
     @pytest.mark.parametrize("address, known", [
         ("https://www.ti.com/lit/ds/symlink/tps5430.pdf", True), ("http://TI.com./a.pdf", True),
         ("https://datasheet.lcsc.com/a.pdf", True), ("https://toshiba.semicon-storage.com/a.pdf", True),
@@ -413,6 +447,7 @@ class TestLoading:
 
     @pytest.mark.parametrize("source, address", [
         (' <https://a.example/x.pdf> ', "https://a.example/x.pdf"), ("U1", ""), ("/tmp/x.pdf", ""), ("http://[x", ""), (None, ""),
+        ("www.st.com/resource/l78.pdf", "https://www.st.com/resource/l78.pdf"), ("www.kicad_sch", ""), ("www is.a net", ""),
     ])
     def test_address(self, source, address):
         assert address_of(source) == address
@@ -476,6 +511,130 @@ class TestLoading:
         monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_k: answers)
         with pytest.raises(KiCadError, match="only loads what is on the internet"):
             find_datasheet("https://sneaky.example/a.pdf", unknown_site=True)
+
+
+def _row(number: str, mpn: str, brand: str = "Texas Instruments", **more) -> Dict[str, object]:
+    return {"lcsc_pn": number, "mpn": mpn, "brand": brand, "datasheet": "", "stock": 1, **more}
+
+
+class TestFromTheCatalogue:
+    """A part without an address, or with one that does not work."""
+
+    @pytest.fixture
+    def shop(self, monkeypatch, tmp_path):
+        """Stands in for LCSC: ``pages`` are the PDFs by number, ``rows`` what the catalogue lists."""
+        shop = SimpleNamespace(pages={}, rows=[], asked=[], loaded=[])
+
+        def rows(number, limit=10, **_more):
+            shop.asked.append(number)
+            return shop.rows
+
+        def load(address, target, _seconds):
+            shop.loaded.append(address)
+            if address not in shop.pages:
+                raise KiCadError(f"nothing at {address}")
+            write_pdf(target, [[(72, 700, 12, line) for line in shop.pages[address]]])
+
+        monkeypatch.setattr(datasheets.part_lookup, "jlcpcb_parts", rows)
+        monkeypatch.setattr(datasheets, "load", load)
+        return shop
+
+    @staticmethod
+    def ask(part: Part, folder: Path) -> datasheets.Datasheet:
+        return datasheets._of_part(part, datasheets._Library(folder))
+
+    LCSC = "https://www.lcsc.com/datasheet/{}.pdf"
+
+    def test_by_the_number_in_the_design(self, shop, tmp_path):
+        shop.pages[self.LCSC.format("C473912")] = ["TPL5010 Nano-Power Timer"]
+        for part in (Part("U3", "TPL5010DDCR", fields={"LCSC Part": "C473912"}), Part("U4", "TPL5010DDCR_C473912")):
+            found = self.ask(part, tmp_path)
+            assert found.note.startswith("The design has no address for it.") and "C473912" in found.note
+        assert len(shop.loaded) == 1 and not shop.asked
+
+    def test_the_maker_comes_before_copies_and_other_parts(self, shop, tmp_path):
+        shop.rows = [
+            _row("C1", "LM3588QR"), _row("C2", "LM358", "HGSEMI"), _row("C3", "LM358DR", "onsemi"), _row("C4", "LM35"),
+        ]
+        shop.pages = {self.LCSC.format(n): [f"LM358 or LM3588, by {n}"] for n in ("C1", "C2", "C3", "C4")}
+        found = self.ask(Part("U1", "LM358"), tmp_path)
+        assert shop.loaded == [self.LCSC.format("C3")]
+        assert "from lcsc.com, for LM358DR from onsemi. It was looked for as LM358" in found.note
+        assert datasheets.outline(found)["datasheet"]["found"] == found.note
+
+    def test_nobody_is_asked_twice(self, shop, tmp_path):
+        shop.rows = [_row("C5", "TPS62902RPJR", datasheet="https://www.ti.com/cn/lit/gpn/tps62902")]
+        shop.pages["https://www.ti.com/lit/gpn/tps62902"] = ["TPS62902 step-down converter"]
+        part = Part("U2", "TPS62902RPJR", datasheet="https://www.ti.com/gone.pdf")
+        first = self.ask(part, tmp_path)
+        assert first.note.startswith("Its address in the design does not work. This datasheet is from ti.com, for TPS62902RPJR")
+        assert self.ask(part, tmp_path) == first
+        assert shop.asked == ["TPS62902RPJR"] and shop.loaded == ["https://www.ti.com/gone.pdf", "https://www.ti.com/lit/gpn/tps62902"]
+        # A new address in the design counts.
+        shop.pages["https://www.ti.com/new.pdf"] = ["TPS62902 revision B"]
+        assert self.ask(replace(part, datasheet="https://www.ti.com/new.pdf"), tmp_path).note == ""
+
+    @pytest.mark.parametrize("text", ["AM/FM one chip radio D7613", "LCSC Datasheet Notice: BS250. Datasheet temporarily unavailable."])
+    def test_wrong_file_is_refused(self, shop, tmp_path, text):
+        shop.rows, shop.pages = [_row("C6", "BS250", "QNH")], {self.LCSC.format("C6"): [text]}
+        with pytest.raises(KiCadError, match="Q9 .BS250. has no address in its Datasheet field. KiAssist also looked for BS250 at LCSC"):
+            self.ask(Part("Q9", "BS250"), tmp_path)
+        store = datasheets._Library(tmp_path).store
+        assert not list(store.glob("*.pdf")) and json.loads((store / "index.json").read_text()) == {"datasheets": []}
+
+    def test_a_pdf_of_the_user_stays(self, shop, tmp_path):
+        """Also when it is named like the number that is looked for, and is about something else."""
+        own = tmp_path / "C60000.pdf"
+        write_pdf(own, [[(72, 700, 12, "AM/FM one chip radio D7613")]])
+        shop.rows = [_row("C60000", "BS250", "QNH")]
+        with pytest.raises(KiCadError, match="found no datasheet"):
+            self.ask(Part("Q9", "BS250"), tmp_path)
+        assert own.exists() and not shop.loaded
+
+    def test_a_datasheet_that_was_there_before_stays(self, shop, tmp_path):
+        """What a part is not about can be about another one."""
+        address = self.LCSC.format("C6")
+        shop.pages[address], shop.rows = ["D7613 one chip radio"], [_row("C6", "BS250", "QNH")]
+        radio = datasheets._Library(tmp_path).from_address(address)
+        with pytest.raises(KiCadError, match="found no datasheet"):
+            self.ask(Part("Q9", "BS250"), tmp_path)
+        assert radio.file.exists() and datasheets._Library(tmp_path).with_id(radio.id)
+
+    def test_part_number_that_is_not_in_the_design(self, shop, monkeypatch, tmp_path):
+        monkeypatch.setattr(datasheets, "_find_part", lambda *_a: None)
+        shop.rows, shop.pages = [_row("C7", "MCP6002T-I/SN", "Microchip Tech")], {self.LCSC.format("C7"): ["MCP6002"]}
+        assert find_datasheet("MCP6002", tmp_path).note.startswith("It is not in the design. This datasheet is from lcsc.com")
+        assert find_datasheet("MCP6002").note.startswith("This datasheet is from lcsc.com")
+        with pytest.raises(KiCadError, match="also looked for MCP6099 at LCSC"):
+            find_datasheet("MCP6099", tmp_path)
+
+    @pytest.mark.parametrize("part, numbers", [
+        (Part("U1", "LM317_TO-220", "Regulator_Linear:LM317_TO-220"), ["LM317"]),
+        (Part("U2", "nPM1300-QEXX", "my:other_1234"), ["nPM1300-QEXX", "nPM1300"]),
+        (Part("U3", "7805", "Regulator_Linear:LM7805_TO220"), ["LM7805"]),
+        (Part("U4", "ESP32-C6-WROOM-1"), ["ESP32-C6-WROOM-1"]),
+        (Part("U5", "PIC", fields={"MPN": "PIC16F54-I/P"}), ["PIC16F54-I/P", "PIC16F54"]),
+        (Part("R1", "10k", "Device:R"), []), (Part("J1", "Conn_01x04", "Connector_Generic:Conn_01x04"), []),
+        (Part("C1", "100nF/16V", "Device:C"), []), (Part("Y1", "12.0MHz"), []), (Part("U6", "Generic OpAmp"), []),
+    ])
+    def test_what_it_is_looked_for_as(self, part, numbers):
+        assert datasheets._shop_numbers(part) == numbers
+
+
+@pytest.mark.parametrize("found, wanted, same", [
+    ("LM358DR", "LM358", True), ("LM358", "LM358DR", True), ("EP6003Q", "EP600", False), ("BC337-25", "BC337", True),
+    ("SN74LS688N", "74LS688", True), ("LM35", "LM358", False), ("NE5532", "LM358", False), ("GS-065-018-2-L", "GS065018", True),
+])
+def test_variant_of(found, wanted, same):
+    assert variant_of(found, wanted) is same
+
+
+@pytest.mark.parametrize("name, maker", [
+    ("Texas Instruments", True), ("Diodes Incorporated", True), ("onsemi", True), ("Analog Devices Inc./Maxim Integrated", True),
+    ("HGSEMI", False), ("ST(Semtech)", False), ("Minos", False), ("(DIOTEC)", False), ("", False),
+])
+def test_is_maker(name, maker):
+    assert is_maker(name) is maker
 
 
 @pytest.mark.kicad

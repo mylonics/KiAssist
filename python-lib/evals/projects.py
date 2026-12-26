@@ -136,9 +136,10 @@ class JustDrawn:
 
 @dataclass(frozen=True)
 class ByHand:
-    """A change to the file of the first sheet, for what KiAssist has no action for but people do in KiCad."""
+    """A change to the file of the first sheet, or of the board, for what KiAssist has no action for but people do in KiCad."""
 
     edit: Callable[[str], str]
+    suffix: str = ".kicad_sch"
 
 
 #: What makes a project: drafts, files beside them, and what only somebody in KiCad would do.
@@ -191,8 +192,8 @@ def carry_out(project: Path, steps: Sequence[Making]) -> None:
             schematic.write_text(text, encoding="utf-8")
             continue
         if isinstance(step, ByHand):
-            schematic = project.with_suffix(".kicad_sch")
-            schematic.write_text(step.edit(schematic.read_text(encoding="utf-8")), encoding="utf-8")
+            file = project.with_suffix(step.suffix)
+            file.write_text(step.edit(file.read_text(encoding="utf-8")), encoding="utf-8")
             continue
         changes = [change for entry in step.changes for change in (entry(project) if callable(entry) else [entry])]
         drafts.place(drafts.make(str(project.with_suffix(step.suffix)), changes).id)

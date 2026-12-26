@@ -108,6 +108,13 @@ def test_search(project):
     assert found(query="4k7 0603") == []
 
 
+def test_a_search_for_a_net_says_that_it_is_one(project):
+    """Else a model that looks for a supply takes it for missing."""
+    answer = call("schematic_search", path=str(project), query="supply")
+    assert answer["data"] == [] and "nets with it: SUPPLY" in answer["note"] and "schematic_get_nets" in answer["note"]
+    assert "nets with it" not in call("schematic_search", path=str(project), query="nothing_like_it").get("note", "")
+
+
 def test_a_search_that_finds_many_leaves_out_their_fields(project, monkeypatch):
     few = call("schematic_search", path=str(project), query="4k7")
     assert "fields" in few["data"][0] and "left out" not in few.get("note", "")

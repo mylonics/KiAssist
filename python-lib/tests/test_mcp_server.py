@@ -14,6 +14,7 @@ from typing import Any, Dict
 
 import pytest
 
+from kiassist_utils import mcp_server
 from kiassist_utils.mcp_server import in_process_call
 
 # ---------------------------------------------------------------------------
@@ -264,7 +265,17 @@ class TestFootprintGetDetails:
         assert result["data"]["pad_count"] == len(result["data"]["pads"]) and result["data"]["pads_reach"]["right"] > 0
 
     def test_not_found(self):
-        assert _call("footprint_get_details", path="/no/such/file.kicad_mod")["status"] == "error"
+        said = _call("footprint_get_details", path="/no/such/file.kicad_mod")
+        assert said["status"] == "error" and "no footprint file in" in said["message"]
+
+    def test_by_the_name_that_a_symbol_has(self, tmp_path: Path, monkeypatch):
+        shutil.copy(FIXTURE_FP, tmp_path / "SOT-23.kicad_mod")
+        monkeypatch.setattr(
+            mcp_server.LibraryDiscovery, "resolve_footprint_library", lambda self, name: tmp_path if name == "Package" else None,
+        )
+        assert _call("footprint_get_details", path="Package:SOT-23")["data"]["pad_count"] > 0
+        assert "no footprint SOT-24" in _call("footprint_get_details", path="Package:SOT-24")["message"]
+        assert "no footprint library Other" in _call("footprint_get_details", path="Other:SOT-23")["message"]
 
 
 class TestFootprintCreate:
@@ -397,6 +408,21 @@ class TestProjectGetContext:
         assert result["status"] == "error"
 
 
+class TestWrongArguments:
+    """What the model and the user read when a call did not even begin."""
+
+    def test_a_name_that_is_nearly_right(self):
+        said = _call("design_pinout", path="/a.kicad_sch", refrence="U1")["message"]
+        assert said == (
+            "design_pinout did not run: reference is missing; there is no argument refrence. It needs path and reference."
+        )
+
+    def test_a_value_of_the_wrong_kind(self):
+        said = _call("pcb_free_space", path="/a.kicad_pcb", near="U1", width="wide", height=3)["message"]
+        assert "width: input should be a valid number" in said and "wide" not in said.split("It needs")[0].split("width:")[1]
+        assert "pydantic" not in said and "input_value" not in said and "\n" not in said
+
+
 class TestProjectReadWriteMemory:
     def test_write_then_read(self, tmp_path: Path):
         project_dir = tmp_path
@@ -416,9 +442,10 @@ class TestProjectReadWriteMemory:
         assert read_result["status"] == "ok"
         assert read_result["data"]["content"] == content
 
-    def test_read_missing(self, tmp_path: Path):
+    def test_a_project_without_notes_is_no_mistake(self, tmp_path: Path):
         result = _call("project_read_memory", project_path=str(tmp_path))
-        assert result["status"] == "error"
+        assert result["status"] == "ok" and result["data"]["content"] == ""
+        assert "no notes yet" in result["note"]
 
     def test_write_missing_dir(self):
         result = _call(

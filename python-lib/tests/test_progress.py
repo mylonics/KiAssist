@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import shutil
 import threading
+from pathlib import Path
 
 import pytest
 
 from kiassist_utils import tool_texts
 from kiassist_utils.ai.base import AIChunk
 from kiassist_utils.events import EventHub
+from kiassist_utils.mcp_server import in_process_call
 from kiassist_utils.progress import progress_scope, say
 from kiassist_utils.runs import Run
 from tests.test_chat_streaming import _use, _wait_done, api  # noqa: F401
@@ -68,6 +72,63 @@ class TestLabels:
     def test_what_makes_the_model_look_again_is_said(self):
         draft = {"changes": ["a"], "new_issues": [], "hard_to_read": ["Texts overlap"] * 4}
         assert tool_texts.outcome("kicad_draft", json.dumps({"data": draft}), False) == "1 change, nothing new in the check, 4 things hard to read"
+
+    @pytest.mark.parametrize("name, data, said", [
+        ("schematic_get_nets", {"GND": ["U1:4", "C1:2"]}, "GND, 2 pins"),
+        ("schematic_get_nets", {"GND": ["U1:4"], "PGND": ["U2:1"]}, "2 nets"),
+        ("pcb_list_tracks", {"nets": []}, "No tracks"),
+        ("pcb_nearby", {"place": "C1", "parts": []}, "Nothing near C1"),
+        ("pcb_nearby", {"place": "C1", "not_shown": "9 more parts. Use a smaller radius.", "parts": [
+            {"reference": f"R{n}", "gap_mm": n / 2} for n in range(1, 6)]}, "R1 0.5 mm, R2 1 mm, R3 1.5 mm and 11 more"),
+        ("pcb_free_space", {"near": "C1", "places": [{"mm": 4.53}, {"mm": 6}]}, "2 places, the closest 4.53 mm away"),
+        ("pcb_check_decoupling", {"supply_pins": 18, "pins_without_a_close_capacitor": 7}, "7 of 18 supply pins without a close one"),
+        ("pcb_check_decoupling", {"supply_pins": 12, "pins_without_a_close_capacitor": 0}, "Every one of 12 supply pins has a close one"),
+        ("pcb_score_placement", {"score": 2672.8, "length_mm": 1322.8, "crossings": 27}, "27 crossings, 1323 mm of connections"),
+        ("pcb_get_layer_stackup", {"thickness_mm": 1.6, "layers": [{"name": "F.Cu"}, {"name": "dielectric 1"}, {"name": "B.Cu"}]}, "2 copper layers, 1.6 mm"),
+        ("kicad_picture", {"shows": "/"}, "The main sheet"),
+        ("calculate", {"results": [{"resistance": "604Ω", "current": "1.99mA", "error_percent": 1}]}, "Resistance 604Ω, current 1.99mA"),
+        ("calculate", {"results": [{"values": ["10kΩ", "4.99kΩ"], "total": "3.33kΩ"}]}, "Values 10kΩ + 4.99kΩ, total 3.33kΩ"),
+        ("design_bom", {"part_count": 48, "cost": {"total": 1142.379}}, "48 parts, $1,142.38"),
+        ("part_lookup", {"found": False}, "Not known"),
+        ("project_read_memory", {"content": ""}, "No notes yet"),
+    ])
+    def test_what_a_step_found(self, name, data, said):
+        assert tool_texts.outcome(name, json.dumps({"status": "ok", "data": data}), False) == said
+
+    def test_real_answers_can_be_read(self, tmp_path):
+        """No lists as Python writes them, and "Done" only where there is nothing to say."""
+        shutil.copytree(Path(__file__).parent / "fixtures" / "kicad11", tmp_path / "p")
+        shutil.copy(Path(__file__).parent / "fixtures" / "test_symbol_lib.kicad_sym", tmp_path)
+        shutil.copy(Path(__file__).parent / "fixtures" / "test_footprint.kicad_mod", tmp_path)
+        schematic, board = (str(tmp_path / "p" / f"kicad11.kicad_{kind}") for kind in ("sch", "pcb"))
+        part = json.loads(self._answer("schematic_search", path=schematic))["data"][0]["reference"]
+        symbols = str(tmp_path / "test_symbol_lib.kicad_sym")
+        calls = [
+            *((name, {"path": schematic}) for name in (
+                "schematic_open", "schematic_search", "schematic_get_nets", "schematic_lint")),
+            *((name, {"path": board}) for name in (
+                "pcb_open", "pcb_list_nets", "pcb_list_footprints", "pcb_list_tracks", "pcb_list_vias", "pcb_check_decoupling",
+                "pcb_get_layer_stackup", "pcb_score_placement")),
+            ("pcb_nearby", {"path": board, "place": part}), ("pcb_nearby", {"path": board, "place": part, "radius": 50}),
+            ("pcb_free_space", {"path": board, "near": part, "width": 1, "height": 1}),
+            ("schematic_get_symbol", {"path": schematic, "reference": part}),
+            ("symbol_lib_open", {"path": symbols}),
+            ("symbol_lib_get_symbol", {"path": symbols, "name": json.loads(self._answer("symbol_lib_open", path=symbols))["data"]["symbols"][0]}),
+            ("footprint_get_details", {"path": str(tmp_path / "test_footprint.kicad_mod")}),
+            ("kicad_get_project_info", {"project_path": str(tmp_path / "p" / "kicad11.kicad_pro")}),
+            ("project_get_context", {"project_path": str(tmp_path / "p")}), ("project_read_memory", {"project_path": str(tmp_path / "p")}),
+            ("calculate", {"kind": "led_resistor", "inputs": {"supply": 3.3, "vf": 2.1, "current": 0.002}}),
+        ]
+        for name, arguments in calls:
+            answer = self._answer(name, **arguments)
+            failed = json.loads(answer)["status"] == "error"
+            said = tool_texts.outcome(name, answer, failed, arguments)
+            assert not failed or name == "pcb_free_space", (name, said)
+            assert said != "Done" and not re.search(r"[\[{]['\"{]|^/$", said) and len(said) < 120, (name, said)
+
+    @staticmethod
+    def _answer(name, /, **arguments) -> str:
+        return json.dumps(asyncio.run(in_process_call(name, arguments)))
 
     @pytest.mark.parametrize("steps, label", [
         ([], ""),

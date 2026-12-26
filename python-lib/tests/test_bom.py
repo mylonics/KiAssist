@@ -120,13 +120,31 @@ def test_prices_and_stock(monkeypatch):
     assert found["lines"][0]["offer"]["enough_stock"] and found["lines"][0]["offer"]["unit_price"] == 0.002
     assert (found["cost"]["total"], found["cost"]["per_board"], found["cost"]["complete"]) == (0.4, 0.004, True)
     assert datetime.fromisoformat(found["cost"]["checked"]) <= datetime.now(timezone.utc)
-    assert said == ["Asking JLCPCB for RC0603FR-0710KL (1 of 1)"]
+    assert said == ["Asking JLCPCB for RC0603FR-0710KL"]
 
     add_offers(bom, 1000)  # a lower price from 1000, and fewer than that in stock
     assert bom.lines[0].cost(3000) == pytest.approx(6.0) and bom.lines[0].enough_stock(3000) is False
     add_offers(bom, 3000)
     assert "has 5000 of RC0603FR-0710KL, and 6000 are needed" in bom.lines[0].note
+    short = bom.cost()["not_enough_stock"]
+    assert (short["references"], short["cost"]) == (["R1", "R2"], bom.cost()["total"]) and "not_enough_stock" not in found["cost"]
     assert shop.asked == ["RC0603FR-0710KL"]  # the rest came from what was kept
+
+
+def test_the_list_for_a_model_is_shorter(monkeypatch):
+    Shop(monkeypatch, {"RC0603FR-0710KL": [row("C98220", "RC0603FR-0710KL")]})
+    bom = bill_of_materials(Circuit([r("R1", fields=YAGEO)]))
+    add_offers(bom, 10)
+    brief, whole = bom.brief(), bom.to_dict()
+    assert brief["missing"] == [] and "excluded" not in brief and brief["cost"]["total"] == whole["cost"]["total"]
+    offer = brief["lines"][0]["offer"]
+    assert offer["buy"] and offer["unit_price"] and offer["basic"] == whole["lines"][0]["offer"]["basic"]
+    assert "prices" not in offer and "prices" in whole["lines"][0]["offer"]
+    assert len(str(brief["lines"])) < 0.6 * len(str(whole["lines"]))
+    # What is wrong with a line is still there.
+    add_offers(bom, 9000)
+    [line] = bom.brief()["lines"]
+    assert line["offer"]["enough_stock"] is False and "9000 are needed" in line["note"]
 
 
 def test_only_part_numbers_leave_the_computer(monkeypatch, tmp_path):
@@ -191,7 +209,7 @@ def test_no_answer_is_not_taken_for_an_unknown_part(monkeypatch):
     shop = Shop(monkeypatch, {}, up=False)
     bom = add_offers(bill_of_materials(circuit), 1)
     assert [line.status for line in bom.lines] == ["no_answer", "no_answer"]
-    assert shop.asked == ["A1234", "C1525"]  # and then no more
+    assert shop.asked.count("C1525") == 1  # and then no more
     shop.up = True
     bom = add_offers(bill_of_materials(circuit), 1)
     assert [line.status for line in bom.lines] == ["not_found", "not_found"]
@@ -216,13 +234,35 @@ def test_answers_are_kept_for_a_day(monkeypatch, tmp_path):
 
 
 def test_stopping_keeps_what_was_found(monkeypatch, tmp_path):
-    cancel = threading.Event()
-    shop = Shop(monkeypatch, {"C1": [row("C1", "A")], "C2": [row("C2", "B")]})
-    circuit = Circuit([r("R1", fields={"LCSC": "C1"}), r("R2", "1k", fields={"LCSC": "C2"})])
-    bom = bill_of_materials(circuit, project_dir=tmp_path)
+    cancel, asked = threading.Event(), []
+
+    def shop(keyword, limit=10):
+        asked.append(keyword)
+        if keyword != "C1":
+            cancel.wait(10)
+        return [row(keyword, keyword)]
+
+    monkeypatch.setattr(bom_module, "jlcpcb_parts", shop)
+    parts = [r(f"R{number}", f"{number}k", fields={"LCSC": f"C{number}"}) for number in range(1, 21)]
+    bom = bill_of_materials(Circuit(parts), project_dir=tmp_path)
     with pytest.raises(Cancelled):
-        add_offers(bom, 1, cancel, lambda text: cancel.set() if "2 of 2" in text else None)
-    assert shop.asked == ["C1"] and "C1" in json.loads((tmp_path / ".kiassist" / "offers.json").read_text())["answers"]
+        add_offers(bom, 1, cancel, lambda text: cancel.set() if "1 of 20" in text else None)
+    assert len(asked) < 10 and "C1" in json.loads((tmp_path / ".kiassist" / "offers.json").read_text())["answers"]
+
+
+def test_several_are_asked_for_at_the_same_time(monkeypatch):
+    together = threading.Barrier(4, timeout=10)
+
+    def shop(keyword, limit=10):
+        together.wait()  # nobody gets an answer before four have asked
+        return [row(keyword, keyword)]
+
+    monkeypatch.setattr(bom_module, "jlcpcb_parts", shop)
+    parts = [r(f"R{number}", f"{number}k", fields={"LCSC": f"C{number}"}) for number in range(1, 9)]
+    said = []
+    bom = add_offers(bill_of_materials(Circuit(parts)), 1, progress=said.append)
+    assert [line.offer.lcsc for line in bom.lines] == [f"C{number}" for number in range(1, 9)]
+    assert said[0] == "Asking JLCPCB for stock and prices" and said[-1].endswith("7 of 8 parts done") and len(said) == 8
 
 
 def test_csv(monkeypatch):
