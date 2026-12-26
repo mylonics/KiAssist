@@ -226,6 +226,8 @@ def _divider(inputs: _Inputs) -> Dict[str, Any]:
 
     vref_t, vin_t = inputs.percent("vref_tolerance"), inputs.percent("vin_tolerance")
 
+    highest: Dict[str, float] = {}
+
     def result(r1: float, r2: float) -> Dict[str, Any]:
         lower = loaded(r2)
         if feedback:
@@ -250,12 +252,30 @@ def _divider(inputs: _Inputs) -> Dict[str, Any]:
             found["power_r_top"] = format_value(current ** 2 * r1, "W")
         if wish:
             found["_far"] = abs(math.log((r1 + r2) / wish))
+        highest[shown] = corner[1]
         return found
 
     lower = "(R_bottom ∥ R_load)" if load else "R_bottom"
     formula = "Vout = Vref × (1 + R_top / R_bottom)" if feedback else f"Vout = Vin × {lower} / (R_top + {lower})"
+
+    def not_above() -> str:
+        """Say when the best can give more than was asked for, which is often the most that a pin takes."""
+        most = highest[best[0]["calculation"]]
+        if feedback or not (vin and vout) or most <= vout:
+            return ""
+        said = f"The first of these can give up to {_shown(most, 'V')}, more than {_shown(vout, 'V')}."
+        if top:
+            return said
+        least = {r2: loaded(r2 * (1 + t)) * (vin * (1 + vin_t) / vout - 1) / (1 - t) for _, r2 in pairs}
+        safe = _best(result(_between(r1, 2 * r1, series)[0], r2) for r2, r1 in least.items())[0]
+        return (
+            f"{said} If that is a limit, as at the input of an ADC, take r_top {safe['r_top']} and r_bottom "
+            f"{safe['r_bottom']}: they give {safe['vout']}, and {safe['worst_case']} in the worst case."
+        )
+
+    best = _best(result(*pair) for pair in pairs)
     return _answer(
-        inputs, formula, _best(result(*pair) for pair in pairs),
+        inputs, formula, best, not_above(),
         "Here vref is between the feedback pin and ground. For an LM317, LM1117 or AMS1117-ADJ this is wrong: their "
         "reference is between the output and ADJ. Use the kind lm317 for them." if feedback else "",
         "The current into the feedback pin is not included." if feedback else

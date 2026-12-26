@@ -45,7 +45,7 @@ from .kicad.bench import plan_of
 from .kicad.board_rules import rules_of
 from .kicad.board_space import free_space, nearby, tracks_of
 from .kicad.boards import read_board
-from .kicad.bom import read_bom
+from .kicad.bom import read_bom, save_bom
 from .kicad.calculator import calculate as run_calculation
 from .kicad.circuit import Circuit, Part, look_at, read_circuit, rough_circuit, sheets_of
 from .kicad.decoupling import circuit_of_board, supply_pin_capacitors
@@ -810,7 +810,7 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
     Schematic actions (each change is an object with ``action`` and these keys):
 
     * add_symbol: lib_id, near or x and y, [name, value, footprint, fields, rotation, mirror, unit, reference, dnp, sheet].
-      ``near`` is the reference of a part; a free place beside it is used.
+      ``near`` is the reference of a part, or of one of its units (``"U1B"``); a free place beside it is used.
       ``name`` is a name of your own for the part in later changes, because its reference is only known afterwards.
     * add_block: parts, connections, [near or x and y, sheet].  Draws parts that belong together, such as a regulator
       with its capacitors, and connects them.  Use it instead of add_symbol for more than one part.
@@ -823,17 +823,24 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
       regulator, USB-C, a crystal or a divider, with its values worked out.  ``parameters`` by name, ``ports`` are the nets
       it gets, by port: ``{"VIN": "+5V"}``.  ``about`` in the result says what was assumed.
     * edit_symbol: reference, or references for the same change to many parts, [value, footprint, fields, dnp, new_reference]
+    * renumber: [references, prefix (``"R"``), sheet, start, by].  Gives parts new numbers, all of them without a choice.
+      ``by``: rows (from left to right, row by row), columns, number (keeps the order, closes gaps), or missing (only
+      parts without a number, ``"R?"``, or with that of another part).  Numbers of other parts are left out.  The board
+      gets them with update_from_schematic.
     * replace_symbol: reference, lib_id, [value, footprint, fields, pins].  Another part in its place, with the same
       reference and connections.  Pins are matched by name; ``pins`` says it where that is not clear: ``{"old": "new"}``.
     * move_symbol: reference, [x, y, rotation, mirror, unit].  Its connections stay.
     * move_to_sheet: references, sheet.  Moves parts to another sheet with their connections; labels and sheet pins are made.
     * connect: pins, [net].  With net, each pin gets that net's power symbol or label. Without, the pins are wired
       together, or named where no simple wire fits.  It adds to what is there: a pin that is on a net joins the two.
-    * disconnect: pins.  Takes them off their nets, and only them.  To move a pin to another net, use connect after it.
+    * disconnect: pins.  Takes them off their nets, and only them.  To move a pin to another net, use connect after it;
+      one that stays free needs add_no_connect, or ERC reports it.
     * rename_net: net, to.  Changes all of its labels or power symbols.
-    * add_no_connect: pins
+    * add_no_connect: pins.  ``"U1"`` stands for all pins of U1 that lead nowhere, without inputs and supplies.
     * add_wire: points (each [x, y] or a pin), [sheet]
     * add_label: text, pin or x and y, [kind (local, global, hierarchical), shape, direction, sheet]
+    * add_text: text, [near or x and y, size, sheet].  A note on the sheet, with line breaks where you want them.  A
+      free place without x and y, which are its upper left corner.
     * add_sheet: name, [file, near or x and y, width, height, sheet].  An empty sheet, with a file of its own.  Later
       changes put parts on it with ``"sheet": "/NAME/"``.  Supplies reach it by themselves, other nets need a
       hierarchical label on it and a pin.
@@ -841,31 +848,42 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
       Connect one as ``"NAME.LABEL"``, with a net.
     * remove: references and/or ids (of wires, labels and so on).  With a part goes what only it was wired to: wires,
       labels, power symbols.
+    * set_title_block: title, revision, date, company, comments (a list), any of them, [sheet].  Without sheet the title
+      and comments go onto the first sheet, the rest onto every one.  The board has a title block of its own.
 
     Board actions:
 
     * update_from_schematic: [delete_extra].  Brings in new parts and nets; parts that are there keep their places.
-      Must be the only change of its draft.
+      Has to be the first change of a draft; the others can place the new parts by their references.
     * move_footprint: reference, near or x and y, [rotation, side (front, back)].  ``near`` is a pad (``"U3.7"``), a part
       or a point ``"x,y"``: it goes to the closest free place, turned so that its pad on the net of that pad is closest.
       Parts placed one after the other in a draft keep clear of each other.  Tracks do not follow.
-    * arrange: [references, edges, spacing].  Finds places for many parts at once: short connections with few crossings,
+      Or references, dx and dy: moves parts together, with the tracks and vias that lead only to them.
+    * arrange: [references, edges, spacing, fixed].  Finds places for many parts at once: short connections with few crossings,
       connectors at the edge, each supply capacitor at the pin of its chip, and room between them.  Without references
       it takes the parts that are not placed yet; ``"all"`` for every one.  ``edges`` where it matters:
       ``{"J1": "left", "J2": "any", "J3": "inside"}``.  ``spacing`` in mm, else what there is room for.  It needs an
       outline, also one from the same draft.  What a user wants at a certain place goes into a move_footprint before it.
+      Parts in ``fixed`` and locked ones stay.
+    * lock: references, [locked (false to unlock)].  Unlock only what the user wants moved.
     * place_references: [references].  Moves the printed references off pads and other texts, of all parts without
       references.  ``arrange`` does it for the parts that it places.
     * add_track: points (each [x, y] or a pad), [layer, net, width]
     * set_track_width: width, nets or ids.  For tracks that are there.
     * add_via: net, x, y, [diameter, drill]
+    * stitch_vias: net, [spacing, x, y, width, height, diameter, drill].  Vias on a grid that join the copper areas of a
+      net on several layers, only where they fit.  The areas come first, with add_zone.
+    * add_text: text, [near or x and y, side, layer, size, rotation].  Print on the silkscreen, at a free place without
+      x and y, which are its middle.
+    * set_title_block: any of title, revision, date, company, comments (a list)
+    * set_copper_layers: count.  Planes for them: add_zone with layers such as ``["In1.Cu"]``.
     * add_footprint: lib_id, near or x and y, [rotation, side, reference].  For things like test points; parts come from the schematic.
     * add_outline: width, height, [x, y] or points; [corner_radius, replace]
     * fit_enclosure: width, height, [corner_radius, x, y, cutouts, screws, keepouts, replace].  An outline for an
       enclosure.  x and y are the middle of the board, the rest is measured from it.  ``cutouts``: objects with x, y,
       and diameter or width and height.  ``screws``: x, y, screw, [head].  ``keepouts``: x, y, diameter or width and
       height, [side (front, back, both), what].
-    * add_mounting_holes: [screw (M2 to M5), positions, inset].  One in each corner without positions.
+    * add_mounting_holes: [screw (M2 to M5) or diameter, positions, inset].  One in each corner without positions.
     * add_zone: net, [layers, points, clearance, min_width, solid, priority].  The whole board without points.
     * add_keepout: points, or x, y, width and height; [layers, no (tracks, vias, copper, pads, footprints), name]
     * repeat_layout: source (a sheet, e.g. ``"/Ch1/"``), [targets, dx, dy].  Other copies of that sheet get its layout.
@@ -1410,7 +1428,8 @@ def pcb_list_tracks(path: str, net: str = "") -> Dict[str, Any]:
 
     Returns:
         ``nets``, the longest first: ``length_mm`` of all tracks together, ``vias``, and by layer the number of tracks,
-        their length and widths in mm.  For a single net also ``tracks`` with start, end, layer, width and ``id``.
+        their length and widths in mm.  For a pair such as D+ and D- also ``pairs`` with the gap that the two really
+        have.  For a single net also ``tracks`` with start, end, layer, width and ``id``.
     """
     board = _load_board(path)
     if isinstance(board, dict):
@@ -2374,6 +2393,25 @@ def design_bom(path: str, boards: int = 1, prices: bool = False) -> Dict[str, An
         return _err(err)
     try:
         return _ok(read_bom(path, boards, prices=prices, progress=say).to_dict())
+    except KiCadError as exc:
+        return _err(str(exc))
+
+
+@_tool
+def design_bom_file(path: str, boards: int = 1, prices: bool = False) -> Dict[str, Any]:
+    """Save the parts list of a design as a CSV file for a spreadsheet, in the folder of the project.
+
+    It replaces the one from before.  ``order_files`` makes the list along with the Gerber files, for an order.
+
+    Args:
+        path:   Absolute path of the project, schematic or board.
+        boards: How many boards the parts are for.
+        prices: With price and stock from JLCPCB, see ``design_bom``.
+    """
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
+        return _err(err)
+    try:
+        return _ok(save_bom(path, boards, prices=prices, progress=say))
     except KiCadError as exc:
         return _err(str(exc))
 

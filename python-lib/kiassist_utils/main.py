@@ -39,7 +39,7 @@ from .message_api import MessageCalls, for_model, read_images
 from .kicad.board_button import SHOW_DOCK
 from .kicad.design import fingerprint
 from .kicad import router_install, selection as kicad_selection, setup as kicad_setup
-from .kicad.drafts import drafts
+from .kicad.drafts import Draft, drafts
 from .kicad.kept import kept
 from .kicad.session import KiCadError, running_editors
 from .part_api import PartCalls
@@ -315,6 +315,26 @@ def _with_answer(content: str, placed: AIToolResult) -> str:
     except ValueError:
         said = placed.content  # the user declined
     return json.dumps({**json.loads(content), "kicad_place": said}, ensure_ascii=False)
+
+
+def _draft_in(content: str) -> Optional[Draft]:
+    """Return the draft that a tool's answer is about, or ``None`` when the answer was too long and got cut."""
+    try:
+        return drafts.get(json.loads(content)["data"]["draft_id"])
+    except (KiCadError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _not_placed(content: str, draft: Draft) -> str:
+    """Say first in the answer about *draft* that the design is as before, which models forget over the rest."""
+    if reasons := draft.reasons_to_look():
+        said = (
+            f"The design has not changed, and the user has not seen this draft, because it has {' and '.join(reasons)}. "
+            f"Make a corrected draft, or call kicad_place with {draft.id} if it is right as it is."
+        )
+    else:
+        said = f"The design has not changed yet. Look at the draft, then call kicad_place with {draft.id}."
+    return json.dumps({"not_placed": said, **json.loads(content)}, ensure_ascii=False)
 
 
 async def _iterate_with_cancel(agen: Any, cancel: threading.Event, poll: float = 0.2):
@@ -2486,6 +2506,8 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
                     saw_thinking = True
                     run.add_thinking(chunk.thinking)
                 if chunk.text:
+                    if not text_this_round:
+                        run.set_activity(None)
                     text_this_round += chunk.text
                     run.add_text(chunk.text)
                 if chunk.calling:
@@ -2535,6 +2557,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
                 role="assistant", content=text_this_round, tool_calls=accumulated_tool_calls,
                 provider_content=provider_content,
             ))
+            known = len(run.tool_history)
             add(AIMessage(role="tool", tool_results=await self._run_tool_calls(
                 run, accumulated_tool_calls, ctx_mgr, guard,
             )))
@@ -2580,6 +2603,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
                         logger.warning("Auto-summarise failed: %s", sum_exc)
                     finally:
                         run.set_activity(None)
+            run.set_activity(tool_texts.considering(run.tool_history[known:]) or None)
 
         run.sent = msgs
         if text_this_round.strip():
@@ -2600,7 +2624,8 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
         """Return what the model still has to deal with when it wants to stop.
 
         That is what the user added meanwhile.  Otherwise it is reminded, once,
-        of steps of the plan that are open and errors that its changes made.
+        of steps of the plan that are open, errors that its changes made, and a
+        draft that never got to the user.
         """
         if corrections := run.take_corrections():
             return _as_messages(corrections)
@@ -2616,9 +2641,18 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
         """Return what is not finished: a line for the user, and the text for the model."""
         errors = drafts.errors_left(run.placed)
         steps = open_steps(run.plan) if run.plan_used else []
-        if not errors and not steps:
+        waiting = drafts.not_placed(run.waiting.values())
+        if not errors and not steps and not waiting:
             return None
         said, asked = [], ["[KiAssist, not the user] Before you stop:"]
+        if waiting:
+            said.append("a change is worked out, but it is not in the design")
+            asked.append(
+                "These drafts are not in the design, and the user has not seen them:\n"
+                + "\n".join(f"- {draft.id}: {draft.summary}" for draft in waiting)
+                + "\nPlace what is right with kicad_place, or make a corrected draft. If the design should stay as it is, "
+                "say clearly that nothing was changed, and why."
+            )
         if errors:
             said.append(f"{tool_texts.count(len(errors), 'new ERC error')} left")
             asked.append(
@@ -2701,37 +2735,41 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
                 run.set_activity(going[0] if going else None)
                 if not run.cancel.is_set():
                     guard.record(tc.name, tc.arguments, content, is_error)
-            if not is_error and tc.name == "kicad_place":
-                run.placed.append(str(tc.arguments.get("draft_id", "")))
+            if tc.name == "kicad_place":
+                draft_id = str(tc.arguments.get("draft_id", ""))
+                # The user decided on this one, also when they declined it, and those before it are replaced by it.
+                for draft in drafts.known([draft_id]):
+                    run.waiting.pop(str(draft.design.root), None)
+                if not is_error:
+                    run.placed.append(draft_id)
             run.finish_tool(
                 step, content, tool_texts.outcome(tc.name, content, is_error, tc.arguments), is_error,
                 int((time.monotonic() - started) * 1000), shows,
             )
-            if one_draft and not is_error and (draft_id := self._ready_for_the_user(run, tc, content)):
-                [placed] = await self._run_tool_calls(
-                    run, [AIToolCall(uuid.uuid4().hex, "kicad_place", {"draft_id": draft_id})], ctx_mgr, guard,
-                )
-                content = _with_answer(content, placed)
+            wants_it = one_draft and not is_error and tc.name in DRAFT_TOOLS and tc.arguments.get(PLACE) is not False
+            if wants_it and not run.side and not run.cancel.is_set() and (draft := _draft_in(content)) is not None:
+                if self._ready_for_the_user(run, draft):
+                    [placed] = await self._run_tool_calls(
+                        run, [AIToolCall(uuid.uuid4().hex, "kicad_place", {"draft_id": draft.id})], ctx_mgr, guard,
+                    )
+                    content = _with_answer(content, placed)
+                else:
+                    run.waiting[str(draft.design.root)] = draft.id  # instead of the one it corrects
+                    content = _not_placed(content, draft)
             return AIToolResult(tool_call_id=tc.id, content=content, is_error=is_error, tool_names=loaded, images=images)
 
         return await run_round(calls, lambda tc: tc.name, run_one)
 
-    def _ready_for_the_user(self, run: Run, call: AIToolCall, content: str) -> Optional[str]:
-        """Return the draft in the answer to *call* if the user can decide on it right away.
+    def _ready_for_the_user(self, run: Run, draft: Draft) -> bool:
+        """Return if the user can decide on *draft* right away.
 
         That is when the model has nothing to look at again.  It would only
         ask for the same draft to be placed, and take some seconds for it.
         Where the user lets it change the design without being asked, it does
         look, as otherwise nobody would.
         """
-        if call.name not in DRAFT_TOOLS or call.arguments.get(PLACE) is False or run.side or run.cancel.is_set():
-            return None
-        try:
-            draft = drafts.get(json.loads(content)["data"]["draft_id"])
-        except (KiCadError, ValueError, KeyError, TypeError):
-            return None  # too long for one answer, so the model has to read on
         is_asked = draft.removes_parts or run.session_id not in self._edits_allowed
-        return draft.id if is_asked and not draft.needs_a_look else None
+        return is_asked and not draft.needs_a_look
 
     async def _wait_for_user(self, run: Run, ask: Any, prompt: Dict[str, Any]) -> Dict[str, Any]:
         """Show *prompt* and return the user's answer, ``{}`` when they stop the reply."""

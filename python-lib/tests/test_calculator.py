@@ -1,6 +1,7 @@
 """Tests for the standard values in ``kicad/calculator.py``."""
 
 import math
+import re
 
 import pytest
 
@@ -79,6 +80,28 @@ def test_divider_with_a_load():
     assert given["vout"] == "1.667V" and "error_percent" not in given
     with pytest.raises(KiCadError, match="load alone"):
         calculate("divider", vin=5, vout=3.3, r_top="10k", load="1k")
+
+
+@pytest.mark.parametrize("more", [{}, {"series": "E24", "tolerance": 5}, {"series": "E12"}, {"vin_tolerance": 5}, {"load": "1M"}])
+@pytest.mark.parametrize("vin", [5, 12, 48])
+@pytest.mark.parametrize("vout", [0.6, 1.1, 2.5, 3.3, 4.096])
+def test_a_divider_for_a_pin_that_takes_no_more(vin, vout, more):
+    """The nearest values are above the limit as often as below."""
+    answer = calculate("divider", vin=vin, vout=vout, current="100uA", **more)
+    highest = ends(answer["results"][0]["worst_case"])[1]
+    advised = re.search(r"take r_top (\S+) and r_bottom (\S+): they give (\S+),", answer["notes"][0])
+    assert bool(advised) == (highest > vout)
+    if advised:
+        more = {name: value for name, value in more.items() if name != "series"} | {"tolerance": more.get("tolerance", 1 if "series" not in more else 10)}
+        given = calculate("divider", vin=vin, r_top=advised[1], r_bottom=advised[2], **more)["results"][0]
+        assert given["vout"] == advised[3] and ends(given["worst_case"])[1] <= vout * 1.0005  # as it is shown
+
+
+def test_a_limit_is_only_named_where_there_can_be_one():
+    assert not any("limit" in note for note in calculate("divider", vref=0.8, vout=3.3, r_bottom="10k")["notes"])
+    assert not any("more than" in note for note in calculate("divider", vin=12, r_top="10k", r_bottom="1k")["notes"])
+    note = calculate("divider", vin=12, vout=3.3, r_top="10k")["notes"][0]
+    assert "more than 3.3V." in note and "take" not in note
 
 
 def test_feedback_of_a_regulator():

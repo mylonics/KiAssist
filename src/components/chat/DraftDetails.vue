@@ -12,7 +12,7 @@ defineProps<{ draft: DraftSummary }>();
     <summary>Good to know</summary>
     <ul><li v-for="line in draft.about" :key="line">{{ line }}</li></ul>
   </details>
-  <details v-if="draft.hard_to_read?.length" class="more">
+  <details v-if="draft.hard_to_read?.length" class="more" open>
     <summary>Hard to read</summary>
     <ul><li v-for="line in draft.hard_to_read" :key="line">{{ line }}</li></ul>
   </details>

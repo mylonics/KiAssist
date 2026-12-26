@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from kiassist_utils.kicad import circuit as circuits, saved_drafts
-from kiassist_utils.kicad.drafts import DraftStore, drafts
+from kiassist_utils.kicad.changeset import ChangeSet
+from kiassist_utils.kicad.checks import Issue
+from kiassist_utils.kicad.design import Design
+from kiassist_utils.kicad.drafts import Draft, DraftStore, drafts
 from kiassist_utils.kicad.findings import Dismissals, Finding
 from kiassist_utils.kicad.rules import check_circuit, new_findings
 from kiassist_utils.kicad.schematic_edits import EditError, check_edit
@@ -34,6 +39,13 @@ class TestNewFindings:
             chip("U2", "SDA:bidirectional=/SDA_3V3", "SCL:input=/SCL", value="BME280"),
         ]
         assert _new(circuit(*I2C), circuit(*renamed)) == []
+
+    def test_a_part_that_got_another_number_is_no_news(self):
+        before = check_circuit(circuit(*I2C))
+        after = circuit(I2C[0], chip("U7", "SDA:bidirectional=/SDA", "SCL:input=/SCL", value="BME280"))
+        now = check_circuit(after)
+        assert "i2c-pull-ups" in [finding.rule for finding in new_findings(before, now, after)]
+        assert new_findings(before, now, after, {"U2": "U7"}) == []
 
     def test_notes_are_left_out(self):
         after = circuit(*I2C)
@@ -93,3 +105,26 @@ class TestDrafts:
 def test_a_finding_is_saved_and_read():
     finding = Finding("rule", "error", "It is wrong.", ("because",), ("U1",), ("GND",), "Do this.")
     assert Finding.from_dict(finding.to_dict()) == finding
+
+
+@pytest.mark.parametrize("rules, looks", [((), False), ((-1, -2, -6), False), ((-1,) * 4, True), ((-1, -3), True), ((-7,), True)])
+def test_a_few_untidy_texts_are_left_to_the_user(rules, looks):
+    marks = [Issue("warning", "", (), (), 0, 0, key=(rule, frozenset({str(number)}))) for number, rule in enumerate(rules)]
+    design = Design(Path("a.kicad_sch"))
+    draft = Draft("d1", design, ["Add R1"], [], ChangeSet(), {}, [], [], 0, only_nets=["GND"], hard_to_read=marks)
+    assert draft.needs_a_look is looks
+    # Whoever only moves symbols does it for the looks.
+    draft.edits = [{"action": "move_symbol", "reference": "R1", "x": 10}]
+    assert draft.needs_a_look is bool(rules)
+
+
+def test_a_draft_says_why_it_is_not_shown():
+    issue = Issue("error", "Pin not connected", (), (), 0, 0)
+    finding = Finding("led-current-limit", "error", "D1 has no resistor.")
+    draft = Draft(
+        "d1", Design(Path("a.kicad_sch")), ["Add D1"], ["Note"], ChangeSet(), {("D1", "1"): ("", "GND")}, [issue], [], 1,
+        hard_to_read=[Issue("warning", "A wire runs through a symbol", (), (), 0, 0, key=(-5, frozenset({"a"})))], design_issues=[finding],
+    )
+    assert draft.reasons_to_look() == [
+        "new ERC findings", "an error in design_issues", "something in hard_to_read", "warnings", "nets that change although nets was not given",
+    ]

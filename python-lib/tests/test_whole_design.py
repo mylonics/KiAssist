@@ -14,7 +14,10 @@ from kiassist_utils import validation
 from kiassist_utils.context.project_context import get_raw_context
 from kiassist_utils.kicad.circuit import read_circuit, rough_circuit
 from kiassist_utils.kicad.design import KiCadError, find_design
+from kiassist_utils.kicad.drafts import drafts
 from kiassist_utils.mcp_server import in_process_call
+
+from .kicad_drawings import write_settings
 
 ROOT = "11111111-0000-0000-0000-000000000000"
 LIBRARY = """(lib_symbols
@@ -164,6 +167,56 @@ def test_erc_says_which_supply_a_power_symbol_is(project, monkeypatch):
 def test_the_prompt_names_the_sheet_of_a_part(project):
     text = get_raw_context(project)
     assert "| R10 | 4k7 |  | R_0402_1005Metric | /Right/ |" in text and "(3 components)" in text
+
+
+def test_a_part_with_several_units_counts_once(tmp_path):
+    units = "".join(
+        f'(symbol (lib_id "A:Dual") (at {unit}0 0 0) (unit {unit}) (property "Reference" "U1") (property "Value" "Dual"))' for unit in (1, 2, 3)
+    )
+    (tmp_path / "a.kicad_pro").write_text("{}")
+    (tmp_path / "a.kicad_sch").write_text(f'(kicad_sch (version 20250114) (generator "eeschema") {units})')
+    assert "`a.kicad_sch` — 1 component(s)" in get_raw_context(tmp_path / "a.kicad_pro")
+
+
+def test_every_part_without_a_number_counts(tmp_path):
+    parts = "".join(
+        f'(symbol (lib_id "A:R") (at {n}0 0 0) (unit 1) (uuid "{n}") (property "Reference" "R?") (property "Value" "1k"))' for n in (1, 2, 3)
+    )
+    (tmp_path / "a.kicad_pro").write_text("{}")
+    (tmp_path / "a.kicad_sch").write_text(f'(kicad_sch (version 20250114) (generator "eeschema") {parts})')
+    assert "`a.kicad_sch` \u2014 3 component(s)" in get_raw_context(tmp_path / "a.kicad_pro")
+
+
+@pytest.mark.kicad
+def test_a_part_that_is_added_to_a_sheet_that_is_used_twice(project, tmp_path, monkeypatch):
+    """KiCad gives both the same reference, and it is still clear which symbol is meant."""
+    home = tmp_path / "settings"
+    home.mkdir()
+    monkeypatch.setenv("KICAD_CONFIG_HOME", str(write_settings(home, ("Device", "power"), ())))
+    changes = [
+        {"action": "add_symbol", "lib_id": "Device:C", "name": "c", "value": "1uF", "sheet": "/Left/", "x": 130, "y": 50},
+        {"action": "connect", "pins": ["c.1"], "net": "SUPPLY"},
+    ]
+    draft = drafts.make(str(project), changes)
+    assert "appears there too" in draft.notes[0] and draft.nets == {("C1", "1"): ("", "SUPPLY")}
+    drafts.place(draft.id)
+    # It is there twice at once, not only after the files are read again.
+    assert read_circuit(project).parts["C1"].shared_by == 2
+    drafts.place(drafts.make(str(project), [{"action": "renumber", "by": "missing"}], []).id)
+    parts = read_circuit(project).parts
+    assert {name: part.sheet for name, part in parts.items() if part.value == "1uF"} == {"C1": "/Left/", "C2": "/Right/"}
+
+
+@pytest.mark.kicad
+def test_each_use_of_a_sheet_gets_its_own_numbers(project):
+    """The same symbol is there twice."""
+    sheet = project / "sheets" / "channel.kicad_sch"
+    sheet.write_text(sheet.read_text().replace('"R2"', '"R?"').replace('"R10"', '"R?"'))
+    draft = drafts.make(str(project), [{"action": "renumber", "by": "missing"}], [])
+    assert draft.sentences == ["Give a number to 2 parts: R2 (4k7), R3 (4k7)"] and draft.nets == {}
+    drafts.place(draft.id)
+    parts = read_circuit(project).parts
+    assert {name: (part.sheet, part.shared_by) for name, part in parts.items()} == {"R1": ("/", 1), "R2": ("/Left/", 1), "R3": ("/Right/", 1)}
 
 
 @pytest.mark.kicad

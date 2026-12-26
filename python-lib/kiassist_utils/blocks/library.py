@@ -173,6 +173,13 @@ class Parameter:
             raise BlockError(f"{self.name} must be true or false, not {given!r}.")
         return value
 
+    def usual(self) -> str:
+        """Return the choices, or what it is when nobody says it."""
+        if self.choices:
+            return ", ".join(self.shown(choice) for choice in self.choices)
+        given = self.example if self.required else self.default
+        return ", ".join(map(str, given)) if isinstance(given, (list, tuple)) else "none" if given is None else str(given)
+
     def to_dict(self) -> Dict[str, Any]:
         found: Dict[str, Any] = {"name": self.name, "description": self.description}
         if self.required:
@@ -212,6 +219,12 @@ class Port:
 
 
 # ------------------------------------------------------------------ blocks
+
+
+#: What models call a parameter that has another name in a block.
+_SAME = {
+    "value": ("capacitance", "resistance"), "package": ("size",), "footprint": ("size",), "quantity": ("count",), "number": ("count",),
+}
 
 
 @dataclass(frozen=True)
@@ -341,10 +354,14 @@ class Block:
     def _values(self, given: Mapping[str, Any], nets: Mapping[str, str]) -> Tuple[Dict[str, Any], List[str]]:
         """Return the value of each parameter, and the defaults that were used."""
         known = [parameter.name for parameter in self.parameters]
+        meant = {
+            name: same[0] for name in given
+            if name not in known and len(same := [one for one in _SAME.get(name, ()) if one in known and one not in given]) == 1
+        }
+        given = {meant.get(name, name): value for name, value in given.items()}
         if unknown := [name for name in given if name not in known]:
-            raise BlockError(
-                f"{self.name} has no parameter {unknown[0]!r}. Its parameters are {', '.join(known) or 'none'}."
-            )
+            shown = "; ".join(f"{parameter.name} ({parameter.usual()})" for parameter in self.parameters)
+            raise BlockError(f"{self.name} has no parameter {unknown[0]!r}. Its parameters are {shown or 'none'}.")
         values, assumed = {}, []
         for parameter in self.parameters:
             name = parameter.name

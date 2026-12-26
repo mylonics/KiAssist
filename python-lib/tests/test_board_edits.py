@@ -8,9 +8,10 @@ from pathlib import Path
 
 import pytest
 
+from kiassist_utils.kicad import drafts as drafts_module
 from kiassist_utils.kicad.board_edits import BoardEditor
 from kiassist_utils.kicad.drafts import drafts
-from kiassist_utils.kicad.session import windowless
+from kiassist_utils.kicad.session import KiCadError, windowless
 from kiassist_utils.kicad.symbol_items import EditError
 from kiassist_utils.kicad_parser.pcb import PCBBoard
 
@@ -117,3 +118,78 @@ def test_an_exchanged_part_keeps_its_place(board):
     after = PCBBoard.load(board)
     assert after.get_footprint("R2").position == before
     assert len(after.footprints) == len(PCBBoard.load(REFERENCE / "kicad11.kicad_pcb").footprints)
+
+
+CAPACITOR = [
+    {"action": "add_symbol", "lib_id": "Device:C", "name": "cap", "near": "U1", "value": "100nF",
+     "footprint": "Capacitor_SMD:C_0603_1608Metric"},
+    {"action": "connect", "pins": ["cap.1"], "net": "+5V"}, {"action": "connect", "pins": ["cap.2"], "net": "GND"},
+]
+UPDATE = {"action": "update_from_schematic"}
+
+
+class TestUpdateWithMore:
+    @pytest.fixture
+    def newer(self, board) -> Path:
+        """The board, with a capacitor that is only in the schematic."""
+        drafts.place(drafts.make(str(board.with_suffix(".kicad_sch")), CAPACITOR).id)
+        return board
+
+    def test_a_new_part_is_placed_in_the_same_draft(self, newer):
+        alone = drafts.make(str(newer), [UPDATE])
+        assert any("corner of the page" in note for note in alone.notes) and len(alone.waiting) == 1
+        draft = drafts.make(str(newer), [UPDATE, {"action": "move_footprint", "reference": "C1", "near": "U1.8"}])
+        assert draft.sentences[0] == "Add C1 from the schematic" and draft.sentences[-1].startswith("Move C1")
+        assert not draft.waiting and not any("corner of the page" in note for note in draft.notes)
+        assert len(draft.pictures) == 1 and not draft.to_dict()["can_skip"]
+        # What is not routed yet is no mistake, and no other placement of the part is there to compare with.
+        assert "2 connections of the new parts are not routed yet." in draft.notes
+        assert not [issue for issue in draft.new_issues if issue.message.startswith("Missing connection")]
+        assert len(draft.about) == 1 and draft.about[0].startswith("The connections are ")
+        before = newer.read_bytes()
+        drafts.place(draft.id)
+        parts = {part.reference: part.position for part in PCBBoard.load(newer).footprints}
+        assert math.dist((parts["C1"].x, parts["C1"].y), (parts["U1"].x, parts["U1"].y)) < 15
+        restarted = drafts_module.DraftStore()
+        assert not restarted.get(draft.id).waiting and len(restarted.before_pictures(draft.id)) == 1
+        drafts.undo(draft.id)
+        assert newer.read_bytes() == before
+
+    def test_parts_that_nobody_placed_are_named(self, newer):
+        drafts.place(drafts.make(str(newer.with_suffix(".kicad_sch")), CAPACITOR).id)
+        draft = drafts.make(str(newer), [UPDATE, {"action": "move_footprint", "reference": "C2", "near": "U1.8"}])
+        assert draft.notes[0].startswith("C1 is still at the corner of the page.") and len(draft.pictures) == 2
+        drafts.place(draft.id)
+        restarted = drafts_module.DraftStore()
+        assert len(restarted.get(draft.id).waiting) == 1 and len(restarted.before_pictures(draft.id)) == 2
+
+    def test_an_update_that_changes_nothing_is_not_mentioned(self, board):
+        draft = drafts.make(str(board), [UPDATE, {"action": "set_track_width", "nets": ["+5V"], "width": 0.8}])
+        assert draft.sentences == ["Make 2 tracks of +5V 0.8 mm wide instead of 0.2 mm"]
+
+    @pytest.mark.parametrize("changes, message", [
+        ([{"action": "move_footprint", "reference": "U1", "x": 1, "y": 1}, UPDATE], "has to be the first change"),
+        ([UPDATE, UPDATE], "only once"),
+        ([UPDATE, {"action": "move_footprint", "reference": "C9", "x": 1, "y": 1}], r"Change 2 \(move_footprint\): There is no part 'C9'"),
+    ])
+    def test_what_is_wrong(self, board, changes, message):
+        with pytest.raises(KiCadError, match=message):
+            drafts.make(str(board), changes)
+
+    def test_while_the_board_is_open(self, newer, monkeypatch):
+        """KiCad makes the update there itself, so the rest has to wait."""
+        both = [UPDATE, {"action": "move_footprint", "reference": "C1", "near": "U1.8"}]
+        made_before = drafts.make(str(newer), both)
+        monkeypatch.setattr(drafts_module, "editor_of", lambda design: object())
+        draft = drafts.make(str(newer), both)
+        assert not any("Move" in said for said in draft.sentences) and len(draft.edits) == 1
+        assert draft.notes[-1].startswith("The board is open in KiCad") and draft.needs_a_look
+        with pytest.raises(KiCadError, match="opened in KiCad since this draft"):
+            drafts.place(made_before.id)
+
+
+def test_a_board_without_an_outline_has_no_new_error(board):
+    """KiCad reports it in the middle of the parts, which is another place once one of them moves."""
+    assert "gr_" not in board.read_text(encoding="utf-8")
+    move = drafts.make(str(board), [{"action": "move_footprint", "reference": "U1", "x": 170, "y": 150}])
+    assert move.issue_count and not [issue for issue in move.new_issues + move.fixed_issues if "outline" in issue.message]

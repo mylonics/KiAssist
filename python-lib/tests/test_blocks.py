@@ -18,6 +18,7 @@ from kiassist_utils.importer.pin_pads import footprint_pad_numbers
 from kiassist_utils.kicad.drafts import drafts
 from kiassist_utils.kicad.legibility import check_legibility
 from kiassist_utils.kicad.schematic_edits import pin_nets
+from kiassist_utils.kicad.values import parse_value
 
 from .kicad_drawings import empty_schematic, libraries, opened, write_settings
 
@@ -152,13 +153,19 @@ class TestExpand:
         names = [part["name"] for part in blocks.expand("decoupling", {"count": 2, "bulk": "none"})[0][0]["parts"]]
         assert names == ["c1", "c2"]
 
+    def test_a_parameter_by_the_name_that_models_give_it(self):
+        named = blocks.expand("decoupling", {"quantity": 2, "value": "1uF", "package": "0603"})[0]
+        assert named == blocks.expand("decoupling", {"count": 2, "capacitance": "1uF", "size": "0603"})[0]
+        with pytest.raises(BlockError, match="no parameter 'value'"):  # both are given, so it is something else
+            blocks.expand("decoupling", {"value": "1uF", "capacitance": "100nF"})
+
     @pytest.mark.parametrize("parameters, ports, message", [
         ({}, {}, "vin is missing: Voltage at the input. For example '12V'"),
         ({"vin": "lots"}, {}, "vin must be a value such as '12V', not 'lots'"),
         ({"vin": "12A"}, {}, "vin is in V, but '12A' is in A"),
         ({"vin": "48V"}, {}, "vin must be at most 24V, not 48V"),
         ({"vin": 0.5}, {}, "500mV is too low"),
-        ({"vin": "12V", "vout": 3}, {}, "has no parameter 'vout'. Its parameters are vin, current"),
+        ({"vin": "12V", "vout": 3}, {}, r"has no parameter 'vout'. Its parameters are vin \(12V\); current \(1mA\); pairs \(1\); size \(0402, 0603\); .*lines \(A, B\)"),
         ({"vin": "12V", "size": "1206"}, {}, "size must be one of 0402, 0603, not '1206'"),
         ({"vin": "12V", "pairs": 1.5}, {}, "pairs must be a whole number"),
         ({"vin": "12V", "pairs": 4}, {}, "pairs must be at least 1 and at most 3, not 4"),
@@ -257,7 +264,7 @@ class TestBuiltIn:
         ("led-indicator", {"color": "red", "current": "10mA"}, {"IN": "+5V"}, {"r": "330"}),
         ("led-indicator", {"forward": "2.8V", "current": "1mA"}, {"IN": "+3V3"}, {"r": "560"}),
         ("i2c-pull-ups", {"capacitance": "200pF"}, {}, {"r1": "1.2k", "r2": "1.2k"}),
-        ("resistor-divider", {"vin": "10V", "vout": "1V"}, {}, {"r1": "90.9k", "r2": "10k"}),
+        ("resistor-divider", {"vin": "10V", "vout": "1V"}, {}, {"r1": "93.1k", "r2": "10k"}),
         ("rc-low-pass", {"cutoff": "10kHz", "resistance": "1k"}, {}, {"r": "1.1k", "c": "15nF"}),
         ("crystal", {"load": "18pF"}, {}, {"c1": "27pF", "c2": "27pF"}),
     ])
@@ -280,6 +287,14 @@ class TestBuiltIn:
     def test_limits(self, name, parameters, message):
         with pytest.raises(BlockError, match=message):
             blocks.expand(name, parameters)
+
+    @pytest.mark.parametrize("vin", [5, 12, 48])
+    @pytest.mark.parametrize("vout", [0.6, 1.1, 1.8, 3.3])
+    def test_divider_stays_below_what_an_adc_takes(self, vin, vout):
+        [change], notes = blocks.expand("resistor-divider", {"vin": f"{vin}V", "vout": f"{vout}V"})
+        r1, r2 = (parse_value(part["value"]) for part in change["parts"])
+        assert 0.95 * vout < vin * r2 / (r1 + r2) < vin * r2 * 1.01 / (r1 * 0.99 + r2 * 1.01) <= vout
+        assert "highest output voltage with resistors of 1 %" in " ".join(notes)
 
     def test_zener_only_where_the_gate_needs_it(self):
         def parts(**ports: str) -> List[str]:

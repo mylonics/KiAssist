@@ -18,6 +18,7 @@ from ..config_store import kiassist_home
 from .board_rules import RuleSet
 from .changeset import ChangeSet, Item
 from .checks import Issue
+from .design_setup import DesignSetup
 from .findings import Finding
 from .pictures import Picture
 
@@ -83,11 +84,13 @@ def save(draft: Any) -> None:
         "fixed_issues": [_issue(issue) for issue in draft.fixed_issues],
         "design_issues": [finding.to_dict() for finding in draft.design_issues],
         "issue_count": draft.issue_count, "sync": bool(draft.sync),
+        "waiting": [item.id for item in draft.waiting], "edits": draft.edits,
         "sheets": {key: list(sheet) for key, sheet in draft.sheets.items()},
         "created": [_item(item) for item in changes.created], "removed": [_item(item) for item in changes.removed],
         "updated": [[_item(before), _item(after)] for before, after in changes.updated],
         "placed": [_item(item) for item in draft.placed],
         "rules": [rules.to_dict() for rules in draft.rules] if draft.rules else None,
+        "setup": [setup.to_dict() for setup in draft.setup] if draft.setup else None,
         "pictures": [
             {"title": p.title, "width": p.width, "height": p.height, "view": p.view, "marks": p.marks}
             for p in draft.pictures
@@ -142,10 +145,13 @@ def load(draft_id: str) -> Optional[Any]:
         def items(entries: Iterable[Dict[str, str]]) -> List[Item]:
             return [_item_from(entry, design.is_board) for entry in entries]
 
+        created = items(saved["created"])
+        # Those of an earlier version are the update alone, which leaves every new part at the corner.
+        waiting = set(saved.get("waiting", [item.id for item in created if saved["sync"] and item.kind == "FootprintInstance"]))
         return Draft(
             id=saved["id"], design=design, sentences=saved["sentences"], notes=saved["notes"],
             changes=ChangeSet(
-                tuple(items(saved["created"])), tuple(items(saved["removed"])),
+                tuple(created), tuple(items(saved["removed"])),
                 tuple(tuple(items(pair)) for pair in saved["updated"]),
             ),
             nets={(reference, pin): (old, new) for reference, pin, old, new in saved["nets"]},
@@ -157,6 +163,8 @@ def load(draft_id: str) -> Optional[Any]:
             before=files["before"], after=files["after"], placed=items(saved["placed"]),
             only_nets=saved["only_nets"], left_out=saved["left_out"], state=saved["state"],
             rules=tuple(RuleSet.from_dict(one) for one in saved["rules"]) if saved.get("rules") else None,
+            setup=tuple(DesignSetup.from_dict(one) for one in saved["setup"]) if saved.get("setup") else None,
+            waiting=[item for item in created if item.id in waiting], edits=saved.get("edits", []),
         )
     except (OSError, ValueError, KeyError, TypeError, AssertionError, zipfile.BadZipFile) as exc:
         logger.warning("Draft %s could not be read: %s", draft_id, exc)

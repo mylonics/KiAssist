@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..kicad.design import current_file
-from ..kicad.circuit import Circuit, Part, Pin, look_at
+from ..kicad.circuit import Circuit, Part, Pin, has_number, look_at
 from ..kicad.session import KiCadError
 from .design_text import net_lines, part_lines
 
@@ -753,10 +753,11 @@ def _collect_hierarchy(
         lines.append(f"{indent}- `{rel_path}` *(parse error: {exc})*")
         return
 
-    # Count symbols (excluding power symbols which have refs starting with #)
+    # Count parts (excluding power symbols which have refs starting with #).  Units of a part count once, but every "R?".
     real_symbols = [s for s in sch.symbols if not s.reference.startswith("#")]
+    parts = {(s.reference, "" if has_number(s.reference) else str(s.uuid)) for s in real_symbols}
     lines.append(
-        f"{indent}- `{rel_path}` — {len(real_symbols)} component(s), "
+        f"{indent}- `{rel_path}` — {len(parts)} component(s), "
         f"{len(sch.wires)} wire(s), {len(sch.sheets)} sub-sheet(s)"
     )
 

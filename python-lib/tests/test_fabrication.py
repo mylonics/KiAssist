@@ -15,7 +15,7 @@ import pytest
 
 from kiassist_utils.kicad import fabrication, order_check
 from kiassist_utils.kicad.bom import Offer, bill_of_materials
-from kiassist_utils.kicad.circuit import Circuit, Part
+from kiassist_utils.kicad.circuit import Circuit, Part, Place
 from kiassist_utils.kicad.design import Design
 from kiassist_utils.kicad.fabrication import NotReady, PackageOptions, make_package
 from kiassist_utils.kicad.order_check import STANDARD_LIMITS, Content, Gate, GateItem, check_for_order
@@ -130,6 +130,9 @@ def test_parts_that_cannot_be_bought():
     assert (fine.status, fine.message) == ("ok", "Every part has a part number and is in stock.")
     # Prices for another version of the design say nothing about this one.
     _, not_checked = order_check._part_items(Circuit([Part("R1", fields={"MPN": "X"})]), bom)
+    twice = Part("R1", fields={"MPN": "X"}, places=(Place("/", 10, 10), Place("/", 20, 10)))
+    [shared], _ = order_check._part_items(Circuit([twice]), None)
+    assert (shared.status, shared.evidence) == ("blocker", ("R1: 2 parts",))
     assert "another version" in not_checked[0]
 
 

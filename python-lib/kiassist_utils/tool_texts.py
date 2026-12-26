@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import re
 from types import MappingProxyType
-from typing import Any, Callable, Dict, List, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 from urllib.parse import urlsplit
 
 from .chat_tools import ASK_USER_NAME, PROPOSE_PLAN_NAME, UPDATE_PLAN_NAME
@@ -71,6 +71,7 @@ _RUNNING: Dict[str, str] = {
     "design_bench_plan": "Planning the first tests",
     "part_check_pins": "Comparing the part with its datasheet",
     "design_bom": "Listing the parts to buy",
+    "design_bom_file": "Saving the parts list",
     "design_compare": "Comparing versions",
     "order_check": "Checking the board for an order",
     "order_files": "Making the files for the order",
@@ -148,6 +149,15 @@ _CHANGES: Dict[str, Callable[[Mapping[str, Any]], str]] = {
     "set_net_class": lambda c: f"set the net class {_short(c['name'], 24)}",
     "add_outline": lambda c: "draw the outline",
     "add_zone": lambda c: f"fill copper for {_short(c['net'], 24)}",
+    "move_footprint": lambda c: f"move {_names(c.get('references') or c.get('reference'))}",
+    "renumber": lambda c: (
+        "number the parts that have none" if c.get("by") == "missing" else f"renumber {_names(c.get('references') or c.get('prefix')) or 'the parts'}"
+    ),
+    "set_title_block": lambda c: "fill in the title block",
+    "add_text": lambda c: f"write {_quoted(c['text'])}",
+    "set_copper_layers": lambda c: f"make it {c['count']} copper layers",
+    "stitch_vias": lambda c: f"join the copper of {_short(c['net'], 24)} with vias",
+    "lock": lambda c: f"{'unlock' if c.get('locked') is False else 'lock'} {_names(c['references'])}",
     "set_track_width": lambda c: f"set the width of {_names(c.get('nets') or c.get('net')) or 'tracks'}",
 }
 
@@ -270,7 +280,9 @@ def _status(data: Mapping[str, Any]) -> str:
 def _draft(data: Mapping[str, Any]) -> str:
     changes = data.get("changes") or []
     new: List[Any] = [*(data.get("new_issues") or []), *(data.get("design_issues") or [])]
-    return f"{count(len(changes), 'change')}, {count(len(new), 'new finding') if new else 'nothing new in the check'}"
+    unclear = len(data.get("hard_to_read") or [])
+    return f"{count(len(changes), 'change')}, {count(len(new), 'new finding') if new else 'nothing new in the check'}" + (
+        f", {count(unclear, 'thing')} hard to read" if unclear else "")
 
 
 def _datasheet(data: Mapping[str, Any]) -> str:
@@ -348,6 +360,7 @@ _DONE: Dict[str, Callable[[Any], str]] = {
     "board_fit_print": lambda d: ", ".join(str(file).replace("\\", "/").rsplit("/", 1)[-1] for file in d["files"]),
     "router_install": lambda d: f"{d['name']} {d['version']} is ready",
     "design_bom": lambda d: count(d["part_count"], "part"),
+    "design_bom_file": lambda d: _file(d["file"]),
     "design_compare": lambda d: "Nothing changed" if d["same"] else count(len(d["schematic"]) + len(d["board"]), "change"),
     "order_check": lambda d: d["summary"],
     "order_files": lambda d: d["summary"],
@@ -396,3 +409,37 @@ def outcome(name: str, content: str, is_error: bool, arguments: Mapping[str, Any
     except (KeyError, TypeError, AttributeError):
         pass  # cut into pages, or a shape this does not know
     return "Done"
+
+
+#: What the model does with the answer of a tool, where that is more than going through it.
+_NEXT = {
+    LOAD_SKILL_NAME: "Following the instructions",
+    LOAD_TOOLS_NAME: "Going on with the new tools",
+    ASK_USER_NAME: "Going on with your answer",
+    PROPOSE_PLAN_NAME: "Going on with your answer",
+    UPDATE_PLAN_NAME: "Going on with the plan",
+    "kicad_place": "The change is in the design, looking at what is left to do",
+    "kicad_undo": "The change is taken back, looking at what is left to do",
+}
+
+
+def considering(steps: Sequence[Mapping[str, Any]]) -> str:
+    """Return what the model has before it after *steps*, the calls that it just got the answers to.
+
+    Some models are silent for seconds then, before they write the next word.
+    """
+    if not steps:
+        return ""
+    last = steps[-1]
+    if last["is_error"]:
+        if str(last.get("result", "")).startswith("You declined"):
+            return "Going on with your answer"
+        return "Looking at what did not work"
+    if last["name"] in _NEXT:
+        return _NEXT[last["name"]]
+    if len(steps) > 1:
+        return f"Going through {len(steps)} results"
+    found = str(last.get("result", ""))
+    if last["name"] == "kicad_draft":  # else the user would have it already
+        return _short(f"Looking at the draft again: {found}", _LABEL_CHARS)
+    return _short(f"Going through the result: {found}", _LABEL_CHARS) if found not in ("", "Done", "Read") else "Going through the result"

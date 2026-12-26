@@ -47,7 +47,7 @@ class TestToolList:
     def test_only_the_chat_asks_the_user_about_a_draft_at_once(self):
         plain = {"name": "kicad_draft", "description": "Work it out.\n", "inputSchema": {"properties": {"path": {}}, "required": ["path"]}}
         [tool] = [tool for tool in build_tool_list([plain]) if tool["name"] == "kicad_draft"]
-        assert "goes to\nthe user at once" in tool["description"] and list(tool["inputSchema"]["properties"]) == ["path", "place"]
+        assert "goes to the user at once" in " ".join(tool["description"].split()) and list(tool["inputSchema"]["properties"]) == ["path", "place"]
         assert tool["inputSchema"]["required"] == ["path"]
         assert list(plain["inputSchema"]["properties"]) == ["path"]
 
@@ -146,7 +146,7 @@ class TestInstructionsAreUpToDate:
     @pytest.mark.parametrize("name", sorted(TEXTS))
     def test_names_in_code_marks_exist(self, name):
         known = {*RULES, *CHAT_TOOLS, *GROUPS, "lib_id", "new_issues", "design_issues", "fixed_issues", "not_checked", "hard_to_read", "power_in", "power_out",
-                 "open_collector", "no_connect", "near", "name", "kind", "footprint", "tracks_of", "references", "between_copper", "coplanar_gap"}
+                 "open_collector", "no_connect", "near", "name", "kind", "footprint", "tracks_of", "references", "between_copper", "coplanar_gap", "not_placed"}
         arguments = {key for tool in asyncio.run(mcp_server.mcp.list_tools()) for key in tool.inputSchema["properties"]}
         used = set(re.findall(r"`([a-z]+(?:_[a-z]+)+)`", self.TEXTS[name]))
         assert used <= known | self.ACTIONS | set(HINTS) | arguments

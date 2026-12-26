@@ -26,6 +26,10 @@ _LETTERS = 1.0
 #: So many crossings make a wire hard to follow.
 _MANY_CROSSINGS = 4
 
+#: The findings that only make a drawing less tidy: texts on each other, on a
+#: symbol or crossed by a wire.  With all others something can be misread.
+UNTIDY = frozenset({-1, -2, -6})
+
 _WIRE, _BUS = 1, 2  # kiapi's SchematicLineType
 
 

@@ -141,12 +141,14 @@ class _Style:
     #: them get a label there, and the parts stand in rows below.
     most_hung: int = 3
     grounds_first: bool = False  #: other parts keep clear of the ground symbols at a part
+    #: The symbol of a supply comes before the parts on the pins below, as with a PWR_FLAG on each pin of a connector.
+    supplies_first: bool = False
 
 
 #: Tried in this order until every name has a free place.
 _STYLES = tuple(
-    _Style(gap, most_hung, grounds_first)
-    for most_hung, grounds_first in ((3, False), (3, True), (0, True)) for gap in (5, 10)
+    _Style(gap, most_hung, *first)
+    for most_hung, *first in ((3, False), (3, True), (0, True), (3, False, True)) for gap in (5, 10)
 )
 
 
@@ -766,6 +768,9 @@ class _Drawing:
         for lane in sorted(lanes, key=lambda lane: lane.y):
             if lane in busy:
                 self._hang_all(lane, _UP)
+                if self.style.supplies_first and self.nets[lane.net].kind == "supply":
+                    busy.remove(lane)
+                    self._carry_on(lane)
             elif self.nets[lane.net].kind == "supply":
                 self._end(lane)
         for lane in busy:

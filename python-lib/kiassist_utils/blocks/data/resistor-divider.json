@@ -12,7 +12,7 @@
     },
     {
       "name": "vout",
-      "description": "Voltage at the output for that input",
+      "description": "Voltage at the output for that input. It stays below this, also with resistors of 1 %",
       "unit": "V",
       "default": "3V"
     },
@@ -65,7 +65,7 @@
     },
     {
       "name": "r1",
-      "formula": "e96(r2 * (vin - vout) / vout)",
+      "formula": "e96(r2 * 1.01 * (vin - vout) / vout / 0.99, 'up')",
       "unit": "Ω",
       "description": "upper resistor"
     },
@@ -80,6 +80,12 @@
       "formula": "r1 * r2 / (r1 + r2)",
       "unit": "Ω",
       "description": "source resistance"
+    },
+    {
+      "name": "highest",
+      "formula": "vin * r2 * 1.01 / (r1 * 0.99 + r2 * 1.01)",
+      "unit": "V",
+      "description": "highest output voltage with resistors of 1 %"
     }
   ],
   "changes": [
@@ -147,7 +153,7 @@
   ],
   "notes": [
     "What is connected to {OUT} must have a much higher resistance than {source:Ω}. An ADC may need a capacitor there or a longer sampling time.",
-    "The input must not rise above {vin:V}, or the output goes above {vout:V}.",
+    "The input must not rise above {vin:V}, or the output can go above {vout:V}.",
     {
       "when": "filter",
       "items": [

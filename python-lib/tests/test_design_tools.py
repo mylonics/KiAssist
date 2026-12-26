@@ -12,6 +12,7 @@ import pytest
 
 from kiassist_utils import datasheets, mcp_server
 from kiassist_utils.datasheets import Datasheet
+from kiassist_utils.kicad import bom as bom_module
 from kiassist_utils.kicad.bom import bill_of_materials
 from kiassist_utils.kicad.circuit import Circuit, Part, Pin
 from kiassist_utils.kicad.fabrication import NotReady
@@ -198,6 +199,22 @@ class TestOrder:
         data = call("design_bom", path=schematic, boards=5)["data"]
         assert data["lines"][0]["needed"] == 5 and outcome("design_bom", json.dumps({"data": data}), False) == "2 parts"
 
+    def test_the_parts_as_a_file(self, schematic, monkeypatch):
+        monkeypatch.setattr(bom_module, "read_bom", lambda path, boards, prices, progress: bill_of_materials(CIRCUIT, boards))
+        folder = Path(schematic).parent
+        first = call("design_bom_file", path=schematic, boards=5)
+        file = Path(first["data"]["file"])
+        assert file.parent == folder and file.name.endswith("_bom.csv") and "Screw_Terminal" in file.read_text("utf-8-sig")
+        assert first["data"]["part_count"] == 2 and "lines" not in first["data"]
+        assert outcome("design_bom_file", json.dumps(first), False) == file.name
+        # Its own file is replaced, one with other columns is not.
+        assert call("design_bom_file", path=schematic)["data"]["file"] == str(file)
+        file.write_text("Mine,Costs\nR1,2\n")
+        second = Path(call("design_bom_file", path=schematic)["data"]["file"])
+        assert second.name.endswith("_bom_kiassist.csv") and file.read_text() == "Mine,Costs\nR1,2\n"
+        assert call("design_bom_file", path=schematic)["data"]["file"] == str(second)
+        assert review("design_bom_file", {"path": schematic}).access is Access.WRITE
+
     def test_a_blocker(self, schematic, monkeypatch):
         gate = Gate(
             "board", "", [GateItem("unrouted-1", "blocker", "5 connections are not routed.")], [], STANDARD_LIMITS[2],
@@ -217,6 +234,6 @@ class TestOrder:
     def test_only_kicad_files(self, tmp_path):
         for tool in (
             "design_bom", "order_check", "order_files", "design_compare", "simulate_circuit", "design_bench_plan",
-            "pcb_get_rules", "pcb_score_placement", "board_fit_print",
+            "pcb_get_rules", "pcb_score_placement", "board_fit_print", "design_bom_file",
         ):
             assert call(tool, path=str(tmp_path / "notes.txt"))["status"] == "error"

@@ -67,14 +67,20 @@ def _net_names(schematic: Any) -> Dict[Tuple[SheetKey, str], str]:
     }
 
 
-def _pin_nets(schematic: Any, names: Mapping[Tuple[SheetKey, str], str]) -> PinNets:
-    nets: PinNets = {}
+def nets_of_symbols(schematic: Any, names: Optional[Mapping[Tuple[SheetKey, str], str]] = None) -> Dict[Tuple[SheetKey, str, str, str], str]:
+    """Return the net of every pin, by the sheet and id of its symbol, the reference and the number of the pin."""
+    names = _net_names(schematic) if names is None else names
+    nets = {}
     for symbol in schematic.get_symbols():
         key = sheet_key(symbol.path)
         for pin in symbol.definition.pins:
             if (name := names.get((key, pin.id.value))) is not None:
-                nets[symbol.reference, pin.number] = name
+                nets[key, symbol.id.value, symbol.reference, pin.number] = name
     return nets
+
+
+def _pin_nets(schematic: Any, names: Mapping[Tuple[SheetKey, str], str]) -> PinNets:
+    return {(reference, number): net for (_, _, reference, number), net in nets_of_symbols(schematic, names).items()}
 
 
 def pin_nets(schematic: Any) -> PinNets:
@@ -213,14 +219,14 @@ class Rewiring:
     notes: List[str]
     #: Names that KiAssist gave to nets which had none.
     own_names: List[str]
-    #: The parts that were exchanged, with the old pin by the new one that took its place.
-    _exchanged: List[Tuple[str, Dict[PinKey, PinKey]]]
+    #: The old references of parts that were exchanged or renamed, with the old pin by the new one that took its place.
+    _exchanged: List[Tuple[Set[str], Dict[PinKey, PinKey]]]
 
     def with_new_pins(self, nets: PinNets) -> PinNets:
-        """Return the *nets* from before the edits, with the pins that exchanged parts have now."""
-        for reference, pins in self._exchanged:
+        """Return the *nets* from before the edits, with the pins that exchanged and renamed parts have now."""
+        for references, pins in self._exchanged:
             taken = {new: nets[old] for new, old in pins.items() if old in nets}
-            nets = {**{pin: net for pin, net in nets.items() if pin[0] != reference}, **taken}
+            nets = {**{pin: net for pin, net in nets.items() if pin[0] not in references}, **taken}
         return nets
 
     # ------------------------------------------------------------- reading
@@ -379,23 +385,24 @@ class Rewiring:
         """Connect two pins on *net*, which has no name, by a label at each."""
         name = self._own_name(net)
         for end in (a, b):
-            self._label(sheet, name, end.position, "local", _spin(end), "passive")
+            self._label_pin(sheet, name, end)
         self.own_names.append(name)
         self.notes.append(f"No simple wire was free, so the net of {'.'.join(self._pin_key(a))} now has the label {name}.")
 
     def _wire_or_name(self, sheet: str, a: Pin, b: Pin) -> None:
-        """Connect two pins on a sheet by a wire, or by the name of their net where no simple one is free."""
+        """Connect two pins on a sheet by a wire, or by the name of their net where one would run through a part."""
         try:
-            self._wire_pins(sheet, a, b)
+            self._wire_pins(sheet, a, b, clean=True)
             return
         except EditError:
-            before = self._nets()
-            keys = {self._pin_key(pin): pin for pin in (a, b)}
-            nets = {key: net for key in keys if (net := before.pins.get(key, "")) and not net.startswith("unconnected-")}
-            named = [key for key, net in nets.items() if is_named(net)]
-            if len(named) > 1:
-                raise
-        if named:
+            pass
+        before = self._nets()
+        keys = {self._pin_key(pin): pin for pin in (a, b)}
+        nets = {key: net for key in keys if (net := before.pins.get(key, "")) and not net.startswith("unconnected-")}
+        named = [key for key, net in nets.items() if is_named(net)]
+        if len(named) > 1:
+            self._wire_pins(sheet, a, b)
+        elif named:
             other = next(pin for key, pin in keys.items() if key != named[0])
             self._name_here(sheet, other, nets[named[0]], before)
         else:
@@ -426,7 +433,7 @@ class Rewiring:
         ):
             kind = "local"
         shapes = {number: name for name, number in SHAPES.items()}
-        self._label(sheet, text, pin.position, kind, _spin(pin), shapes.get(shape, "passive"))
+        self._label_pin(sheet, text, pin, kind, shapes.get(shape, "passive"))
 
     # --------------------------------------------------------- whole parts
 
@@ -540,7 +547,7 @@ class Rewiring:
         back = {(reference, new): ((reference, old), links[old]) for new, old in takes.items() if old in links}
         self._put_back(back, before)
         moved = {old: new for new, (old, _) in back.items()}
-        self._exchanged.append((reference, {new: old for new, (old, _) in back.items()}))
+        self._exchanged.append(({reference}, {new: old for new, (old, _) in back.items()}))
         off = {(reference, pin.number) for pin in old_pins} - set(moved)
         self._hold_together(before, off)
         self._no_other_change(before, moved, off)
@@ -666,7 +673,7 @@ class Rewiring:
         for key in _in_order(set(pins) - inside):
             net = before.pins.get(key, "")
             if net in crossing:
-                self._label(target, crossing[net], places[key][1].position, "local", _spin(places[key][1]), "passive")
+                self._label_pin(target, crossing[net], places[key][1])
             elif is_named(net):
                 self._name_net(target, places[key][1], net)
         self._lead_out(source, target, before, crossing)
@@ -718,7 +725,7 @@ class Rewiring:
             outside = [pin for pin, was in before.pins.items() if was == net and places.get(pin, ("",))[0] == source]
             if outside and not is_named(net) and short(now[outside[0]]) != name:
                 place = places[_in_order(outside)[0]][1]
-                self._label(source, name, place.position, "local", _spin(place), "passive")
+                self._label_pin(source, name, place)
 
     # --------------------------------------------------------------- names
 
@@ -838,8 +845,3 @@ def _xy(place: Any) -> Tuple[int, int]:
 
 def _far(pin: Pin, point: Tuple[int, int]) -> int:
     return abs(pin.position[0] - point[0]) + abs(pin.position[1] - point[1])
-
-
-def _spin(pin: Pin) -> int:
-    """Return the way a label runs at a pin: away from the part."""
-    return {(-1, 0): 1, (0, -1): 2, (1, 0): 3, (0, 1): 4}.get(pin.outward, 3)

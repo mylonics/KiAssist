@@ -122,6 +122,27 @@ def test_lengths_of_tracks_by_net_and_layer():
         tracks_of(board, "/USB_X")
 
 
+def test_the_gap_of_a_pair():
+    def track(net: str, start: str, end: str, layer: str = "F.Cu", width: float = 0.2) -> str:
+        return f'(segment (start {start}) (end {end}) (width {width}) (layer "{layer}") (net "{net}"))'
+
+    parts = _part("U1", 0, 0, ("/D+", "/D-", "/CLK", "STOP"))
+    board = _board(
+        parts,
+        # Side by side for 30 mm, once in two pieces and drawn from the other end, then 10 mm apart by more.
+        track("/D+", "10 10", "40 10"), track("/D-", "40 10.4", "25 10.4"), track("/D-", "25 10.4", "10 10.4"),
+        track("/D+", "40 10", "50 10"), track("/D-", "40 10.7", "50 10.7"),
+        track("/D+", "60 10", "70 20", "B.Cu", 0.3), track("/D-", "60 10.7071", "70 20.7071", "B.Cu", 0.3),
+        track("/D+", "0 0", "5 9"), track("/D-", "0 3", "9 3"), track("/CLK", "10 11", "40 11"),
+    )
+    pairs = tracks_of(board)["pairs"]
+    assert pairs == tracks_of(board, "/D*")["pairs"] == [
+        {"nets": ["/D+", "/D-"], "layer": "F.Cu", "gap_mm": 0.2, "side_by_side_mm": 30, "elsewhere_gap_mm": [0.5]},
+        {"nets": ["/D+", "/D-"], "layer": "B.Cu", "gap_mm": pytest.approx(0.2, abs=0.001), "side_by_side_mm": pytest.approx(13.64, abs=0.01)},
+    ]
+    assert "pairs" not in tracks_of(_board(parts, track("/D+", "10 10", "40 10"), track("/CLK", "10 11", "40 11")))
+
+
 # ------------------------------------------------------------- free space
 
 

@@ -289,10 +289,11 @@ def bill_of_materials(circuit: Circuit, boards: int = 1, project_dir: str | os.P
         excluded=_grouped(excluded),
         boards=boards, project_dir=Path(project_dir) if project_dir else None,
     )
-    if unnumbered := [part.reference for part in parts if part.reference.endswith("?")]:
+    if shared := [part for part in parts if part.shared_by > 1]:
+        names = ", ".join(f"{part.reference} ({part.shared_by} parts)" for part in shared)
         bom.notes.append(
-            f"Some parts have no number yet ({', '.join(unnumbered)}), so they are counted as one. "
-            "Annotate the schematic in KiCad first."
+            f"Several parts have the same reference and are counted as one, so there are too few in this list: {names}. "
+            "Give each a number of its own first."
         )
     for part in parts:
         written = _text(part, _LCSC_FIELDS)
@@ -627,3 +628,19 @@ def to_csv(bom: Bom, style: str = "general") -> str:
     else:
         raise KiCadError(f"There is no list format {style!r}. Use general or jlcpcb.")
     return out.getvalue()
+
+
+def save_bom(path: str | os.PathLike, boards: int = 1, prices: bool = False, progress: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+    """Write the list as CSV into the folder of the project, in place of the one from before."""
+    bom = read_bom(path, boards, prices=prices, progress=progress)
+    content = to_csv(bom).encode("utf-8-sig")  # without the mark a spreadsheet shows \u00b5 and \u03a9 as two letters each
+    design = find_design(path)
+    file = design.folder / f"{design.root.stem}_bom.csv"
+    try:
+        if file.exists() and file.read_bytes().split(b"\n")[0] != content.split(b"\n")[0]:
+            file = file.with_name(f"{design.root.stem}_bom_kiassist.csv")  # the other one is not from here
+        file.write_bytes(content)
+    except OSError as exc:
+        raise KiCadError(f"{file.name} could not be written: {exc}. Is it open in another program?") from exc
+    found = bom.to_dict()
+    return {"file": str(file), **{key: found[key] for key in ("part_count", "missing", "cost") if key in found}}

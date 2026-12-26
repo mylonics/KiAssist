@@ -84,9 +84,9 @@ GROUPS: Dict[str, ToolGroup] = {
          "pcb_list_vias", "pcb_get_rules", "pcb_score_placement", "board_fit_print", "router_install"),
     ),
     "order": ToolGroup(
-        "the parts to buy with price and stock, check a board before it is ordered, make the files for the "
+        "the parts to buy with price and stock, save them as a CSV file, check a board before it is ordered, make the files for the "
         "order, what changed since an earlier version",
-        ("design_bom", "order_check", "order_files", "design_compare"),
+        ("design_bom", "design_bom_file", "order_check", "order_files", "design_compare"),
     ),
     "cross_checks": ToolGroup(
         "compare a symbol and its footprint with the pin table of the datasheet, compare the schematic with the "
@@ -168,8 +168,8 @@ _PLACE = {
 }
 _ASKED_AT_ONCE = """
 
-A draft that leaves nothing to look at (no new issues, no warnings, nothing hard to read, only nets you named) goes to
-the user at once, who sees it and decides.  Then ``kicad_place`` in the result says what came of it: do not call that
+A draft that leaves nothing to look at (no new issues, no warnings, no more hard to read than a few texts, only nets
+you named) goes to the user at once, who sees it and decides.  Then ``kicad_place`` in the result says what came of it: do not call that
 tool for this draft."""
 
 

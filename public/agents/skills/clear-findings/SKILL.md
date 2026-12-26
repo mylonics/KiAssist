@@ -19,7 +19,7 @@ The goal is a list in which every finding that is left has a reason, not an empt
 | About KiCad, not the circuit | `lib_symbol_mismatch`, `lib_footprint_issues`, silkscreen | Count them in one sentence. Leave them unless the user asks. |
 
 4. One cause for each draft, the most important first. All that belongs to a cause goes into it: `edit_symbol` takes many `references`, `connect` and `add_no_connect` take many pins. The draft reports `fixed_issues` and `new_issues`. Place it only when the cause is gone and nothing new came.
-5. Schematic before board. Then `update_from_schematic` in a draft of its own takes care of most differences between the two.
+5. Schematic before board. Then a draft with `update_from_schematic` takes care of most differences between the two.
 6. Never silence a finding. A no-connect flag belongs on a pin that the datasheet lets stay open. A `power:PWR_FLAG` belongs on a net that is really fed there, such as at a connector or behind a fuse. Findings that are right as they are can be excluded by the user in KiCad, with a reason.
 7. If something could be on purpose and it changes what the circuit does, ask with `ask_user`: all of it in one go, each with what you would do.
 8. Run the check again at the end. Say how many there were and are, which causes you fixed, and what is left and why.

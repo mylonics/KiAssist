@@ -127,8 +127,15 @@ class TextFile:
     text: str
 
 
-#: What makes a project: drafts, and files beside them.
-Making = Union[Step, Paper, TextFile]
+@dataclass(frozen=True)
+class JustDrawn:
+    """Parts as KiCad calls them until they get a number: ``R?`` instead of ``R2``."""
+
+    references: Tuple[str, ...]
+
+
+#: What makes a project: drafts, files beside them, and what only somebody in KiCad would do.
+Making = Union[Step, Paper, TextFile, JustDrawn]
 
 
 def _write_paper(file: Path, pages: Sequence[Sequence[str]]) -> None:
@@ -168,6 +175,13 @@ def carry_out(project: Path, steps: Sequence[Making]) -> None:
             file = project.parent / step.name
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text(step.text, encoding="utf-8")
+            continue
+        if isinstance(step, JustDrawn):
+            schematic = project.with_suffix(".kicad_sch")
+            text = schematic.read_text(encoding="utf-8")
+            for reference in step.references:
+                text = text.replace(f'"{reference}"', f'"{reference.rstrip("0123456789")}?"')
+            schematic.write_text(text, encoding="utf-8")
             continue
         changes = [change for entry in step.changes for change in (entry(project) if callable(entry) else [entry])]
         drafts.place(drafts.make(str(project.with_suffix(step.suffix)), changes).id)
@@ -249,7 +263,8 @@ def read_state(project: Path) -> State:
     }
     file = project.with_suffix(".kicad_pcb")
     if b"(footprint" in files[file.name]:
-        with windowless(file) as kicad:
+        # Without its libraries KiCad has a warning for each part, unless it checked a schematic with the same ones before.
+        with windowless(file, libraries="footprint") as kicad:
             board = kicad.get_board()
             state.board = {item.reference_field.text.value: _placed(item) for item in board.get_footprints()}
             state.board_issues = run_checks(board, take_snapshot(board))
