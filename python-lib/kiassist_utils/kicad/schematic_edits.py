@@ -791,7 +791,8 @@ class SchematicEditor(Rewiring):
 
     def _place_power(self, sheet: str, net: str, position: Point, turns: int, reference: str = "") -> None:
         """Place the symbol of the supply *net*.  It gets that name where the one in the library stands for another net."""
-        symbol = self._place(sheet, self._power_symbol(net), position, turns, 1, reference or self._next_reference("#PWR"))
+        lib_id = self._power_symbol(net) or "power:VCC"
+        symbol = self._place(sheet, lib_id, position, turns, 1, reference or self._next_reference("#PWR"))
         if symbol.value != net:
             set_text(symbol, "value_field", net)
             self._update(sheet, [symbol])

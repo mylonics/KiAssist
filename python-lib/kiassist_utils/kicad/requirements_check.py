@@ -84,6 +84,8 @@ class Requirement:
         """Return why this requirement cannot be checked, as a sentence, or ``""``."""
         if not self.text.strip():
             return "The requirement has no text. Give the sentence of the user that it stands for."
+        if not self.kind:
+            return f"The kind is missing. Use one of: {', '.join(KINDS)}."
         if self.kind not in KINDS:
             near = difflib.get_close_matches(self.kind, KINDS, 1)
             return (f"KiAssist knows no kind of requirement called “{self.kind}”. "

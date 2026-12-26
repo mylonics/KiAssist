@@ -203,7 +203,7 @@ class TestQuestions:
         stream = api.start_stream_message("go")["stream_id"]
         api.answer_question(stream, _question(api, stream)["id"], {"answers": None})
         _wait_done(api, stream)
-        assert "did not answer" in model.results()[0].content
+        assert "leaves this to you" in model.results()[0].content
 
     def test_stop_ends_the_question(self, api, monkeypatch, ran):  # noqa: F811
         _use(api, monkeypatch, _Scripted([_call("ask_user", **self.ASKED)]))

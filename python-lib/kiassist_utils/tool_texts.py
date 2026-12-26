@@ -323,12 +323,59 @@ def _listed(thing: str) -> Callable[[Any], str]:
     return lambda data: count(len(data), thing)
 
 
+def _nets(data: Mapping[str, Any]) -> str:
+    """Return ``GND, 41 pins`` for one net, and else how many nets there are."""
+    if len(data) != 1:
+        return count(len(data), "net")
+    ((net, pins),) = data.items()
+    return f"{_short(net, 24)}, {count(len(pins), 'pin')}"
+
+
+def _tracks(data: Mapping[str, Any]) -> str:
+    if not data["nets"]:
+        return "No tracks"
+    return count(len(data["nets"]), "net") if len(data["nets"]) != 1 else f"{data['nets'][0]['length_mm']:g} mm"
+
+
+def _nearby(data: Mapping[str, Any]) -> str:
+    """Name the closest parts, or the ones that were asked for."""
+    if not data["parts"]:
+        return f"Nothing near {data['place']}"
+    more = len(data["parts"]) - 3 + int(str(data.get("not_shown") or "0").split()[0])
+    return ", ".join(f"{part['reference']} {part['gap_mm']:g} mm" for part in data["parts"][:3]) + (f" and {more} more" if more > 0 else "")
+
+
+def _decoupling(data: Mapping[str, Any]) -> str:
+    pins, bare = data["supply_pins"], data["pins_without_a_close_capacitor"]
+    if not pins:
+        return "No supply pins found"
+    return f"{bare} of {count(pins, 'supply pin')} without a close one" if bare else f"Every one of {count(pins, 'supply pin')} has a close one"
+
+
+def _calculated(data: Mapping[str, Any]) -> str:
+    """Return the first result with its first two values: ``Resistance 604Ω, current 1.987mA``."""
+    values = [
+        f"{name.replace('_', ' ')} {' + '.join(map(str, value)) if isinstance(value, list) else value}"
+        for name, value in data["results"][0].items() if isinstance(value, (str, list)) and name not in ("calculation", "worst_case")
+    ]
+    said = ", ".join(values[:2])
+    return said[:1].upper() + said[1:]
+
+
+def _looked_up(data: Mapping[str, Any]) -> str:
+    return ", ".join(filter(None, (str(data.get("mpn") or ""), _short(data.get("manufacturer"), 30)))) if data["found"] else "Not known"
+
+
+def _project(data: Mapping[str, Any]) -> str:
+    return f"{count(len(data['schematics']), 'schematic')}, {count(len(data['pcb']), 'board')}"
+
+
 _DONE: Dict[str, Callable[[Any], str]] = {
     "schematic_open": lambda d: count(d["component_count"], "component") + (
         f" on {len(d['sheets'])} sheets" if len(d["sheets"]) > 1 else ""),
     "schematic_search": lambda d: f"{len(d)} found",
     "schematic_find_pins": _listed("pin"),
-    "schematic_get_nets": _listed("net"),
+    "schematic_get_nets": _nets,
     "schematic_get_symbol": lambda d: f"{d['reference']}, {d['value']}",
     "schematic_run_erc": _check,
     "schematic_lint": _check,
@@ -337,10 +384,11 @@ _DONE: Dict[str, Callable[[Any], str]] = {
     "pcb_get_footprint": lambda d: f"{d['reference']}, {count(d['pad_count'], 'pad')}",
     "pcb_list_nets": _listed("net"),
     "pcb_list_footprints": _listed("footprint"),
-    "pcb_list_tracks": lambda d: count(len(d["nets"]), "net") if len(d["nets"]) != 1 else f"{d['nets'][0]['length_mm']:g} mm",
-    "pcb_nearby": lambda d: f"{count(d['parts'], 'part')} near {d['place']}",
-    "pcb_free_space": lambda d: f"{count(d['places'], 'place')} near {d['near']}",
-    "pcb_check_decoupling": lambda d: f"{d['pins_without_a_close_capacitor']} of {count(d['supply_pins'], 'pin')} without a close one",
+    "pcb_get_layer_stackup": lambda d: f"{count(sum(layer['name'].endswith('.Cu') for layer in d['layers']), 'copper layer')}, {d['thickness_mm']:g} mm",
+    "pcb_list_tracks": _tracks,
+    "pcb_nearby": _nearby,
+    "pcb_free_space": lambda d: f"{count(len(d['places']), 'place')}, the closest {d['places'][0]['mm']:g} mm away",
+    "pcb_check_decoupling": _decoupling,
     "pcb_list_vias": lambda d: count(d["count"], "via"),
     "library_search": lambda d: f"{len(d['found'] or d['libraries'])} found",
     "kicad_status": _status,
@@ -349,7 +397,8 @@ _DONE: Dict[str, Callable[[Any], str]] = {
     "kicad_place": lambda d: "In the design",
     "kicad_undo": lambda d: "Taken back",
     "kicad_show": lambda d: ", ".join(map(str, d.get("shown", []))),
-    "kicad_picture": lambda d: d["shows"],
+    "kicad_get_project_info": _project,
+    "kicad_picture": lambda d: "The main sheet" if d["shows"] == "/" else d["shows"],
     "design_check": lambda d: count(len(d["findings"]), "finding") if d["findings"] else "Nothing found",
     "design_power_tree": lambda d: count(len(d["rails"]), "supply"),
     "design_pinout": lambda d: f"{d['reference']}, {count(len(d['pins']), 'pin')}",
@@ -357,10 +406,10 @@ _DONE: Dict[str, Callable[[Any], str]] = {
     "design_bench_plan": lambda d: count(len(d["steps"]), "step"),
     "part_check_pins": lambda d: f"{d['part']} {d['result']}" if d["result"] != "unclear" else f"{d['part']}: not clear yet",
     "pcb_get_rules": lambda d: f"{len(d['net_classes'])} net class{'es' if len(d['net_classes']) != 1 else ''}, {count(len(d['rules']), 'rule')}",
-    "pcb_score_placement": lambda d: f"Score {d['score']:g}, {count(d['crossings'], 'crossing')}",
+    "pcb_score_placement": lambda d: f"{count(d['crossings'], 'crossing')}, {d['length_mm']:.0f} mm of connections",
     "board_fit_print": lambda d: ", ".join(str(file).replace("\\", "/").rsplit("/", 1)[-1] for file in d["files"]),
     "router_install": lambda d: f"{d['name']} {d['version']} is ready",
-    "design_bom": lambda d: count(d["part_count"], "part"),
+    "design_bom": lambda d: count(d["part_count"], "part") + (f", ${d['cost']['total']:,.2f}" if d.get("cost") else ""),
     "design_bom_file": lambda d: _file(d["file"]),
     "design_compare": lambda d: "Nothing changed" if d["same"] else count(len(d["schematic"]) + len(d["board"]), "change"),
     "order_check": lambda d: d["summary"],
@@ -369,12 +418,24 @@ _DONE: Dict[str, Callable[[Any], str]] = {
     "datasheet_read": _datasheet,
     "web_search": lambda d: count(len(d["sources"] if "sources" in d else d["results"]), "page"),
     "web_read": lambda d: d["title"] or d["address"],
+    "calculate": _calculated,
+    "part_lookup": _looked_up,
     "part_search": lambda d: f"{len(d['in_design']) + len(d['in_libraries']) + len(d['found'])} found",
+    "part_import": lambda d: str(d.get("lib_id") or d["name"]),
     "part_draw": lambda d: f"{d['part']}, {count(d['pins'], 'pin')}" + (f", {count(len(d['problems']), 'problem')}" if d["problems"] else ""),
+    "symbol_lib_list_libraries": lambda d: count(len(d), "library"),
+    "symbol_lib_open": lambda d: count(d["symbol_count"], "symbol"),
+    "symbol_lib_get_symbol": lambda d: f"{d['name']}, {count(d['pin_count'], 'pin')}",
+    "footprint_list_libraries": lambda d: count(len(d), "library"),
+    "footprint_get_details": lambda d: f"{d['name']}, {count(d['pad_count'], 'pad')}",
     "symbol_lib_create_symbol": lambda d: f"{d['symbol']}, {count(d['pins'], 'pin')}",
     "symbol_lib_modify_symbol": lambda d: count(len(d["changed"]), "change"),
+    "symbol_lib_delete_symbol": lambda d: "Deleted",
     "footprint_create": lambda d: f"{d['footprint']}, {count(d['pad_count'], 'pad')}",
     "footprint_modify": lambda d: count(len(d["changed"]), "change"),
+    "project_get_context": lambda d: count(len(d["bom_entries"]), "part"),
+    "project_read_memory": lambda d: "Read" if d["content"].strip() else "No notes yet",
+    "project_write_memory": lambda d: f"Saved in {_file(d['path'])}",
     "project_requirement": lambda d: count(len(d["requirements"]), "requirement"),
 }
 
@@ -393,7 +454,7 @@ def outcome(name: str, content: str, is_error: bool, arguments: Mapping[str, Any
         message = answer.get("message") if isinstance(answer, dict) else content
         return str(message or "It did not work.")
     if name == ASK_USER_NAME:
-        return "You answered" if isinstance(answer, dict) else "You skipped it"
+        return "You answered" if isinstance(answer, dict) else "You left it to KiAssist"
     if name == PROPOSE_PLAN_NAME:
         return "You agreed" if content.startswith("The user agreed") else "You want another plan"
     if name == UPDATE_PLAN_NAME:

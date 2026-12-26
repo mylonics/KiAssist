@@ -331,6 +331,22 @@ class TestNames:
         assert _connections(after) == _connections(before)
         assert {"/I2C_SDA", "+3V0"} <= set(after.nets) and not {"/SDA", "+3V3"} & set(after.nets)
 
+    def test_a_supply_that_is_named_by_the_pin_of_an_old_symbol(self, design):
+        """Before KiCad 6 there were no power symbols: a hidden pin named the net, and the value was only text."""
+        before = design.draw(SENSOR)
+        path = Path(design.path)
+        text = path.read_text(encoding="utf-8")
+        symbol = re.search(r'\(symbol "power:\+3V3".*?\n\t\t\)\n', text, re.DOTALL)
+        old = symbol[0].replace("(power global)", "").replace("power:+3V3", "old:+3V3")
+        old = re.sub(r'(\(length 0\))\s*\(name ""', r'\1 (hide yes) (name "+3V3"', old)
+        assert "(power" not in old.replace("(pin power_in", "") and '(hide yes) (name "+3V3"' in old
+        path.write_text(text.replace(symbol[0], old).replace('(lib_id "power:+3V3")', '(lib_id "old:+3V3")'), encoding="utf-8")
+        assert "+3V3" in read_circuit(design.path).nets
+
+        draft, after = design.change({"action": "rename_net", "net": "+3V3", "to": "VSENSOR"}, nets=["VSENSOR"])
+        assert draft.sentences == ["Rename the net +3V3 to VSENSOR"] and not _new_problems(draft)
+        assert _connections(after) == _connections(before) and "VSENSOR" in after.nets and "+3V3" not in after.nets
+
     @pytest.mark.parametrize("change, message", [
         ({"net": "SDA", "to": "SCL"}, "There is already a net SCL"),
         ({"net": "MISO", "to": "X"}, "There is no net 'MISO'"),

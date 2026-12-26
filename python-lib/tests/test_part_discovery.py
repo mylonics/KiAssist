@@ -85,6 +85,19 @@ class TestPartLookup:
         assert result["data"]["digikey_pn"] == "497-6063-1-ND"
         m.assert_called_once_with("STM32F103C8T6")
 
+    def test_what_the_model_gets_of_the_shops(self):
+        """Not their long addresses, and a word on where a datasheet is found when none is named."""
+        part = {
+            "found": True, "mpn": "LM358DR", "datasheet": "",
+            "sellers": {"mouser": {"sku": "595-LM358DR", "stock": 5, "click_url": "https://octopart.com/click/track?" + "x" * 300}},
+        }
+        with mock.patch("kiassist_utils.importer.part_lookup.lookup_part", return_value=part), \
+                mock.patch("kiassist_utils.importer.part_lookup.jlcpcb_parts", return_value=[]):
+            found = _call("part_lookup", query="LM358DR")["data"]
+        assert found["sellers"] == {"mouser": {"sku": "595-LM358DR", "stock": 5}}
+        assert "datasheet_read" in found["note"] and "LM358DR" in found["note"]
+        assert "click_url" in part["sellers"]["mouser"]  # what is kept of the search stays as it is
+
     def test_lcsc_query_resolves_via_jlcpcb_first(self):
         fake_jlc = {
             "found": True,
