@@ -6,11 +6,13 @@ Boards are only read here.  Changes go through
 
 from __future__ import annotations
 
+import gc
 import math
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Sequence, Tuple
 
 from .models import Position
 from .sexpr import SExpr, parse
@@ -168,7 +170,8 @@ class PCBZone:
     name: str = ""
     layers: List[str] = field(default_factory=list)  #: can have ``*.Cu`` and ``F&B.Cu``
     outline: List[Path2D] = field(default_factory=list)
-    filled: Dict[str, float] = field(default_factory=dict)  #: the copper on each layer, in mm²
+    #: The copper on each layer in mm², or ``None`` when the board was read without it.
+    filled: Optional[Dict[str, float]] = field(default_factory=dict)
     #: What a keepout does not allow: ``tracks``, ``vias``, ``pads``, ``copperpour``, ``footprints``.
     forbids: FrozenSet[str] = frozenset()
 
@@ -223,16 +226,25 @@ class PCBBoard:
         return cls.from_text(Path(path).read_text(encoding="utf-8"))
 
     @classmethod
-    def from_text(cls, text: str) -> "PCBBoard":
+    def from_text(cls, text: str, fills: bool = True) -> "PCBBoard":
         """Read the board in *text*, what is in a ``.kicad_pcb`` file.
+
+        Args:
+            fills: Also read how much copper KiCad filled into each zone.  Its
+                   shape is up to half of the file, and hardly anybody asks for it.
 
         Raises:
             ValueError: This is not a KiCad board.
         """
-        tree = parse(text)
-        if not tree or tree[0] != "kicad_pcb":
-            raise ValueError("Not a valid KiCad PCB file (expected 'kicad_pcb' root tag)")
-        return cls._from_tree(tree)
+        with _no_collecting():
+            tree = parse(_without(text, "embedded_files", *(() if fills else ("filled_polygon",))))
+            if not tree or tree[0] != "kicad_pcb":
+                raise ValueError("Not a valid KiCad PCB file (expected 'kicad_pcb' root tag)")
+            board = cls._from_tree(tree)
+        if not fills:
+            for zone in board.zones:
+                zone.filled = None
+        return board
 
     def get_footprint(self, reference: str) -> Optional[PCBFootprint]:
         return next((fp for fp in self.footprints if fp.reference == reference), None)
@@ -297,6 +309,36 @@ class PCBBoard:
         found = {*names.values(), *(item.net for item in used), *(net_of(z) for z in _find_all(tree, "zone"))}
         board.nets = sorted(found - {""})
         return board
+
+
+@contextmanager
+def _no_collecting() -> Iterator[None]:
+    """Keep Python from looking for garbage while a board becomes millions of lists, and none of them is any."""
+    was_on = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_on:
+            gc.enable()
+
+
+def _without(text: str, *tags: str) -> str:
+    """Leave out the lists with *tags*, which KiCad begins and ends on lines of their own.
+
+    A file that is written in another way stays as it is.
+    """
+    for tag in tags:
+        kept, position = [], 0
+        while (start := text.find(f"({tag}\n", position)) >= 0:
+            indent = text[text.rfind("\n", 0, start) + 1:start]
+            end = text.find(f"\n{indent})", start)
+            if end < 0 or indent.strip():
+                return text
+            kept.append(text[position:start])
+            position = end + len(indent) + 2
+        text = "".join([*kept, text[position:]])
+    return text
 
 
 def read_footprint(node: List[SExpr], net_of: Any = lambda node: "") -> PCBFootprint:

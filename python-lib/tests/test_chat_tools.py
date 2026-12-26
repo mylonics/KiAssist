@@ -269,7 +269,7 @@ class TestToolLoop:
 
     def test_kicad_starts_while_the_model_still_writes_a_draft(self, api, monkeypatch, ran):  # noqa: F811
         started, go_on = [], threading.Event()
-        monkeypatch.setattr(_main.spare, "prepare", lambda: started.append(True))
+        monkeypatch.setattr(_main.kept, "prepare", lambda: started.append(True))
 
         class Writing(_Scripted):
             async def chat_stream(self, messages, tools=None, system_prompt=None):

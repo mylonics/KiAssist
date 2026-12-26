@@ -11,7 +11,8 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Collection, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
-from .checks import Issue
+from .changeset import Snapshot, sheet_key
+from .checks import Issue, new_and_fixed
 from .geometry import (
     GRID, Box, Point, field_box, label_box, mm, overlap_depth, page_frame, shown_fields, symbol_outline, symbol_pins,
     text_box,
@@ -58,11 +59,36 @@ def check_legibility(schematic: Any, changed_ids: Optional[Collection[str]] = No
         schematic:   The ``kipy`` schematic, for all its sheets.
         changed_ids: Report only problems that one of these items has part in.
     """
+    views = [(schematic.for_sheet(sheet), sheet.path.path_human_readable or "/") for sheet in schematic.iter_sheets()]
+    return _look_at_all((_read(page_frame(view), view.get_items(), name) for view, name in views), changed_ids)
+
+
+def new_problems(schematic: Any, before: Snapshot, after: Snapshot, changed_ids: Collection[str]) -> List[Issue]:
+    """Return what is hard to read since the items *changed_ids* were added or changed.
+
+    Only looks at sheets with one of them, and only at what was read already.
+    """
+    touched = {item.sheet for item in after.values() if item.id in changed_ids}
+    items: Dict[str, Tuple[List[Any], List[Any]]] = {key: ([], []) for key in touched}
+    for which, snapshot in enumerate((before, after)):
+        for item in snapshot.values():
+            if item.sheet in items:
+                items[item.sheet][which].append(item.wrapper)
+    was: List[_Sheet] = []
+    now: List[_Sheet] = []
+    for sheet in schematic.iter_sheets():
+        if (key := sheet_key(sheet)) in items:
+            frame, name = page_frame(schematic.for_sheet(sheet)), sheet.path.path_human_readable or "/"
+            was.append(_read(frame, items[key][0], name))
+            now.append(_read(frame, items[key][1], name))
+    return new_and_fixed(_look_at_all(was), _look_at_all(now, changed_ids))[0]
+
+
+def _look_at_all(sheets: Iterable[_Sheet], changed_ids: Optional[Collection[str]] = None) -> List[Issue]:
     issues: List[Issue] = []
     seen: Set[Tuple[int, frozenset]] = set()
-    for sheet in schematic.iter_sheets():
-        view = schematic.for_sheet(sheet)
-        for issue in _look_at(_read(view, sheet.path.path_human_readable or "/")):
+    for sheet in sheets:
+        for issue in _look_at(sheet):
             # A sheet that is used twice shows the same items on both.
             if issue.key not in seen and (changed_ids is None or not issue.key[1].isdisjoint(changed_ids)):
                 seen.add(issue.key)
@@ -77,14 +103,14 @@ def _corners(box: Box) -> Tuple[Point, ...]:
     return (box.left, box.top), (box.right, box.top), (box.right, box.bottom), (box.left, box.bottom)
 
 
-def _read(view: Any, name: str) -> _Sheet:
-    sheet = _Sheet(name, page_frame(view))
+def _read(frame: Optional[Box], items: Iterable[Any], name: str) -> _Sheet:
+    sheet = _Sheet(name, frame)
 
     def add(item: Any, shown: str, kind: str, box: Optional[Box]) -> None:
         if box is not None:
             sheet.things.append(_Drawn(item.id.value, shown, kind, _corners(box), box))
 
-    for item in view.get_items():
+    for item in items:
         kind = type(item).__name__
         if kind == "SchematicSymbolInstance":
             _read_symbol(sheet, item)

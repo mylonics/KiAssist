@@ -198,6 +198,24 @@ class TestSerialiser:
         tree = ["in_bom", "yes"]
         assert serialize(tree) == "(in_bom yes)"
 
+    def test_a_long_list_gets_a_line_for_each_list_in_it(self):
+        words = [QStr("word " * 5)] * 3
+        tree = ["a", "yes", ["b", *words], ["c", ["d", 1.5], ["e", *words, ["f", -0.0]]], 7]
+        line = " ".join(['"word word word word word "'] * 3)
+        assert serialize(tree) == f"(a yes\n  (b {line})\n  (c (d 1.5) (e {line} (f -0.0)))\n  7\n)"
+        # Further in, there is less room on a line.
+        deep = serialize(tree, indent=16)
+        assert deep.splitlines()[2:5] == [" " * 18 + "(c", " " * 20 + "(d 1.5)", " " * 20 + f"(e {line} (f -0.0))"]
+        assert deep.splitlines()[-1] == " " * 16 + ")"
+
+    def test_deep_lists_take_no_longer(self):
+        """Each level once took twice as long as the one inside it."""
+        tree = ["end", QStr("x" * 130)]
+        for _ in range(60):
+            tree = ["in", tree]
+        text = serialize(tree)
+        assert parse(text) == tree and len(text.splitlines()) == 121
+
     def test_negative_number(self):
         """Negative numbers are serialised correctly."""
         tree = ["size", -1.016, 2.54]

@@ -29,7 +29,7 @@ from .circuit import Circuit, Part, circuit_of, reference_key
 from .cli import MIN_API_VERSION, find_kicad_cli, run_kicad_cli
 from .design import _SHEET_FILE, Design, Files, _inside, editor_of, find_design, read_open, read_saved, write_copy
 from .geometry import MM, Box
-from .pictures import Picture, _export, _picture
+from .pictures import Picture, _export, _picture, sheet_png
 from .session import KiCadError, windowless
 
 logger = logging.getLogger(__name__)
@@ -580,7 +580,7 @@ def _sheet_pictures(
         def draw(root: Path, known: Dict[str, _Sheet], drawn: str) -> Optional[Picture]:
             if key not in known:
                 return None
-            png = _export(["sch", "export", "png", "--dpi", str(_SHEET_DPI), "--pages", known[key].page], root)
+            png = sheet_png(root, known[key].page, _SHEET_DPI)
             return _only(_picture(known[key].name, png, _SHEET_DPI, marks, 15 * MM, (110 * MM, 70 * MM)), drawn)
 
         title = next((known[key].name for known in reversed(sheets) if key in known), key)

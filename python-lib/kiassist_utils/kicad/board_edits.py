@@ -107,7 +107,7 @@ class BoardEditor:
     def _board_now(self) -> PCBBoard:
         """Return the board with the changes made until now."""
         if self._read is None:
-            self._read = PCBBoard.from_text(self._board.get_as_string())
+            self._read = PCBBoard.from_text(self._board.get_as_string(), fills=False)
         return self._read
 
     def _follow(self, footprint: Any) -> None:

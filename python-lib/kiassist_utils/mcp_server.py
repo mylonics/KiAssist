@@ -465,7 +465,7 @@ def symbol_lib_get_symbol(path: str, name: str) -> Dict[str, Any]:
     if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sym"})):
         return _err(err)
     try:
-        lib = SymbolLibrary.load(path)
+        lib = SymbolLibrary.load_only(path, name)
     except Exception as exc:  # noqa: BLE001
         return _err(str(exc))
 
@@ -1446,10 +1446,10 @@ def pcb_run_drc(path: str, only: str = "") -> Dict[str, Any]:
 # ===========================================================================
 
 
-def _load_board(path: str) -> PCBBoard | Dict[str, Any]:
+def _load_board(path: str, fills: bool = False) -> PCBBoard | Dict[str, Any]:
     """Return the board at *path*, or the error to answer with."""
     try:
-        return read_board(current_file(_file_of(path, ".kicad_pcb")))
+        return read_board(current_file(_file_of(path, ".kicad_pcb")), fills)
     except KiCadError as exc:
         return _err(str(exc))
     except Exception as exc:  # noqa: BLE001
@@ -1524,7 +1524,7 @@ def pcb_get_layer_stackup(path: str) -> Dict[str, Any]:
         Dict with ``layers`` and ``between_copper``: how far each copper layer is from the next, which is the ``height``
         for ``calculate`` impedance.
     """
-    board = _load_board(path)
+    board = _load_board(path, fills=True)
     return board if isinstance(board, dict) else _ok(stackup_of(board))
 
 
@@ -2081,12 +2081,16 @@ _PINS_CHARS, _EXACT_PINS_CHARS = 1_500, 6_000
 def _show_pins(parts: List[Dict[str, Any]], discovery: LibraryDiscovery, query: str) -> None:
     """Add the pins to the best *parts*, so that a draft does not have to guess them."""
     libraries: Dict[str, Optional[SymbolLibrary]] = {}
+    names: Dict[str, List[str]] = {}
+    for part in parts[:_WITH_PINS]:
+        library, _, name = part["lib_id"].partition(":")
+        names.setdefault(library, []).append(name)
     for part in parts[:_WITH_PINS]:
         library, _, name = part["lib_id"].partition(":")
         if library not in libraries:
             path = discovery.resolve_symbol_library(library)
             try:
-                libraries[library] = SymbolLibrary.load(path) if path else None
+                libraries[library] = SymbolLibrary.load_only(path, *names[library]) if path else None
             except (OSError, ValueError) as exc:
                 logger.debug("The pins of %s could not be read: %s", part["lib_id"], exc)
                 libraries[library] = None

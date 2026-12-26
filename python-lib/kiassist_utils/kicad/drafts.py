@@ -32,7 +32,7 @@ from .design import (
 from .geometry import MM, Box, item_box
 from .pictures import Picture, board_pictures, sheet_pictures
 from .placement import compare_placements, score_of
-from .legibility import check_legibility
+from .legibility import new_problems
 from .requirements_check import Requirements, check_requirements
 from .schematic_edits import EditError, PinNets, SchematicEditor, joined_nets, pin_nets
 from .session import KiCadError, connect, in_plain_words, libraries_ready, open_document, windowless
@@ -532,7 +532,6 @@ class DraftStore:
             old = take_snapshot(document)
             old_nets = _pad_nets(old) if design.is_board else pin_nets(document)
             old_issues = run_checks(document, old)
-            old_marks = [] if design.is_board else check_legibility(document)
             has_rules = design.is_board and any(change.get("action") in RULE_EDITS for change in changes)
             old_rules = read_rules(document) if has_rules else None
 
@@ -588,7 +587,7 @@ class DraftStore:
                 ]
             issues = run_checks(document, new)
             touched = {item.id for item in (*changed.created, *(after for _, after in changed.updated))}
-            marks = [] if design.is_board else new_and_fixed(old_marks, check_legibility(document, touched))[0]
+            marks = [] if design.is_board else new_problems(document, old, new, touched)
             places = _places(document, new)
             added, fixed = (
                 new_and_fixed_on_board(old_issues, old, issues, new) if design.is_board else new_and_fixed(old_issues, issues)

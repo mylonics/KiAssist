@@ -289,6 +289,22 @@ class SymbolDef:
 # ---------------------------------------------------------------------------
 
 
+def _cut_symbol(text: str, name: str) -> Optional[List[SExpr]]:
+    """Return the symbol *name* from the text of a library, or ``None`` when it is not found in this way.
+
+    KiCad begins and ends each symbol on a line of its own.  In a file that is
+    written otherwise, the text up to such a line is not one whole expression.
+    """
+    start = re.search(rf"^(\t|  )\(symbol {re.escape(serialize(QStr(name)))}", text, re.MULTILINE)
+    end = text.find(f"\n{start[1]})", start.end()) if start else -1
+    if end < 0:
+        return None
+    try:
+        return parse(text[start.start():end] + ")")
+    except ValueError:
+        return None
+
+
 @dataclass
 class SymbolLibrary:
     """Model for a KiCad symbol library file (.kicad_sym).
@@ -346,6 +362,31 @@ class SymbolLibrary:
             tree = parse_lenient(text)
         lib = cls._from_tree(tree)
         lib._reassemble_fragments()
+        return lib
+
+    @classmethod
+    def load_only(cls, path: str | os.PathLike, *names: str) -> "SymbolLibrary":
+        """Load the symbols *names* of a library, and those they are made from, to look at them.
+
+        Some of KiCad's libraries have megabytes, and reading all of one takes
+        a hundred times as long.  A name that is not there is left out.  Not
+        for a library that will be saved: the others would be lost.
+
+        Raises:
+            FileNotFoundError, ValueError: As :meth:`load`.
+        """
+        p = Path(path)
+        if p.is_dir():
+            return cls.load(p)
+        text, lib, wanted = p.read_text(encoding="utf-8"), cls(), list(dict.fromkeys(names))
+        for name in wanted:
+            tree = _cut_symbol(text, name)
+            symbol = SymbolDef.from_tree(tree) if tree else None
+            if symbol is None or not (symbol.extends or symbol.units):
+                return cls.load(p)  # written in another way than KiCad does, or it is not there
+            lib.symbols.append(symbol)
+            if symbol.extends and symbol.extends not in wanted:
+                wanted.append(symbol.extends)
         return lib
 
     @classmethod

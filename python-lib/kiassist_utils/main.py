@@ -40,8 +40,8 @@ from .kicad.board_button import SHOW_DOCK
 from .kicad.design import fingerprint
 from .kicad import router_install, selection as kicad_selection, setup as kicad_setup
 from .kicad.drafts import drafts
+from .kicad.kept import kept
 from .kicad.session import KiCadError, running_editors
-from .kicad.spare import spare
 from .part_api import PartCalls
 from .recent_projects import RecentProjectsStore, validate_kicad_project_path, find_file_in_dir
 from .requirements_wizard import (
@@ -2480,7 +2480,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
                 if chunk.calling in DRAFT_TOOLS and not run.side:
                     # Writing the changes down takes the model a while, enough for KiCad to start.
                     run.set_activity(tool_texts.running(chunk.calling))
-                    spare.prepare()
+                    kept.prepare()
                 if chunk.tool_calls:
                     accumulated_tool_calls = chunk.tool_calls
                 stop_reason = chunk.stop_reason or stop_reason
@@ -2780,7 +2780,8 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
         images: List[AIImage] = []
         shows: Optional[Dict[str, Any]] = None
         if not is_error:
-            content, images = _pictures_of(call.name, content, run.sees)
+            # Making a picture smaller takes a while, in which the user may press Stop.
+            content, images = await asyncio.to_thread(_pictures_of, call.name, content, run.sees)
             shows = tool_texts.shows(call.name, content)
         if ctx_mgr is not None:
             content = ctx_mgr.fit_tool_result(content)
@@ -4810,7 +4811,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
                 run.thread.join(timeout=5)
         if self.server is not None:
             self.server.stop()
-        spare.close()
+        kept.close()
         # A thread that waits for one of these would keep the app from closing.
         JsonProcess.stop_all()
         # Stop the local model server so it doesn't outlive the app.

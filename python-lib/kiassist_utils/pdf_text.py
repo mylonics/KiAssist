@@ -397,13 +397,12 @@ def read_text(source: str, out: TextIO) -> None:
             write({"text": "", "note": "broken", "large": []})
 
 
-def draw(source: str, target: str, number: int, dpi: int, places: str = "") -> None:
-    """Draw a page as a PNG, and write where its lines are to the file *places*."""
-    import pypdfium2
+def png_of(page: Any, scale: float) -> bytes:
+    """Draw a page of the library as a PNG, *scale* pixels for each point.
 
-    page = pypdfium2.PdfDocument(source)[number - 1]
-    longest = max(page.get_size())
-    picture = page.render(scale=min(dpi / 72, 3000 / longest), rev_byteorder=True, prefer_bgrx=False)
+    Its rows are stored without a filter, so that :func:`.kicad.png.cut_png` has little to do.
+    """
+    picture = page.render(scale=scale, rev_byteorder=True, prefer_bgrx=False)
     data, stride, row = bytes(picture.buffer), picture.stride, picture.width * picture.n_channels
     kind = {1: 0, 3: 2, 4: 6}[picture.n_channels]
     raw = b"".join(b"\0" + data[y * stride:y * stride + row] for y in range(picture.height))
@@ -411,12 +410,20 @@ def draw(source: str, target: str, number: int, dpi: int, places: str = "") -> N
     def chunk(name: bytes, content: bytes) -> bytes:
         return struct.pack(">I", len(content)) + name + content + struct.pack(">I", zlib.crc32(name + content))
 
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", picture.width, picture.height, 8, kind, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
+    )
+
+
+def draw(source: str, target: str, number: int, dpi: int, places: str = "") -> None:
+    """Draw a page as a PNG, and write where its lines are to the file *places*."""
+    import pypdfium2
+
+    page = pypdfium2.PdfDocument(source)[number - 1]
     with open(target, "wb") as file:
-        file.write(
-            b"\x89PNG\r\n\x1a\n"
-            + chunk(b"IHDR", struct.pack(">IIBBBBB", picture.width, picture.height, 8, kind, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
-        )
+        file.write(png_of(page, min(dpi / 72, 3000 / max(page.get_size()))))
     if places:
         with open(places, "w", encoding="utf-8") as file:
             json.dump(_places(page), file)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -32,6 +33,8 @@ _MAX_MARKS = 40
 #: How changes are framed for a model.
 _COLORS = {"added": (22, 163, 74), "changed": (37, 99, 235), "removed": (220, 38, 38)}
 
+#: The library that draws PDFs does one thing at a time.
+_pdfium = threading.Lock()
 
 _FRONT, _BACK, _NEW_PARTS = "Board, front", "Board, back", "New parts"
 
@@ -72,16 +75,40 @@ class Picture:
         return cut_png(self.png, pixels(*self.view), [(pixels(*box), _COLORS[kind]) for kind, *box in self.marks])
 
 
-def _export(arguments: Sequence[str], source: Path) -> bytes:
+def _export(arguments: Sequence[str], source: Path, kind: str = "png") -> bytes:
     cli = find_kicad_cli(MIN_API_VERSION)
     if cli is None:
         raise OSError("kicad-cli was not found")
     with tempfile.TemporaryDirectory(prefix="kiassist-png-") as folder:
-        code, out, err = run_kicad_cli(cli.path, [*arguments, "--output", folder, str(source)], timeout=60)
-        made = sorted(Path(folder).glob("*.png"))
+        # PNGs get a folder and choose their names themselves.
+        target = folder if kind == "png" else str(Path(folder, f"page.{kind}"))
+        code, out, err = run_kicad_cli(cli.path, [*arguments, "--output", target, str(source)], timeout=60)
+        made = sorted(Path(folder).glob(f"*.{kind}"))
         if not made:
             raise OSError(f"kicad-cli made no picture ({code}): {(err or out).strip()[-300:]}")
         return made[0].read_bytes()
+
+
+def sheet_png(root: Path, page: str, dpi: int) -> bytes:
+    """Draw the sheet with the number *page* of a saved schematic.
+
+    Through a PDF, which looks the same: KiCad takes several times as long for
+    a PNG, and stores it so that cutting a part out of it takes long as well.
+    """
+    import pypdfium2
+
+    from ..pdf_text import png_of
+
+    pdf = _export(["sch", "export", "pdf", "--pages", page], root, "pdf")
+    with _pdfium:
+        try:
+            document = pypdfium2.PdfDocument(pdf)
+            try:
+                return png_of(document[0], dpi / 72)
+            finally:
+                document.close()
+        except pypdfium2.PdfiumError as exc:
+            raise OSError(f"The drawing of the sheet could not be read: {exc}") from exc
 
 
 def _marks(sheet: str, changes: ChangeSet) -> List[Tuple[str, Box]]:
@@ -134,7 +161,7 @@ def sheet_pictures(root: Path, sheets: Dict[str, Any], changes: ChangeSet) -> Li
     counts = Counter(item.sheet for item in (*changes.created, *changes.removed, *(a for _, a in changes.updated)))
 
     def draw(key: str) -> Picture:
-        png = _export(["sch", "export", "png", "--dpi", str(_SHEET_DPI), "--pages", sheets[key].page], root)
+        png = sheet_png(root, sheets[key].page, _SHEET_DPI)
         return _picture(sheets[key].name, png, _SHEET_DPI, _marks(key, changes), 15 * MM, (110 * MM, 70 * MM))
 
     drawn = [key for key, _ in Counter({key: count for key, count in counts.items() if key in sheets}).most_common(_MAX_PICTURES)]
@@ -220,7 +247,7 @@ def design_picture(
             back = side == "back" or not side and bool(references) and all(_is_on_back(item) for item in items)
             title, png = _board_png(root, back, dpi)
         else:
-            png = _export(["sch", "export", "png", "--dpi", str(dpi), "--pages", page], root)
+            png = sheet_png(root, page, dpi)
     scale = dpi / 25.4 / MM
     return title, cut_png(png, tuple(round(value * scale) for value in (area.left, area.top, area.right, area.bottom)))
 

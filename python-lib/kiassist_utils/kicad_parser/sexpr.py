@@ -23,7 +23,7 @@ distinguish them from unquoted identifiers when writing back.
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Union
+from typing import Any, Dict, List, Optional, Union
 
 
 class QStr(str):
@@ -195,13 +195,19 @@ def _fmt_atom(value: SExpr, precision: int) -> str:
     return value
 
 
+#: A list is written on one line when it is no longer than this.
+_LINE = 120
+
+
 def serialize(tree: SExpr, indent: int = 0, number_precision: int = 4) -> str:
     """Serialise a nested list back to a formatted S-expression string.
 
+    A list with others in it is written on one line when it fits, and
+    otherwise with each of them on a line of its own.
+
     Args:
         tree:             The S-expression tree (as returned by :func:`parse`).
-        indent:           Current indentation level in spaces (used internally
-                          for recursive calls).
+        indent:           Spaces that the text will be indented by.
         number_precision: Decimal places for floating-point numbers.  Use 4
                           for schematic/symbol files and 6 for PCB/footprint
                           files.
@@ -209,34 +215,47 @@ def serialize(tree: SExpr, indent: int = 0, number_precision: int = 4) -> str:
     Returns:
         A properly indented S-expression string.
     """
-    if not isinstance(tree, list):
-        return _fmt_atom(tree, number_precision)
+    #: What an atom is written as.  Files repeat the same few all the time.
+    known: Dict[Any, str] = {}
+    #: Each list as one line, by its id, or None when it does not fit.  Worked
+    #: out once and from the inside, as the lists in a list are part of its line.
+    lines: Dict[int, Optional[str]] = {}
+    out: List[str] = []
 
-    if not tree:
-        return "()"
+    def atom(value: SExpr) -> str:
+        if not value:  # 0.0 and -0.0 are equal
+            return _fmt_atom(value, number_precision)
+        key = (type(value), value)
+        text = known.get(key)
+        if text is None:
+            text = known[key] = _fmt_atom(value, number_precision)
+        return text
 
-    # Collect inline prefix: tag + leading non-list atoms
-    inline: list[str] = []
-    i = 0
-    while i < len(tree) and not isinstance(tree[i], list):
-        inline.append(_fmt_atom(tree[i], number_precision))
-        i += 1
+    def as_line(node: List[SExpr]) -> Optional[str]:
+        parts: List[Optional[str]] = [as_line(one) if isinstance(one, list) else atom(one) for one in node]
+        line = None if None in parts else "(" + " ".join(parts) + ")"
+        if line and (len(line) > _LINE or "\n" in line) and any(isinstance(one, list) for one in node):
+            line = None
+        lines[id(node)] = line
+        return line
 
-    prefix = "(" + " ".join(inline)
+    def write(node: SExpr, indent: int) -> None:
+        if not isinstance(node, list):
+            out.append(atom(node))
+            return
+        first = next((i for i, one in enumerate(node) if isinstance(one, list)), None)
+        line = lines[id(node)]
+        if line is not None and (first is None or len(line) + indent <= _LINE):
+            out.append(line)
+            return
+        out.append("(" + " ".join(map(atom, node[:first])))
+        pad = "\n" + " " * (indent + 2)
+        for one in node[first:]:
+            out.append(pad)
+            write(one, indent + 2)
+        out.append("\n" + " " * indent + ")")
 
-    if i >= len(tree):
-        # No child lists — everything fits on one line
-        return prefix + ")"
-
-    # There are child lists.  First try a single-line compact form.
-    child_parts = [serialize(tree[j], 0, number_precision) for j in range(i, len(tree))]
-    single = prefix + " " + " ".join(child_parts) + ")"
-    if len(single) + indent <= 120 and "\n" not in single:
-        return single
-
-    # Multi-line form: each child list on its own indented line.
-    child_indent = indent + 2
-    pad = " " * child_indent
-    child_lines = [pad + serialize(tree[j], child_indent, number_precision) for j in range(i, len(tree))]
-    close_pad = " " * indent
-    return prefix + "\n" + "\n".join(child_lines) + "\n" + close_pad + ")"
+    if isinstance(tree, list):
+        as_line(tree)
+    write(tree, indent)
+    return "".join(out)
