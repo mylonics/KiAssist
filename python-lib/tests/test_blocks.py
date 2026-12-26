@@ -215,6 +215,13 @@ class TestFiles:
         with pytest.raises(BlockError, match="There is no block .* There are connector-esd, crystal"):
             blocks.get(name)
 
+    def test_a_name_that_is_nearly_right(self):
+        assert blocks.meant("divider") == ["resistor-divider"] == [blocks.get("divider").name]
+        assert blocks.meant("i2c_pull_up") == ["i2c-pull-ups"]
+        assert blocks.meant("ldo") == ["ldo-adjustable", "ldo-fixed"]
+        with pytest.raises(BlockError, match="'ldo' can be ldo-adjustable or ldo-fixed"):
+            blocks.get("ldo")
+
     @pytest.mark.parametrize("changes, message", [
         ({"name": "../elsewhere"}, "cannot be a name here"),
         ({"changes": []}, "needs changes"),

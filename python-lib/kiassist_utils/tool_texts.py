@@ -1,10 +1,17 @@
-"""What a tool call is called in the chat, while it runs and once it is done."""
+"""What a tool call is called in the chat, while it runs and once it is done.
+
+The label of a step says what it is about: "Reading the pins of U3" and not only
+"Reading the pins".  So the user can follow what the model does without opening
+each step, and can stop it when it looks at the wrong thing.
+"""
 
 from __future__ import annotations
 
 import json
+import re
 from types import MappingProxyType
-from typing import Any, Callable, Dict, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
+from urllib.parse import urlsplit
 
 from .chat_tools import ASK_USER_NAME, PROPOSE_PLAN_NAME, UPDATE_PLAN_NAME
 from .context.tool_results import PAGE_TOOL_NAME
@@ -99,6 +106,148 @@ def running(name: str) -> str:
     return f"Running {name}"
 
 
+#: Longer labels are cut, so that the outcome still fits beside them.
+_LABEL_CHARS = 90
+
+
+def _short(value: Any, limit: int = 48) -> str:
+    text = " ".join(str(value or "").split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "\u2026"
+
+
+def _names(value: Any, limit: int = 3) -> str:
+    """Return ``U1, U2, U3 and 4 more``."""
+    names = [_short(one, 24) for one in (value if isinstance(value, (list, tuple)) else [value]) if one]
+    more = f" and {len(names) - limit} more" if len(names) > limit else ""
+    return ", ".join(names[:limit]) + more
+
+
+def _file(path: Any) -> str:
+    return _short(re.split(r"[\\/]", str(path or "").rstrip("\\/"))[-1])
+
+
+def _quoted(value: Any) -> str:
+    return f"\u201c{_short(value)}\u201d"
+
+
+#: Changes of a draft that say more in other words than their action.
+_CHANGES: Dict[str, Callable[[Mapping[str, Any]], str]] = {
+    "add_symbol": lambda c: f"add {_short(c.get('value')) or _file(str(c['lib_id']).replace(':', '/'))}",
+    "add_footprint": lambda c: f"add {_file(str(c['lib_id']).replace(':', '/'))}",
+    "add_block": lambda c: f"add {_names([part.get('value') or part.get('name') for part in c['parts']])}",
+    "add_ready": lambda c: f"add the circuit {_short(c['block'])}",
+    "edit_symbol": lambda c: f"change {_names(c.get('references') or c.get('reference'))}",
+    "replace_symbol": lambda c: f"replace {_short(c['reference'])}",
+    "connect": lambda c: f"connect {_names(c['pins'])}" + (f" to {_short(c['net'], 24)}" if c.get("net") else ""),
+    "rename_net": lambda c: f"rename {_short(c['net'], 24)} to {_short(c['to'], 24)}",
+    "move_to_sheet": lambda c: f"move {_names(c['references'])} to {_short(c['sheet'], 24)}",
+    "add_sheet": lambda c: f"add the sheet {_short(c['name'], 24)}",
+    "update_from_schematic": lambda c: "update the board from the schematic",
+    "arrange": lambda c: f"arrange {_names(c['references']) if isinstance(c.get('references'), list) else 'the parts'}",
+    "route": lambda c: f"route {_names(c.get('nets')) or 'the board'}",
+    "set_net_class": lambda c: f"set the net class {_short(c['name'], 24)}",
+    "add_outline": lambda c: "draw the outline",
+    "add_zone": lambda c: f"fill copper for {_short(c['net'], 24)}",
+    "set_track_width": lambda c: f"set the width of {_names(c.get('nets') or c.get('net')) or 'tracks'}",
+}
+
+
+def _change(change: Mapping[str, Any]) -> str:
+    action = str(change["action"])
+    if action in _CHANGES:
+        return _CHANGES[action](change)
+    about = change.get("references") or change.get("reference") or change.get("pins") or change.get("nets") or change.get("net") or change.get("name")
+    return f"{action.replace('_', ' ')} {_names(about)}".strip()
+
+
+def _drafting(arguments: Mapping[str, Any]) -> str:
+    changes = arguments["changes"]
+    more = len(changes) - 2
+    return f"Drafting: {', '.join(map(_change, changes[:2]))}" + (f" and {count(more, 'more change')}" if more > 0 else "")
+
+
+def _reading_datasheet(arguments: Mapping[str, Any]) -> str:
+    source = str(arguments["source"])
+    site = urlsplit(source).hostname if "://" in source else ""
+    # The id of a datasheet that was read before says nothing to anybody.
+    of = "" if re.fullmatch(r"[0-9a-f]{16}", source) else f" from {site}" if site else f" {_file(source)}" if "." in _file(source) else f" of {_file(source)}"
+    looked_for = f": {_short(arguments['question'])}" if arguments.get("question") else ""
+    pages = str(arguments.get("pages") or "")
+    return f"Reading the datasheet{of}{looked_for or (f', page{"s" if re.search("[-,]", pages) else ""} {_short(pages, 16)}' if pages else '')}"
+
+
+#: What a call is about, by its arguments.  Those that say nothing more than the name of the tool have none.
+_ABOUT: Dict[str, Callable[[Mapping[str, Any]], str]] = {
+    "schematic_get_symbol": lambda a: f"Reading {_short(a['reference'])} in the schematic",
+    "schematic_get_nets": lambda a: f"Reading the net {_short(a['net'])}" if a["net"] else "",
+    "schematic_search": lambda a: f"Searching the schematic for {_quoted(a['query'])}" if a["query"] else "",
+    "schematic_find_pins": lambda a: f"Finding pins {_short(a.get('pin_name') or a.get('type'))}" + (f" of {_short(a['reference'])}" if a.get("reference") else ""),
+    "design_pinout": lambda a: f"Reading the pins of {_short(a['reference'])}",
+    "pcb_get_footprint": lambda a: f"Reading {_short(a['reference'])} on the board",
+    "pcb_nearby": lambda a: f"Measuring around {_short(a['place'])}",
+    "pcb_free_space": lambda a: f"Looking for free space near {_short(a['near'])}",
+    "pcb_list_tracks": lambda a: f"Measuring the tracks of {_short(a['net'])}" if a["net"] else "",
+    "pcb_check_decoupling": lambda a: f"Measuring the capacitors at {_names(a['references'])}" if a["references"] else "",
+    "library_search": lambda a: f"Searching {'footprints' if a.get('kind') == 'footprint' else 'symbols'} for {_quoted(a['query'])}" if a["query"] else "",
+    "kicad_draft": _drafting,
+    "kicad_show": lambda a: f"Showing {_names([*(a.get('references') or ()), *(a.get('nets') or ())])} in KiCad" if a.get("references") or a.get("nets") else "",
+    "kicad_picture": lambda a: "Looking at the draft" if a.get("draft_id") else f"Looking at {_names(a.get('references')) or _short(a.get('sheet')) or _file(a['path'])}",
+    "block_list": lambda a: f"Looking at the ready circuit {_short(a['name'])}" if a["name"] else "",
+    "part_check_pins": lambda a: f"Comparing {_short(a.get('reference') or a.get('symbol'))} with its datasheet" if a.get("reference") or a.get("symbol") else "",
+    "simulate_circuit": lambda a: f"Simulating {_names(a['probes'])}" if a["probes"] else "",
+    "datasheet_read": _reading_datasheet,
+    "calculate": lambda a: f"Calculating: {_short(a['kind']).replace('_', ' ')}",
+    "web_search": lambda a: f"Searching the web for {_quoted(a['query'])}",
+    "web_read": lambda a: f"Reading {_short(urlsplit(str(a['address'])).hostname)}",
+    "part_search": lambda a: f"Looking for parts: {_short(a['words'])}",
+    "part_lookup": lambda a: f"Looking up {_short(a['query'])}",
+    "part_import": lambda a: f"Importing {_short(a.get('mpn') or a.get('lcsc') or a['spn'])}",
+    "part_draw": lambda a: f"Drawing the symbol of {_short(a['name'])}",
+    "symbol_lib_open": lambda a: f"Reading the library {_file(a['path'])}",
+    "symbol_lib_get_symbol": lambda a: f"Reading the symbol {_short(a['name'])}",
+    "symbol_lib_create_symbol": lambda a: f"Creating the symbol {_short(a['name'])}",
+    "symbol_lib_modify_symbol": lambda a: f"Changing the symbol {_short(a['name'])}",
+    "symbol_lib_delete_symbol": lambda a: f"Deleting the symbol {_short(a['name'])}",
+    "symbol_lib_list_libraries": lambda a: "Listing the symbol libraries",
+    "footprint_list_libraries": lambda a: "Listing the footprint libraries",
+    "footprint_get_details": lambda a: f"Reading the footprint {_file(a['path'])}",
+    "footprint_create": lambda a: f"Creating the footprint {_short(a['name'])}",
+    "footprint_modify": lambda a: f"Changing the footprint {_file(a['path'])}",
+    "project_requirement": lambda a: f"Noting the requirement {_quoted(a['text'])}" if a["action"] == "add" else "",
+    UPDATE_PLAN_NAME: lambda a: f"Following the plan, step {int(a['step'])}",
+    LOAD_TOOLS_NAME: lambda a: f"Getting the tools for {_names([str(group).replace('_', ' ') for group in a['groups']])}",
+    LOAD_SKILL_NAME: lambda a: f"Reading the instructions for {_short(a['name']).replace('-', ' ')}",
+}
+
+
+def doing(name: str, arguments: Mapping[str, Any]) -> str:
+    """Return what a call does and what it is about, without punctuation at the end."""
+    try:
+        return _short(_ABOUT[name](arguments), _LABEL_CHARS) or running(name)
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+        return running(name)  # nothing special, or the model left out what it is about
+
+
+_PART, _ACTION = re.compile(r'"lib_id"\s*:'), re.compile(r'"action"\s*:')
+
+
+class Writing:
+    """Says how far the model is with writing a call down, which takes a while for a large draft."""
+
+    def __init__(self, name: str) -> None:
+        self._name, self._text = name, ""
+
+    def add(self, piece: str) -> str:
+        """Take the next piece of the arguments and return what to show."""
+        self._text += piece
+        if self._name != "kicad_draft":
+            return running(self._name)
+        for thing, pattern in (("part", _PART), ("change", _ACTION)):
+            if (number := len(pattern.findall(self._text))) > 1:
+                return f"{running(self._name)}, {count(number, thing)} so far"
+        return running(self._name)
+
+
 def count(number: Any, thing: str) -> str:
     """Return ``1 net`` or ``3 nets``."""
     if number == 1:
@@ -120,7 +269,7 @@ def _status(data: Mapping[str, Any]) -> str:
 
 def _draft(data: Mapping[str, Any]) -> str:
     changes = data.get("changes") or []
-    new = data.get("new_issues") or []
+    new: List[Any] = [*(data.get("new_issues") or []), *(data.get("design_issues") or [])]
     return f"{count(len(changes), 'change')}, {count(len(new), 'new finding') if new else 'nothing new in the check'}"
 
 
@@ -236,8 +385,10 @@ def outcome(name: str, content: str, is_error: bool, arguments: Mapping[str, Any
     if name == UPDATE_PLAN_NAME:
         state = arguments.get("state")
         return f"Step {arguments.get('step')} {'started' if state == 'doing' else state}"
-    if name in (LOAD_TOOLS_NAME, LOAD_SKILL_NAME, PAGE_TOOL_NAME):
-        return "Done"
+    if name == LOAD_TOOLS_NAME:
+        return count(content.count(",") + 1, "tool")
+    if name in (LOAD_SKILL_NAME, PAGE_TOOL_NAME):
+        return "Read"
     data = answer.get("data", answer) if isinstance(answer, dict) else answer
     try:
         if name in _DONE and data is not None:

@@ -340,6 +340,7 @@ class ChatCompletionsProvider(AIProvider):
                             yield AIChunk(calling=tc_delta.function.name)
                         if tc_delta.function and tc_delta.function.arguments:
                             tool_call_accum[idx]["arguments"] += tc_delta.function.arguments
+                            yield AIChunk(arguments=tc_delta.function.arguments)
 
         except Exception as exc:
             raise Exception(f"The model server failed: {exc}") from exc

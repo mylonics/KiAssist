@@ -7,7 +7,7 @@ import { useChat } from '../../composables/useChat';
 import { useKiCad } from '../../composables/useKiCad';
 import { useObserved } from '../../composables/useObserved';
 import { useProviders } from '../../composables/useProviders';
-import { piecesOf } from '../../shared/runs';
+import { lastThought, piecesOf } from '../../shared/runs';
 import { clickedPage, readingsOf } from '../../shared/sheets';
 import Notices from '../Notices.vue';
 import WhoAnswers from '../WhoAnswers.vue';
@@ -149,9 +149,10 @@ defineExpose({ focus, newChat });
           <ChatQuestion :text="chat.run.user_text" :selection="chat.run.selection" :images="chat.run.images" :added="chat.run.added" />
           <AskedBeside v-for="message in chat.beside" :key="message.id" :message="message" />
           <div class="reply">
-            <ChatReply :pieces="piecesOf(chat.run.parts, chat.run.tool_history)" :names="chat.names" :readings="readings" :thoughts="chat.run.thinking" :since="chat.activitySince" />
-            <p v-if="chat.thinking" class="quiet">
+            <ChatReply :pieces="piecesOf(chat.run.parts, chat.run.tool_history)" :names="chat.names" :readings="readings" :thoughts="chat.run.thinking" />
+            <p v-if="chat.thinking" class="quiet doing">
               <WorkingText :label="(chat.run.activity ?? (chat.run.parts.length ? 'Working' : 'Thinking')).replace(/…$/, '')" :since="chat.activitySince" />
+              <span v-if="lastThought(chat.run.thought)" class="thought">{{ lastThought(chat.run.thought) }}</span>
             </p>
             <ApprovalCard v-if="chat.run.approval" :request="chat.run.approval" />
             <AskingCard v-if="chat.run.question" :key="chat.run.question.id" :question="chat.run.question" />

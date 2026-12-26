@@ -35,6 +35,7 @@ from typing import Any, Dict, Mapping, NamedTuple, Optional, Sequence, Tuple
 from ..cancellation import Cancelled, is_cancelled
 from ..config_store import kiassist_home
 from ..proc_utils import bind_child_lifetime, child_popen_kwargs, kill_pid
+from ..progress import say
 from .session import KiCadError
 
 __all__ = [
@@ -337,6 +338,7 @@ def _fill(folder: Path) -> None:
     python_download, compiled = _PLATFORMS[_platform()]
     for what, name in ((_ROUTER, "router.zip"), (python_download, "python.tar.gz")):
         archive = folder / name
+        say(f"Downloading {'the router' if what is _ROUTER else 'Python for it'}, {what.size / 1e6:.0f} MB")
         _download(what, archive)
         _unpack(archive, folder)
         archive.unlink()
@@ -347,6 +349,7 @@ def _fill(folder: Path) -> None:
 
     python, log, home = _python_of(folder), folder / "install.log", folder / "home"
     home.mkdir()
+    say("Installing its packages")
     wanted = folder / "packages.txt"
     wanted.write_text(_PACKAGES, encoding="utf-8")
     try:

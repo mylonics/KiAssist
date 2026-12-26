@@ -1,0 +1,133 @@
+"""What the user sees of a call while it runs: what it is about, what it does right now, and for how long."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+
+import pytest
+
+from kiassist_utils import tool_texts
+from kiassist_utils.ai.base import AIChunk
+from kiassist_utils.events import EventHub
+from kiassist_utils.progress import progress_scope, say
+from kiassist_utils.runs import Run
+from tests.test_chat_streaming import _use, _wait_done, api  # noqa: F401
+from tests.test_chat_tools import _call, _Scripted, _shown, _wait_for
+
+
+def _run() -> Run:
+    return Run(EventHub(), "local", "m")
+
+
+class TestLabels:
+    @pytest.mark.parametrize("name, arguments, label", [
+        ("schematic_get_symbol", {"path": "a", "reference": "U3"}, "Reading U3 in the schematic"),
+        ("schematic_get_nets", {"path": "a", "net": "SDA"}, "Reading the net SDA"),
+        ("schematic_get_nets", {"path": "a"}, "Reading nets"),
+        ("library_search", {"query": "AP2112K"}, "Searching symbols for “AP2112K”"),
+        ("library_search", {"query": "SOT-23", "kind": "footprint"}, "Searching footprints for “SOT-23”"),
+        ("datasheet_read", {"source": "U1", "question": "dropout"}, "Reading the datasheet of U1: dropout"),
+        ("datasheet_read", {"source": "https://www.ti.com/lit/a.pdf", "pages": "3-5"}, "Reading the datasheet from www.ti.com, pages 3-5"),
+        ("datasheet_read", {"source": "/home/me/secret/LM358.pdf"}, "Reading the datasheet LM358.pdf"),
+        ("datasheet_read", {"source": "0123456789abcdef", "pages": "7"}, "Reading the datasheet, page 7"),
+        ("load_skill", {"name": "new-board"}, "Reading the instructions for new board"),
+        ("load_tools", {"groups": ["board_details", "order"]}, "Getting the tools for board details, order"),
+        ("kicad_draft", {"changes": [
+            {"action": "add_symbol", "lib_id": "Device:R", "value": "10k"}, {"action": "connect", "pins": ["R1.1"], "net": "SDA"},
+            {"action": "add_no_connect", "pins": ["U1.4"]}, {"action": "remove", "references": ["R9"]},
+        ]}, "Drafting: add 10k, connect R1.1 to SDA and 2 more changes"),
+        ("kicad_draft", {"changes": [{"action": "remove", "references": ["R1", "R2", "R3", "R4", "R5"]}]},
+         "Drafting: remove R1, R2, R3 and 2 more"),
+    ])
+    def test_it_says_what_the_call_is_about(self, name, arguments, label):
+        assert tool_texts.doing(name, arguments) == label
+
+    @pytest.mark.parametrize("name", [*tool_texts._ABOUT, "nobody_knows_it"])
+    @pytest.mark.parametrize("junk", [None, 7, "", [], {}, [None], [{}], "x" * 5000 + "\nline"])
+    def test_whatever_the_model_sends(self, name, junk):
+        keys = ("path", "reference", "references", "net", "nets", "query", "kind", "source", "changes", "name", "groups",
+                "step", "address", "place", "near", "words", "probes", "action", "text", "pin_name")
+        for arguments in ({}, dict.fromkeys(keys, junk)):
+            label = tool_texts.doing(name, arguments)
+            assert label and len(label) <= 90 and "\n" not in label
+
+    def test_a_large_draft_counts_while_it_is_written(self):
+        writing = tool_texts.Writing("kicad_draft")
+        pieces = ['{"changes": [{"action": "add_block", "parts": [{"li', 'b_id": "Device:R"}', ', {"lib_id": "Device:C"}', "]}"]
+        assert [writing.add(piece) for piece in pieces] == [*["Drafting the change"] * 2, *["Drafting the change, 2 parts so far"] * 2]
+
+
+class TestStages:
+    def test_nobody_listens(self):
+        say("Running ERC")
+
+    def test_a_listener_that_fails_stops_no_tool(self):
+        with progress_scope(lambda stage: 1 / 0):
+            say("Running ERC")
+
+    def test_a_step_has_its_own_clock(self, monkeypatch):
+        now = [100.0]
+        monkeypatch.setattr("kiassist_utils.runs.time.monotonic", lambda: now[0])
+        run = _run()
+        first = run.start_tool("order_check", "Checking", {})
+        now[0] += 5
+        second = run.start_tool("pcb_open", "Reading", {})
+        now[0] += 2
+        run.finish_tool(second, "{}", "Done", False, 2000)
+        run.tell_stage(first, "Running DRC")
+        shown = run.snapshot()["tool_history"]
+        assert [(step["duration_ms"], step.get("stage")) for step in shown] == [(7000, "Running DRC"), (2000, None)]
+
+    def test_a_stage_ends_with_its_step(self):
+        run = _run()
+        step = run.start_tool("order_check", "Checking", {})
+        run.tell_stage(step, "Running DRC")
+        run.finish_tool(step, "{}", "Done", False, 5)
+        run.tell_stage(step, "Making the files")  # it was stopped, and its thread goes on for a moment
+        assert "stage" not in run.snapshot()["tool_history"][step]
+
+    def test_what_goes_on_in_other_words_keeps_its_clock(self, monkeypatch):
+        now = [0.0]
+        monkeypatch.setattr("kiassist_utils.runs.time.monotonic", lambda: now[0])
+        run = _run()
+        run.set_activity("Drafting the change")
+        now[0] = 4.0
+        run.set_activity("Drafting the change, 2 parts so far", goes_on=True)
+        assert run.snapshot()["activity_ms"] == 4000
+        run.set_activity("Reading")
+        assert run.snapshot()["activity_ms"] == 0
+
+    def test_the_chat_shows_what_a_tool_says(self, api, monkeypatch):  # noqa: F811
+        go_on = threading.Event()
+
+        async def execute(name: str, arguments: dict):
+            say("Running ERC on the change")
+            await asyncio.to_thread(go_on.wait, 5)
+            return json.dumps({"status": "ok", "data": {}}), False
+
+        monkeypatch.setattr(api, "_execute_mcp_tool", execute)
+        _use(api, monkeypatch, _Scripted([_call("schematic_get_symbol", path="a.kicad_sch", reference="U3")]))
+        stream = api.start_stream_message("look")["stream_id"]
+        step = _wait_for(lambda: next((s for s in _shown(api, stream)["tool_history"] if s.get("stage")), None))
+        assert (step["label"], step["stage"]) == ("Reading U3 in the schematic", "Running ERC on the change")
+        go_on.set()
+        assert "stage" not in _wait_done(api, stream)["tool_history"][0]
+
+    def test_the_chat_shows_a_call_while_it_is_written(self, api, monkeypatch):  # noqa: F811
+        seen = []
+
+        class Model(_Scripted):
+            async def chat_stream(self, messages, tools=None, system_prompt=None):
+                if not self.seen:
+                    yield AIChunk(calling="kicad_draft")
+                    for _ in range(3):
+                        yield AIChunk(arguments='{"lib_id": "Device:R"}')
+                    seen.append(api._run.activity)
+                async for chunk in super().chat_stream(messages, tools, system_prompt):
+                    yield chunk
+
+        _use(api, monkeypatch, Model())
+        _wait_done(api, api.start_stream_message("draw")["stream_id"])
+        assert seen == ["Drafting the change, 3 parts so far"] and api._run.activity is None

@@ -18,6 +18,7 @@ from ..config_store import kiassist_home
 from .board_rules import RuleSet
 from .changeset import ChangeSet, Item
 from .checks import Issue
+from .findings import Finding
 from .pictures import Picture
 
 logger = logging.getLogger(__name__)
@@ -80,6 +81,7 @@ def save(draft: Any) -> None:
         "nets": [[*pin, *nets] for pin, nets in draft.nets.items()],
         "new_issues": [_issue(issue) for issue in draft.new_issues],
         "fixed_issues": [_issue(issue) for issue in draft.fixed_issues],
+        "design_issues": [finding.to_dict() for finding in draft.design_issues],
         "issue_count": draft.issue_count, "sync": bool(draft.sync),
         "sheets": {key: list(sheet) for key, sheet in draft.sheets.items()},
         "created": [_item(item) for item in changes.created], "removed": [_item(item) for item in changes.removed],
@@ -149,6 +151,7 @@ def load(draft_id: str) -> Optional[Any]:
             nets={(reference, pin): (old, new) for reference, pin, old, new in saved["nets"]},
             new_issues=[_issue_from(issue) for issue in saved["new_issues"]],
             fixed_issues=[_issue_from(issue) for issue in saved["fixed_issues"]],
+            design_issues=[Finding.from_dict(finding) for finding in saved.get("design_issues", ())],
             issue_count=saved["issue_count"], sync=saved["sync"] or None,
             sheets={key: Sheet(*sheet) for key, sheet in saved["sheets"].items()}, pictures=pictures,
             before=files["before"], after=files["after"], placed=items(saved["placed"]),

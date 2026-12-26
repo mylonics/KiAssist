@@ -16,9 +16,10 @@ import itertools
 import logging
 import threading
 from concurrent.futures import Future
-from typing import Any, Awaitable, Callable, List, Sequence, Tuple, TypeVar
+from typing import Any, Awaitable, Callable, List, Optional, Sequence, Tuple, TypeVar
 
 from .cancellation import Cancelled, cancel_scope
+from .progress import Listener, progress_scope
 from .tool_policy import Access, side_by_side
 
 logger = logging.getLogger(__name__)
@@ -83,21 +84,25 @@ class ToolRunner:
         arguments: dict,
         access: Access,
         cancel: threading.Event,
+        progress: Optional[Listener] = None,
     ) -> Tuple[str, bool]:
-        """Run a tool and return ``(text, is_error)``; returns early on *cancel*."""
+        """Run a tool and return ``(text, is_error)``; returns early on *cancel*.
+
+        *progress* gets what the tool says about its work, from its thread.
+        """
         writes = access is not Access.READ
         started = threading.Event()
 
         def work() -> Tuple[str, bool]:
             if not writes:
                 started.set()
-                with cancel_scope(cancel):
+                with cancel_scope(cancel), progress_scope(progress):
                     return asyncio.run(function(name, arguments))
             with self._write_lock:
                 if cancel.is_set():
                     return STOPPED, True
                 started.set()
-                with cancel_scope(cancel):
+                with cancel_scope(cancel), progress_scope(progress):
                     return asyncio.run(function(name, arguments))
 
         task = asyncio.wrap_future(_start(work, name))

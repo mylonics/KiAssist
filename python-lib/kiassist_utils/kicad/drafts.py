@@ -14,10 +14,12 @@ import tempfile
 import threading
 import uuid
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
+from ..progress import say
 from . import saved_drafts, session
 from .board_edits import SYNC, BoardEditor, match_by_reference, sync_settings
 from .board_rules import RULE_EDITS, RuleSet, apply_rules, merged_project, read_rules
@@ -25,15 +27,17 @@ from .changeset import (
     ChangeSet, Item, Snapshot, apply_changes, compare, is_schematic, read_items, sheet_key, still_the_same, take_snapshot,
 )
 from .checks import Issue, item_names, new_and_fixed, new_and_fixed_on_board, run_checks
-from .circuit import circuit_of_files, reference_key, short_net_name
+from .circuit import Circuit, circuit_of, known_circuit, reference_key, remember_circuit, short_net_name
 from .design import (
     Design, Files, editor_of, find_design, format_version, read_current, read_open, read_saved, replace_files, write_copy,
 )
+from .findings import Dismissals, Finding
 from .geometry import MM, Box, item_box
 from .pictures import Picture, board_pictures, sheet_pictures
 from .placement import compare_placements, score_of
 from .legibility import new_problems
 from .requirements_check import Requirements, check_requirements
+from .rules import check_circuit, new_findings
 from .schematic_edits import EditError, PinNets, SchematicEditor, joined_nets, pin_nets
 from .session import KiCadError, connect, in_plain_words, libraries_ready, open_document, windowless
 
@@ -86,6 +90,10 @@ class Draft:
     only_nets: Optional[List[str]] = None
     #: What the change makes hard to read in a schematic, such as texts on top of each other.
     hard_to_read: List[Issue] = field(default_factory=list)
+    #: What the electrical rules of KiAssist find that they did not find before, such as an LED without a resistor.
+    design_issues: List[Finding] = field(default_factory=list)
+    #: The circuit before the change and with it, for a schematic.
+    circuits: Optional[Tuple[Circuit, Circuit]] = field(default=None, repr=False)
     #: How the changes came about: values that were assumed or calculated, and from which source.
     about: List[str] = field(default_factory=list)
     #: Changes of the assistant's draft that the user does not want.
@@ -115,7 +123,8 @@ class Draft:
         are on a board.
         """
         judged = self.about if self.design.is_board else self.only_nets is None and self.nets
-        return bool(judged or self.warnings() or self.new_issues or self.hard_to_read)
+        breaks = any(finding.severity == "error" for finding in self.design_issues)
+        return bool(judged or self.warnings() or self.new_issues or self.hard_to_read or breaks)
 
     @property
     def summary(self) -> str:
@@ -155,6 +164,9 @@ class Draft:
             "fixed_issues": _cut([str(issue) for issue in self.fixed_issues]),
             "issue_count": self.issue_count, "left_out": self.left_out, "only_nets": self.only_nets,
             "about": self.about, "hard_to_read": _cut([str(issue) for issue in self.hard_to_read]),
+            "design_issues": _cut([
+                {"severity": finding.severity, "message": finding.message, "fix": finding.fix} for finding in self.design_issues
+            ]),
             "can_skip": self.state == "draft" and len(self.edits) > 1 and not self.sync,
         }
         if pictures:
@@ -384,18 +396,38 @@ def _what_it_does_to_the_placement(draft: Draft) -> List[str]:
     return [said] if (said := compare_placements(before, after)) else []
 
 
+class _ReadOnce:
+    """The parts and nets of a schematic at one moment, asked for once although several steps need them."""
+
+    def __init__(self, schematic: Any) -> None:
+        self.get_netlist = functools.cache(schematic.get_netlist)
+        self.get_symbols = functools.cache(schematic.get_symbols)
+
+
+def _what_the_rules_find(draft: Draft) -> List[Finding]:
+    """Return what the electrical rules find in the changed schematic only, without what the user dismissed."""
+    if not draft.circuits:
+        return []
+    old, new = draft.circuits
+    now = check_circuit(new)
+    if all(finding.severity == "note" for finding in now.findings):
+        return []
+    found = new_findings(check_circuit(old), now, new)
+    return Dismissals(draft.design.folder).split(found)[0] if found else []
+
+
 def _broken_requirements(draft: Draft) -> List[str]:
     """Return what the user asked for and would no longer have."""
     if draft.design.is_board:
         return []
     try:
         wanted = Requirements(draft.design.folder).load()
-        if not wanted:
+        if not wanted or not draft.circuits:
             return []
-        now = check_requirements(circuit_of_files(draft.design, draft.after), wanted)
+        now = check_requirements(draft.circuits[1], wanted)
         if not now.findings and not now.not_checked:
             return []
-        was = check_requirements(circuit_of_files(draft.design, draft.before), wanted)
+        was = check_requirements(draft.circuits[0], wanted)
     except KiCadError as exc:
         return [f"The requirements were not checked: {exc}"]
     known = {finding.rule for finding in was.findings}
@@ -454,7 +486,7 @@ class DraftStore:
             if sync:
                 source = source or read_current(design.partner())
                 write_copy(design.partner(), source, work)
-            draft = self._work_out(design, root, changes, sync, nets)
+            draft = self._work_out(design, root, changes, sync, nets, before)
             draft.before, draft.source = dict(before), source or {}
             draft.path, draft.edits = str(path), [dict(change) for change in changes]
             if design.is_board:
@@ -465,7 +497,13 @@ class DraftStore:
                 draft.after = read_saved(Design(root))
                 if taken := [name for name in draft.after if name not in before and (design.folder / name).exists()]:
                     raise EditError(f"There is already a file {taken[0]} in the project. Give the sheet another file name.")
-            draft.pictures = self._draw(draft, root)
+            say("Drawing the pictures")
+            with ThreadPoolExecutor(max_workers=1) as beside:  # KiCad draws in a process of its own
+                findings = beside.submit(_what_the_rules_find, draft)
+                draft.pictures = self._draw(draft, root)
+                draft.design_issues = findings.result()
+        if draft.circuits:  # a corrected draft starts from the same design
+            remember_circuit(design, before, draft.circuits[0])
         draft.about = [*about, *_what_it_does_to_the_placement(draft)]
         self._note_format(draft)
         draft.notes += _broken_requirements(draft)
@@ -529,10 +567,12 @@ class DraftStore:
 
     def _work_out(
         self, design: Design, root: Path, changes: Sequence[Dict[str, Any]], sync: Any, only_nets: Optional[Sequence[str]],
+        before: Files,
     ) -> Draft:
         from kipy.proto.common.types import DocumentType
 
         first = root.with_suffix(".kicad_sch") if sync else root
+        say("Opening a copy in KiCad")
         with windowless(first, libraries="footprint" if design.is_board else "symbol", scratch=True) as kicad:
             if sync:
                 kicad.open_document(str(root), DocumentType.DOCTYPE_PCB)
@@ -541,7 +581,10 @@ class DraftStore:
             if has_fills:
                 document.refill_zones(max_poll_seconds=120, poll_interval_seconds=0.05)
             old = take_snapshot(document)
-            old_nets = _pad_nets(old) if design.is_board else pin_nets(document)
+            read = document if design.is_board else _ReadOnce(document)
+            old_nets = _pad_nets(old) if design.is_board else pin_nets(read)
+            old_circuit = None if design.is_board else known_circuit(design, before) or circuit_of(read)
+            say(f"Running {'DRC' if design.is_board else 'ERC'} on the design as it is")
             old_issues = run_checks(document, old)
             has_rules = design.is_board and any(change.get("action") in RULE_EDITS for change in changes)
             old_rules = read_rules(document) if has_rules else None
@@ -549,6 +592,7 @@ class DraftStore:
             notes: List[str] = []
             own_names: List[str] = []
             was = old_nets
+            say("Making the changes")
             if sync:
                 schematic = kicad.get_schematic()
                 if match_by_reference(document, schematic):
@@ -576,7 +620,8 @@ class DraftStore:
                 document.refill_zones(max_poll_seconds=120, poll_interval_seconds=0.05)
             new = take_snapshot(document)
             changed = compare(old, new)
-            new_nets = _pad_nets(new) if design.is_board else pin_nets(document)
+            read = document if design.is_board else _ReadOnce(document)
+            new_nets = _pad_nets(new) if design.is_board else pin_nets(read)
             nets = _different(old_nets, new_nets)
             rules = (old_rules, new_rules) if old_rules and (new_rules := read_rules(document)) != old_rules else None
             if not changed and not rules:
@@ -596,7 +641,9 @@ class DraftStore:
                     f"{' and '.join(joined)} are one net now. To move a pin to another net, use disconnect before connect."
                     for joined in joined_nets(was, new_nets)
                 ]
+            say(f"Running {'DRC' if design.is_board else 'ERC'} on the change")
             issues = run_checks(document, new)
+            circuits = (old_circuit, circuit_of(read)) if old_circuit is not None else None
             touched = {item.id for item in (*changed.created, *(after for _, after in changed.updated))}
             marks = [] if design.is_board else new_problems(document, old, new, touched)
             places = _places(document, new)
@@ -615,7 +662,8 @@ class DraftStore:
             } if not design.is_board else {}
         return Draft(
             "", design, sentences, notes, changed, nets, added, fixed, len(issues), sync, rules, sheets,
-            places=places, hard_to_read=marks, only_nets=None if only_nets is None else [str(net) for net in only_nets],
+            places=places, hard_to_read=marks, circuits=circuits,
+            only_nets=None if only_nets is None else [str(net) for net in only_nets],
         )
 
     @staticmethod
@@ -659,6 +707,8 @@ class DraftStore:
                 replace_files(draft.design.folder, _touched_files(draft), draft.before)
                 draft.state = "files"
                 saved_drafts.save(draft)
+                if draft.circuits:  # the next question about the design needs no KiCad then
+                    remember_circuit(draft.design, read_saved(draft.design), draft.circuits[1])
                 return self._placed(
                     draft, "file", "The design is not open in KiCad, so it is saved to its file. kicad_undo takes it back.",
                 )

@@ -272,7 +272,10 @@ class ClaudeCodeSession(AgentSession):
                     elif text := delta.get("thinking"):
                         yield AIChunk(thinking=text)
                     elif current and delta.get("type") == "input_json_delta":
-                        inputs[current] += delta.get("partial_json") or ""
+                        piece = delta.get("partial_json") or ""
+                        inputs[current] += piece
+                        if piece:
+                            yield AIChunk(arguments=piece)
                 elif what == "message_delta":
                     stop_reason = str((event.get("delta") or {}).get("stop_reason") or stop_reason)
                     usage.update({name: n for name, n in (event.get("usage") or {}).items() if n is not None})

@@ -48,6 +48,7 @@ from .kicad.pictures import Picture
 from .kicad.session import KiCadError
 from .kicad.values import parse_value
 from .proc_utils import child_popen_kwargs
+from .progress import say
 
 logger = logging.getLogger(__name__)
 
@@ -127,7 +128,7 @@ def find_datasheet(
         raise KiCadError("Say which datasheet: a part such as U1, a web address, or the path of a PDF.")
     folder = _project_folder(project)
     library = _Library(folder)
-    if known := library.with_id(source):
+    if known := library.with_id(source) or _seen(source):
         return known
     if address := address_of(source):
         return library.from_address(address, unknown_site)
@@ -143,6 +144,15 @@ def find_datasheet(
     if project is None:
         raise KiCadError(f"To find the datasheet of {source}, KiAssist needs the project. Or give an address or file.")
     return _of_part(_find_part(source, project), library)
+
+
+#: Where the datasheets of this session are kept, by their id.
+_kept_in: Dict[str, Optional[Path]] = {}
+
+
+def _seen(id: str) -> Optional[Datasheet]:
+    """Return a datasheet that was read in this session, also when nobody says for which project."""
+    return _Library(_kept_in[id]).with_id(id) if id in _kept_in else None
 
 
 def _project_folder(project: str | os.PathLike | None) -> Optional[Path]:
@@ -331,11 +341,13 @@ class _Library:
 
     def _read(self, datasheet: Datasheet) -> Datasheet:
         """Read the text unless that was done before, and note the datasheet down."""
+        _kept_in[datasheet.id] = self.folder
         text = _text_file(datasheet)
         if datasheet.pages and _load_text(text):
             return datasheet
         content = _load_text(text)
         if content is None:
+            say("Reading its text")
             content = _read_pdf(datasheet.file)
             self.store.mkdir(parents=True, exist_ok=True)
             _write_json(text, content)
@@ -459,6 +471,7 @@ def load(address: str, target: Path) -> None:
         KiCadError: The site refuses, it is too large, or it is not a PDF.
     """
     deadline = time.monotonic() + _DOWNLOAD_S
+    say(f"Loading it from {urlsplit(address).hostname}")
     by_hand = f"Ask the user to open {address} in a browser, save the PDF in the project folder and give its path."
     with open_address(address, "application/pdf,*/*;q=0.5", "datasheet", deadline, by_hand) as (answer, _):
         _save(answer, target, deadline, by_hand)

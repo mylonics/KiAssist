@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .ai.base import AIMessage, ToolSchema
 from .chat_tools import SCHEMAS as TALKING_TOOLS
-from .context.skills import list_skills, read_skill
+from .context.skills import find_skill, list_skills, read_skill
 from .context.tool_results import PAGE_TOOL_NAME, PAGE_TOOL_SCHEMA
 
 #: The argument of ``kicad_draft`` that the chat reads itself.
@@ -150,8 +150,8 @@ def _load_skill_schema(project_dir: Optional[Path]) -> List[ToolSchema]:
     return [{
         "name": LOAD_SKILL_NAME,
         "description": (
-            "Read the instructions for a kind of task. Do this before you start on one of "
-            f"these, once per chat:\n{lines}"
+            "Read the instructions for a kind of task, which brings the tools for it too. Do this before you "
+            f"start on one of these, once per chat:\n{lines}"
         ),
         "inputSchema": {
             "type": "object",
@@ -227,6 +227,10 @@ def visible_tools(
     return visible
 
 
+def _tools_of(groups: Sequence[str]) -> List[str]:
+    return [tool for group in dict.fromkeys(groups) for tool in GROUPS[group].tools]
+
+
 def answer_chat_tool(
     name: str, arguments: Mapping[str, Any], project_dir: Optional[Path] = None
 ) -> Tuple[str, bool, List[str]]:
@@ -236,12 +240,13 @@ def answer_chat_tool(
         if text is None:
             known = ", ".join(skill.name for skill in list_skills(project_dir))
             return f"There is no such skill. Skills: {known}.", True, []
-        return text, False, []
+        skill = find_skill(str(arguments.get("name", "")), project_dir)
+        return text, False, _tools_of([group for group in skill.tools if group in GROUPS] if skill else [])
 
     groups = arguments.get("groups")
     if isinstance(groups, str):
         groups = [groups]
     if not isinstance(groups, list) or not groups or any(g not in GROUPS for g in groups):
         return f"Name one or more of these groups: {', '.join(GROUPS)}.", True, []
-    names = [tool for group in dict.fromkeys(groups) for tool in GROUPS[group].tools]
+    names = _tools_of(groups)
     return f"Ready to use: {', '.join(names)}.", False, names

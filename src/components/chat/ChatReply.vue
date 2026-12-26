@@ -15,8 +15,6 @@ const props = defineProps<{
   pieces: Piece[]; names: KnownNames; thoughts?: string;
   /** The datasheets that were read in the whole chat. */
   readings?: Reading[];
-  /** When the current step began. */
-  since?: number;
   /** What is put away behind one line, unless it is `unfolded`. */
   work?: Work | null;
   unfolded?: boolean;
@@ -43,7 +41,7 @@ const { showDrawn } = useAround();
     <MessageText v-if="piece.type === 'text'" :text="piece.text" :names="names" :readings="own" :earlier="readings" />
     <ChatQuestion v-else-if="piece.type === 'user'" :text="piece.text" :added="piece.added" />
     <p v-else-if="piece.type === 'note'" class="quiet">{{ piece.text }}</p>
-    <div v-else-if="piece.type === 'steps'" class="steps"><ToolStep v-for="(step, at) in piece.steps" :key="at" :step="step" :since="since ?? 0" /></div>
+    <div v-else-if="piece.type === 'steps'" class="steps"><ToolStep v-for="(step, at) in piece.steps" :key="at" :step="step" /></div>
     <PlacedDraft v-else-if="piece.type === 'draft'" :draft-id="piece.id" />
     <SimulationCard v-else-if="piece.type === 'curves'" :id="piece.id" :title="piece.title" />
     <div v-else-if="piece.type === 'drawn'" class="card placed">

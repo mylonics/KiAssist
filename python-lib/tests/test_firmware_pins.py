@@ -8,7 +8,7 @@ from typing import Dict, List
 import pytest
 
 from kiassist_utils.kicad.circuit import Circuit, Part, Pin
-from kiassist_utils.kicad.firmware_pins import Use, find_uses, firmware_check, gpio_named
+from kiassist_utils.kicad.firmware_pins import Use, find_firmware, find_uses, firmware_check, gpio_named
 from kiassist_utils.kicad.session import KiCadError
 
 
@@ -197,3 +197,13 @@ def test_which_controller(tmp_path):
 def test_a_use_in_words():
     assert Use("PA1", "LED", "", "a.h", 3).where == "a.h:3"
     assert Use("PA1", "TX", "TX", "a.h", 3).said == "TX"
+
+
+def test_firmware_that_is_looked_for_in_the_wrong_place(tmp_path):
+    (tmp_path / "firmware").mkdir()
+    (tmp_path / "firmware" / "main.c").write_text("int main(void) {}", encoding="utf-8")
+    (tmp_path / "board.kicad_pro").write_text("{}", encoding="utf-8")
+    project = tmp_path / "board.kicad_pro"
+    assert find_firmware(project, str(tmp_path / "elsewhere" / "firmware")) == tmp_path / "firmware"
+    with pytest.raises(KiCadError, match="these have code: firmware"):
+        find_firmware(project, str(tmp_path / "elsewhere" / "source"))

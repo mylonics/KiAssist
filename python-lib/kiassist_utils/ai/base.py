@@ -157,6 +157,8 @@ class AIChunk:
         provider_content: See :attr:`AIMessage.provider_content` (final chunk).
         calling:    Name of a tool that the model begins to call.  What it
                     calls it with is still being written.
+        arguments:  The next piece of what it is called with, as JSON text.
+                    Not every provider hands it over.
     """
 
     text: str = ""
@@ -167,6 +169,7 @@ class AIChunk:
     stop_reason: str = ""
     provider_content: Any = field(default=None, repr=False, compare=False)
     calling: str = ""
+    arguments: str = ""
 
 
 @dataclass

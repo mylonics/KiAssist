@@ -498,6 +498,8 @@ def find_firmware(design: str | os.PathLike, firmware: str = "") -> Path:
         return path
     folder = firmware_path(design)
     having = sorted({file.relative_to(folder).parts[0] for file in _files(folder)})
+    if path.name in having:  # the right name, only looked for in the wrong place
+        return folder / path.name
     hint = f" In the folder of the project these have code: {', '.join(having[:10])}." if having else ""
     raise KiCadError(f"There is no firmware at {path}.{hint}")
 

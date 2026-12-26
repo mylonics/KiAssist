@@ -39,7 +39,7 @@ const open = ref(false);
         <button type="button" class="link" :aria-expanded="open" @click="open = !open">{{ open ? 'Hide' : `Show, ${count(steps.length, 'step')}` }}</button>
       </h2>
       <p v-if="run" class="asked">{{ run.user_text }}</p>
-      <div class="steps"><ToolStep v-for="(step, index) in steps" :key="index" :step="step" :since="chat.activitySince" /></div>
+      <div class="steps"><ToolStep v-for="(step, index) in steps" :key="index" :step="step" /></div>
       <PlacedDraft v-for="id in placed" :key="id" :draft-id="id" />
     </nav>
     <ReviewQuestion v-if="request" :key="request.id" :request="request" @answer="correct = $event" />

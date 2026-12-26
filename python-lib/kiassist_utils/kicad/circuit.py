@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from ..kicad_parser.schematic import Schematic
+from ..progress import say
 from .changeset import sheet_key
 from .cli import MIN_API_VERSION, find_kicad_cli
 from .design import Design, Files, current_file, find_design, read_current, read_saved, write_copy
@@ -261,11 +262,31 @@ def circuit_of_files(design: Design, files: Files) -> Circuit:
             return _last[2]
         if find_kicad_cli(MIN_API_VERSION) is None:
             raise KiCadError("KiAssist needs KiCad 11 or newer to read the nets of a design, and it was not found.")
+        say("Reading the schematic")
         with tempfile.TemporaryDirectory(prefix="kiassist-nets-", ignore_cleanup_errors=True) as folder:
             with windowless(write_copy(design, files, Path(folder).resolve())) as kicad:
                 circuit = circuit_of(kicad.get_schematic())
         _last = (design.root, files, circuit)
         return circuit
+
+
+def known_circuit(design: Design, files: Files) -> Optional[Circuit]:
+    """Return the circuit in *files* if it is the one that was read last."""
+    last = _last
+    return last[2] if last and last[:2] == (design.root, files) else None
+
+
+def remember_circuit(design: Design, files: Files, circuit: Circuit) -> None:
+    """Keep the circuit in *files*, which was read in another way, for the next question about it.
+
+    After a change, KiCad names the library symbol of some parts ``":NAME_1"``
+    until the file is read again.  Such a circuit is not kept.
+    """
+    global _last
+    if any(part.lib_id.startswith(":") for part in circuit.parts.values()):
+        return
+    with _reading:
+        _last = (design.root, dict(files), circuit)
 
 
 # ------------------------------------------------------------ without KiCad

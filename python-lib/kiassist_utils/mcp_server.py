@@ -78,6 +78,7 @@ from .kicad_parser.pcb import PCBBoard, PCBFootprint
 from .kicad_parser.symbol_lib import NEW_LIBRARY_FORMAT, SymbolLibrary
 from .context.design_text import board_nets, board_parts
 from .context.memory import ProjectMemory
+from .progress import say
 from .footprint_making import change_footprint, create_footprint, described
 from .symbol_making import change_symbol, compare_with_footprint, create_symbol, every_symbol
 from .tool_policy import annotations, metadata
@@ -797,8 +798,9 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
     ``kicad_place`` is called with the ``draft_id`` that is returned.  Put
     everything that belongs together into one draft: it becomes one undo step.
     The result says which pins changed their net, which ERC or DRC issues are
-    new, in ``hard_to_read`` which texts and parts lie on top of each other, and in
-    ``warnings`` what the user should know.
+    new, in ``design_issues`` what KiAssist's own rules find that was not there before (an LED
+    without a resistor, a bus without pull-ups), in ``hard_to_read`` which texts and parts lie on
+    top of each other, and in ``warnings`` what the user should know.
     If something is not as intended, make a corrected draft.
 
     Pins are written ``"U1.5"`` or ``"U1.SDA"``.  Lengths are in millimetres and
@@ -929,7 +931,7 @@ def block_list(name: str = "", project_path: str = "", whole: bool = False) -> D
     protection, and those the user kept.  Look here before you draw such a circuit part by part.
 
     Args:
-        name:         Only this block, with the limits and choices of its parameters.
+        name:         Only this block, or those with this word in their name, with the limits and choices of its parameters.
         project_path: Absolute path of the project, for blocks of its own.
         whole:        Return the block as it is written, as an example for ``block_save``.
     """
@@ -938,7 +940,11 @@ def block_list(name: str = "", project_path: str = "", whole: bool = False) -> D
         folder = folder.parent
     try:
         if name:
-            return _ok(blocks.written(name, folder) if whole else blocks.get(name, folder).to_dict())
+            if whole:
+                return _ok(blocks.written(name, folder))
+            # A name that is not quite right can fit several.  All of them are quicker than asking again.
+            found = [blocks.get(one, folder).to_dict() for one in blocks.meant(name, folder)[:3]]
+            return _ok(found if len(found) > 1 else blocks.get(name, folder).to_dict())
         return _ok([block.summary() for block in blocks.list_blocks(folder)])
     except KiCadError as exc:
         return _err(str(exc))
@@ -1510,7 +1516,7 @@ def part_search(
         return _err(err)
     try:
         return _ok(search_parts(
-            words, path, max_price=max_price, quantity=quantity, order=order, limit=limit,
+            words, path, max_price=max_price, quantity=quantity, order=order, limit=limit, progress=say,
         ).to_dict())
     except KiCadError as exc:
         return _err(str(exc))
@@ -1664,7 +1670,7 @@ def part_import(
         return _err(f"importer module unavailable: {exc}")
 
     try:
-        result = import_by_part(mpn=mpn, spn=spn, lcsc=lcsc)
+        result = import_by_part(mpn=mpn, spn=spn, lcsc=lcsc, on_progress=say)
     except Exception as exc:  # noqa: BLE001
         return _err(f"part_import lookup failed: {exc}")
 
@@ -2367,7 +2373,7 @@ def design_bom(path: str, boards: int = 1, prices: bool = False) -> Dict[str, An
     if err := _validate_path(path, allowed_extensions=_DESIGN):
         return _err(err)
     try:
-        return _ok(read_bom(path, boards, prices=prices).to_dict())
+        return _ok(read_bom(path, boards, prices=prices, progress=say).to_dict())
     except KiCadError as exc:
         return _err(str(exc))
 
@@ -2387,7 +2393,7 @@ def order_check(path: str, boards: int = 0) -> Dict[str, Any]:
     if err := _validate_path(path, allowed_extensions=_DESIGN):
         return _err(err)
     try:
-        bom = read_bom(path, boards, prices=True) if boards else None
+        bom = read_bom(path, boards, prices=True, progress=say) if boards else None
         return _ok(check_for_order(path, bom=bom).to_dict())
     except KiCadError as exc:
         return _err(str(exc))

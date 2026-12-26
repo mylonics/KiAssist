@@ -1166,6 +1166,24 @@ RULES: Tuple[Tuple[str, Rule], ...] = (
 )
 
 
+def new_findings(before: Report, after: Report, circuit: Circuit) -> List[Finding]:
+    """Return the errors and warnings of *after*, a check of *circuit*, that a change brought about.
+
+    A net or a part that only got another name has the same problem as before.
+    """
+    known = {finding.id for finding in before.findings}
+    parts = {(finding.rule, frozenset(finding.references)) for finding in before.findings if finding.references}
+    gone = {
+        (finding.rule, frozenset(finding.nets)) for finding in before.findings
+        if finding.nets and not any(reference in circuit.parts for reference in finding.references)
+    }
+    return [
+        finding for finding in after.sorted_findings()
+        if finding.severity != "note" and finding.id not in known
+        and (finding.rule, frozenset(finding.references)) not in parts and (finding.rule, frozenset(finding.nets)) not in gone
+    ]
+
+
 def check_circuit(circuit: Circuit) -> Report:
     """Run every rule on *circuit*."""
     report, idle = Report(), []

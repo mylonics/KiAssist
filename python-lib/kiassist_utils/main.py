@@ -2471,6 +2471,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
             accumulated_tool_calls: List[Any] = []
             text_this_round = ""
             saw_thinking = False
+            writing: Optional[tool_texts.Writing] = None
             stop_reason = ""
             provider_content: Any = None
             if steps:
@@ -2487,10 +2488,14 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
                 if chunk.text:
                     text_this_round += chunk.text
                     run.add_text(chunk.text)
-                if chunk.calling in DRAFT_TOOLS and not run.side:
-                    # Writing the changes down takes the model a while, enough for KiCad to start.
+                if chunk.calling:
+                    writing = tool_texts.Writing(chunk.calling)
                     run.set_activity(tool_texts.running(chunk.calling))
-                    kept.prepare()
+                    if chunk.calling in DRAFT_TOOLS and not run.side:
+                        # Writing the changes down takes the model a while, enough for KiCad to start.
+                        kept.prepare()
+                if chunk.arguments and writing is not None:
+                    run.set_activity(writing.add(chunk.arguments), goes_on=True)
                 if chunk.tool_calls:
                     accumulated_tool_calls = chunk.tool_calls
                 stop_reason = chunk.stop_reason or stop_reason
@@ -2671,7 +2676,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
         one_draft = sum(tc.name in DRAFT_TOOLS for tc in calls) == 1
 
         async def run_one(tc: AIToolCall) -> AIToolResult:
-            label = tool_texts.running(tc.name)
+            label = tool_texts.doing(tc.name, tc.arguments)
             step = run.start_tool(tc.name, label, tc.arguments)
             started = time.monotonic()
             loaded: List[str] = []
@@ -2691,7 +2696,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
                     content, is_error = await self._talk_to_user(run, tc)
                     guard.clear()  # the user may have done what was missing
                 else:
-                    content, is_error, images, shows = await self._run_tool(tc, run, ctx_mgr)
+                    content, is_error, images, shows = await self._run_tool(tc, run, ctx_mgr, functools.partial(run.tell_stage, step))
                 going.remove(label)
                 run.set_activity(going[0] if going else None)
                 if not run.cancel.is_set():
@@ -2792,8 +2797,12 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
         call: AIToolCall,
         run: Run,
         ctx_mgr: Optional["ContextWindowManager"],
+        progress: Callable[[str], None],
     ) -> tuple[str, bool, List[AIImage], Optional[Dict[str, Any]]]:
-        """Run one approved call; returns text that fits the context, pictures, and what the user can open."""
+        """Run one approved call; returns text that fits the context, pictures, and what the user can open.
+
+        *progress* gets what a slow tool is doing.
+        """
         if call.name == PAGE_TOOL_NAME:
             if ctx_mgr is None:
                 return "There are no further pages.", True, [], None
@@ -2811,7 +2820,7 @@ class KiAssistAPI(PartCalls, BoardCalls, LibraryCalls, WaitingCalls, BesideCalls
         execute = self._execute_mcp_tool
         if call.name == "web_search" and run.search_web is not None:
             execute = functools.partial(self._search_web, run.search_web, run.provider, run.model)
-        content, is_error = await self._tool_runner.run(execute, call.name, arguments, access, run.cancel)
+        content, is_error = await self._tool_runner.run(execute, call.name, arguments, access, run.cancel, progress)
         images: List[AIImage] = []
         shows: Optional[Dict[str, Any]] = None
         if not is_error:

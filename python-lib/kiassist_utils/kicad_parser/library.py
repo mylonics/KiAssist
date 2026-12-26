@@ -454,6 +454,10 @@ class LibraryDiscovery:
             self._fp_entries = self._load_entries("fp-lib-table")
         return list(self._fp_entries)
 
+    def list_own(self, table_filename: str) -> List[LibraryEntry]:
+        """Return the libraries of the project itself, those in its own table."""
+        return _parse_lib_table(self._project_dir / table_filename) if self._project_dir else []
+
     def resolve_symbol_library(self, nickname: str) -> Optional[Path]:
         """Return the resolved file path for symbol library *nickname*.
 

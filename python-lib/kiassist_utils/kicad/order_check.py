@@ -22,6 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from ..progress import say
 from ..validation import CheckReport, Violation, full_report
 from .bom import Bom, BomLine, bill_of_materials, listed
 from .circuit import Circuit, circuit_of_files
@@ -528,6 +529,7 @@ def _ask_kicad(content: Content, limits: Optional[Limits]) -> Found:
         jobs = [lambda: _check_board(content, folder, found, cli.path)]
         if content.sheets:
             jobs.append(lambda: _check_schematic(content, folder, found))
+        say("Running DRC and ERC" if content.sheets else "Running DRC")
         try:
             at_once(*jobs)
         except OSError as exc:

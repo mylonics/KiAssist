@@ -44,7 +44,12 @@ export interface StreamToolEntry {
   arguments: Record<string, unknown>;
   /** Missing in chats of earlier versions. */
   running?: boolean;
+  /** What a running one is doing right now, such as "Running ERC on the change". */
+  stage?: string;
+  /** Of a running one, for how long it does already. */
   duration_ms: number;
+  /** When a running one began, by the clock of this window. */
+  since?: number;
   is_error: boolean;
   /** The result in a few words.  Missing in chats of earlier versions. */
   result?: string;
@@ -110,6 +115,12 @@ export interface DraftIssue {
 }
 
 /** An edit that was worked out on a copy of the design. */
+export interface DesignIssue {
+  severity: string;
+  message: string;
+  fix: string;
+}
+
 export interface DraftSummary {
   draft_id: string;
   file: string;
@@ -121,6 +132,8 @@ export interface DraftSummary {
   check: 'ERC' | 'DRC';
   /** The last entry may be text such as "3 more". */
   new_issues: (DraftIssue | string)[];
+  /** What KiAssist's own rules find that was not there before, such as an LED without a resistor. */
+  design_issues?: DesignIssue[];
   /** How the changes came about: what was assumed or calculated, and from which source. */
   about?: string[];
   /** What the change makes hard to read, such as texts on top of each other. */
@@ -243,6 +256,8 @@ export interface RunState {
   assistant_message_id: string | null;
   text: string;
   thinking: string;
+  /** What it thinks right now, since its last text or step.  Kept by the window. */
+  thought?: string;
   parts: RunPart[];
   tool_history: StreamToolEntry[];
   activity: string | null;
@@ -397,7 +412,7 @@ export type BackendEvent =
   | { type: 'kicad'; documents: KiCadDocument[]; selection: KiCadSelection | null; busy: boolean }
   | { type: 'run_started' | 'run_finished'; run: RunState }
   | { type: 'text' | 'thinking'; stream_id: string; text: string }
-  | { type: 'activity'; stream_id: string; label: string | null }
+  | { type: 'activity'; stream_id: string; label: string | null; /** For how long it goes on already. */ ms: number }
   | { type: 'tool'; stream_id: string; index: number; step: StreamToolEntry }
   | { type: 'approval'; stream_id: string; approval: ApprovalRequest | null }
   | { type: 'question'; stream_id: string; question: RunQuestion | null }

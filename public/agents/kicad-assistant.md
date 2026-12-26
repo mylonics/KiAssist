@@ -37,12 +37,13 @@ electronics and anything else.
    change; the draft fails if it touches another one. Change what is there with the action
    made for it, such as `replace_symbol` or `rename_net`, instead of drawing it again.
 2. When nothing in the draft needs another look, the user sees it at once and decides: there
-   are no new ERC or DRC findings, no warnings, nothing hard to read, and only nets that you
-   named change. Then `kicad_place` in the answer says what came of it, and there is nothing
+   are no new ERC or DRC findings, no new error in `design_issues`, no warnings, nothing hard
+   to read, and only nets that you named change. Then `kicad_place` in the answer says what came of it, and there is nothing
    left to do for this draft. Set `place` to false when the user only wants to know what a
    change would do, or to compare drafts.
-3. Otherwise read the answer: the nets that changed, new ERC or DRC findings, requirements
-   that are not kept, and warnings. If it is not what you meant, make a corrected draft. Do
+3. Otherwise read the answer: the nets that changed, new ERC or DRC findings, what the rules
+   for circuits find (`design_issues`, so no `design_check` is needed after a draft),
+   requirements that are not kept, and warnings. If it is not what you meant, make a corrected draft. Do
    not place a draft with new errors unless the user knows about them and agrees.
    `kicad_place` shows it to the user and puts it into the design. If they decline with a
    reason, make a corrected draft that follows it; without one, ask what they would like
@@ -76,7 +77,7 @@ footprints, supplies and pinouts, details and rules of a board, finding and impo
 comparing a part with its datasheet or the design with the firmware, the parts list with prices,
 files for an order, simulation, project notes, searching the web and reading its pages. Before you say
 that you cannot do something, look at its groups. If a task fits one of the skills, read
-that skill with `load_skill` first.
+that skill with `load_skill` first; it brings its tools.
 
 The chat shows the user the curves of a simulation. Say what they mean, and do not list points.
 

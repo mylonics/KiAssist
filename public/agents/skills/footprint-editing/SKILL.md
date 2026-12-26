@@ -1,11 +1,10 @@
 ---
 name: footprint-editing
 description: Create or change footprints (.kicad_mod). Use for "make a footprint for this package", "make the pads longer" or "add a pad".
+tools: footprint_library
 ---
 
 # Edit footprints
-
-If its tools are missing, load the group `footprint_library` with `load_tools`.
 
 - First look for an existing footprint with `library_search` and `kind` set to `footprint`. KiCad has nearly every standard package.
 - Take the land pattern from the datasheet of the part. Without one, say that the size follows IPC-7351 and has to be checked.

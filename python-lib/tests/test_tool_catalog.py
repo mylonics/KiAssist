@@ -78,6 +78,16 @@ class TestAnswers:
         text, is_error, names = answer_chat_tool("load_tools", {"groups": groups})
         assert is_error and names == [] and "web" in text
 
+    def test_a_skill_brings_its_tools(self):
+        text, is_error, names = answer_chat_tool("load_skill", {"name": "symbol-editing"})
+        assert not is_error and "symbol_lib_open" in names and "load_tools" not in text
+
+    def test_a_skill_with_a_group_that_there_is_not(self, tmp_path):
+        folder = tmp_path / ".kiassist" / "skills" / "mine"
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text("---\nname: mine\ndescription: x\ntools: web, nope\n---\nText\n", encoding="utf-8")
+        assert answer_chat_tool("load_skill", {"name": "mine"}, tmp_path)[2] == ["web_search", "web_read"]
+
     def test_unknown_skill(self):
         text, is_error, _ = answer_chat_tool("load_skill", {"name": "../kicad-assistant"})
         assert is_error and "decoupling-caps" in text
@@ -135,7 +145,7 @@ class TestInstructionsAreUpToDate:
 
     @pytest.mark.parametrize("name", sorted(TEXTS))
     def test_names_in_code_marks_exist(self, name):
-        known = {*RULES, *CHAT_TOOLS, *GROUPS, "lib_id", "new_issues", "fixed_issues", "not_checked", "hard_to_read", "power_in", "power_out",
+        known = {*RULES, *CHAT_TOOLS, *GROUPS, "lib_id", "new_issues", "design_issues", "fixed_issues", "not_checked", "hard_to_read", "power_in", "power_out",
                  "open_collector", "no_connect", "near", "name", "kind", "footprint", "tracks_of", "references", "between_copper", "coplanar_gap"}
         arguments = {key for tool in asyncio.run(mcp_server.mcp.list_tools()) for key in tool.inputSchema["properties"]}
         used = set(re.findall(r"`([a-z]+(?:_[a-z]+)+)`", self.TEXTS[name]))
@@ -161,7 +171,8 @@ class TestInstructionsAreUpToDate:
             assert not missing, name
 
     @pytest.mark.parametrize("skill", BUNDLED, ids=lambda skill: skill.name)
-    def test_skill_says_how_to_get_its_tools(self, skill):
+    def test_skill_brings_its_tools_or_says_how_to_get_them(self, skill):
+        assert set(skill.tools) <= set(GROUPS)
         for group, content in GROUPS.items():
-            if any(f"`{tool}`" in skill.instructions for tool in content.tools):
-                assert f"group `{group}`" in skill.instructions
+            used = any(f"`{tool}`" in skill.instructions for tool in content.tools)
+            assert used == (group in skill.tools or f"group `{group}`" in skill.instructions)
