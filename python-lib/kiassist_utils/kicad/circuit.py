@@ -12,6 +12,7 @@ import os
 import re
 import tempfile
 import threading
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
@@ -38,6 +39,21 @@ def reference_key(reference: str) -> Tuple[str, int]:
     """Sort ``R2`` before ``R10``."""
     match = re.fullmatch(r"(.*?)(\d*)", reference)
     return match[1], int(match[2] or 0)
+
+
+def told_apart(reference: str, identity: str) -> str:
+    """Return a name for one of several parts with the same reference, by the id of its symbol."""
+    return f"{reference} {identity}"
+
+
+def reference_of(name: str) -> str:
+    """Return the reference in a name of :func:`told_apart`.  Any other name is one already."""
+    return name.partition(" ")[0]
+
+
+def has_number(reference: str) -> bool:
+    """False for ``R?``, as KiCad calls a part until it gets a number."""
+    return reference[-1:].isdigit()
 
 
 def short_net_name(net: str) -> str:
@@ -96,6 +112,11 @@ class Part:
     in_bom: bool = True
     on_board: bool = True
     dnp: bool = False
+
+    @property
+    def shared_by(self) -> int:
+        """Say how many parts have this reference, as several called ``R?`` are read as one."""
+        return max(Counter(place.unit for place in self.places).values(), default=1)
 
     @property
     def prefix(self) -> str:
@@ -380,7 +401,8 @@ def look_at(path: str | os.PathLike) -> Tuple[Design, Circuit, str]:
         if design.root.suffix != ".kicad_sch" or not design.root.is_file():
             raise
     try:
-        return design, read_circuit(path), ""
+        circuit = read_circuit(path)
+        return design, circuit, _same_name(circuit)
     except KiCadError as exc:
         logger.warning("Reading %s without KiCad: %s", path, exc)
         try:
@@ -390,7 +412,18 @@ def look_at(path: str | os.PathLike) -> Tuple[Design, Circuit, str]:
         return design, circuit, (
             f"KiCad did not work out the nets: {exc} Nets without a name are missing here, and those that go from "
             "sheet to sheet through sheet pins are shown as separate nets."
-        )
+        ) + _same_name(circuit, " ")
+
+
+def _same_name(circuit: Circuit, before: str = "") -> str:
+    """Say which parts cannot be told apart, or return ``""``."""
+    if not (shared := [part for part in circuit.parts.values() if part.shared_by > 1]):
+        return ""
+    names = ", ".join(f"{part.reference} ({part.shared_by} parts)" for part in shared)
+    return (
+        f"{before}Several parts have the same reference: {names}. They are shown as one part here, with the value of one of them "
+        "and the pins of all. kicad_draft tells them apart with renumber and \"by\": \"missing\"."
+    )
 
 
 _FIXED_FIELDS = frozenset({"Reference", "Value", "Footprint", "Datasheet", "Description"})

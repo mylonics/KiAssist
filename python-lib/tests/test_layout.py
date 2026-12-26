@@ -7,8 +7,11 @@ from typing import List
 import pytest
 
 from kiassist_utils.kicad import layout
+from kiassist_utils.kicad.drafts import drafts
 from kiassist_utils.kicad.geometry import GRID, Box, Pin, label_box, outline, overlap_depth, text_width
 from kiassist_utils.kicad.layout import Arrangement, BlockNet, BlockPart, Shape, arrange, text_choices
+
+from .kicad_drawings import empty_schematic, write_settings
 
 _STEP = 2 * GRID
 
@@ -204,3 +207,19 @@ class TestGeometry:
         assert all(spot.x > body.right for spot in choices[0])
         assert all(spot.y < body.top for spot in choices[1])
         assert all(spot.y > body.bottom for spot in choices[3]) and choices[3][0].y < choices[3][1].y
+
+
+@pytest.mark.kicad
+def test_a_flag_on_each_pin_of_a_connector(tmp_path, monkeypatch):
+    """The flag at the lower pin took the last free place for the symbol of the upper one."""
+    home = tmp_path / "settings"
+    home.mkdir()
+    monkeypatch.setenv("KICAD_CONFIG_HOME", str(write_settings(home, ("Connector_Generic", "power"), ())))
+    draft = drafts.make(str(empty_schematic(tmp_path / "empty")), [{
+        "action": "add_block", "parts": [
+            {"name": "j", "lib_id": "Connector_Generic:Conn_01x02", "value": "5V IN"},
+            {"name": "f1", "lib_id": "power:PWR_FLAG"}, {"name": "f2", "lib_id": "power:PWR_FLAG"},
+        ],
+        "connections": [{"net": "+5V", "pins": ["j.1", "f1.1"]}, {"net": "GND", "pins": ["j.2", "f2.1"]}],
+    }])
+    assert draft.hard_to_read == [] and draft.new_issues == []

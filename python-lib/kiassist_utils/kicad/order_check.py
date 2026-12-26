@@ -568,6 +568,9 @@ def _part_items(circuit: Circuit, offers: Optional[Bom]) -> Tuple[List[GateItem]
         return f"{listed(line.references)} ({', '.join(filter(None, (line.value, line.package)))})"
 
     items = []
+    if shared := [part for part in circuit.parts.values() if part.shared_by > 1]:
+        text = "Several parts have the same reference, so there are too few in the parts list."
+        items.append(_item("parts-reference", BLOCKER, text, [f"{part.reference}: {part.shared_by} parts" for part in shared]))
     if unknown := [line for line in bom.lines if not line.has_part_number]:
         amount = sum(line.quantity for line in unknown)
         text = f"Parts without a part number, so nobody can know which to buy: {amount}."

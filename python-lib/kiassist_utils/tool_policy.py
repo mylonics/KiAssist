@@ -96,6 +96,7 @@ RULES: Dict[str, ToolRule] = {
     ),
     "order_files": _write("Make the files to order the board"),
     "board_fit_print": _write("Make a PDF of the board in its real size"),
+    "design_bom_file": _write("Save the parts list as a CSV file in the project"),
     "router_install": ToolRule(
         Access.WRITE, "Download and install the router KiCadRoutingTools (free, MIT licence, about 80 MB) from GitHub and "
         "PyPI into KiAssist's own folder. It runs as a program on this computer", (), new_place=True,
@@ -295,7 +296,7 @@ def annotations(name: str) -> Dict[str, bool]:
         "readOnlyHint": rule.access is Access.READ,
         "destructiveHint": rule.access is Access.DELETE,
         "openWorldHint": name in (
-            "web_search", "web_read", "part_search", "part_lookup", "part_import", "datasheet_read", "part_check_pins", "part_draw", "design_bom",
+            "web_search", "web_read", "part_search", "part_lookup", "part_import", "datasheet_read", "part_check_pins", "part_draw", "design_bom", "design_bom_file",
             "order_check", "router_install",
         ),
     }

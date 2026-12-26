@@ -6,6 +6,7 @@ import csv
 import io
 import json
 import threading
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -13,7 +14,7 @@ import pytest
 from kiassist_utils.cancellation import Cancelled
 from kiassist_utils.kicad import bom as bom_module
 from kiassist_utils.kicad.bom import add_offers, bill_of_materials, to_csv
-from kiassist_utils.kicad.circuit import Circuit, Part
+from kiassist_utils.kicad.circuit import Circuit, Part, Place
 from kiassist_utils.kicad.session import KiCadError
 
 R0603, C0402 = "Resistor_SMD:R_0603_1608Metric", "Capacitor_SMD:C_0402_1005Metric"
@@ -93,12 +94,19 @@ def test_two_shop_numbers_are_two_lines():
 
 def test_placeholders_are_no_part_numbers():
     fields = {"MPN": "n/a", "LCSC": "123-45"}
-    bom = bill_of_materials(Circuit([r("R1", fields={"MPN": "~"}), r("R2", fields=fields), r("R?")]))
+    bom = bill_of_materials(Circuit([r("R1", fields={"MPN": "~"}), r("R2", fields=fields)]))
     assert not any(line.has_part_number for line in bom.lines)
-    assert any("Annotate" in note for note in bom.notes)
     assert any("'123-45' is not an LCSC number" in note for note in bom.notes)
     # The number of another shop is not taken for one of LCSC.
     assert bill_of_materials(Circuit([r("R1", fields={"Supplier Part": "603-RC0603"})])).lines[0].lcsc == ""
+
+
+def test_parts_with_the_same_reference():
+    """A copied part has the number of the other one, and only one of them would be bought."""
+    twice = replace(r("R1"), places=(Place("/", 10, 10), Place("/", 20, 10)))
+    units = replace(r("U1"), places=(Place("/", 10, 10, unit=1), Place("/", 20, 10, unit=2)))
+    [note] = bill_of_materials(Circuit([twice, units, r("R2")])).notes
+    assert "too few in this list: R1 (2 parts)." in note
 
 
 def test_prices_and_stock(monkeypatch):

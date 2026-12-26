@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from dataclasses import replace
+from types import MappingProxyType
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from .bench import measuring_points, programming_access
-from .circuit import Circuit, Part, Pin
+from .circuit import Circuit, Part, Pin, reference_of
 from .findings import Finding, Report
 from .kinds import (
     Amplifier, Fet, Link, amplifiers, capacitors_on, chip_size, described, devices, fets, is_rail, is_reference, joined, kind_of,
@@ -1105,6 +1107,22 @@ def _pulls_one_way(circuit: Circuit, pin: Pin) -> bool:
     return bool(ends) and _supplied(circuit, ends[0])
 
 
+# -------------------------------------------------------------- references
+
+def same_reference(circuit: Circuit) -> Report:
+    """Find parts that share a reference.  Whatever else is found about them is not to be trusted."""
+    report = Report()
+    shared = [part for part in circuit.parts.values() if part.shared_by > 1]
+    if shared:
+        names = ", ".join(f"{part.reference} ({part.shared_by} parts)" for part in shared)
+        report.findings.append(_finding(
+            "same-reference", "error", f"Several parts have the same reference: {names}.",
+            ["Here and on the board they count as one part, so other results about them can be wrong."], shared, [],
+            "Give each of them a number of its own.",
+        ))
+    return report
+
+
 # ----------------------------------------------------------- part numbers
 
 def part_numbers(circuit: Circuit) -> Report:
@@ -1144,6 +1162,7 @@ Rule = Callable[[Circuit], Report]
 
 #: Every rule, by what it is about.
 RULES: Tuple[Tuple[str, Rule], ...] = (
+    ("references", same_reference),
     ("I²C pull-ups", i2c_pull_ups),
     ("open-drain outputs", open_drain_pull_ups),
     ("enable, reset and boot pins", floating_control_pins),
@@ -1166,21 +1185,26 @@ RULES: Tuple[Tuple[str, Rule], ...] = (
 )
 
 
-def new_findings(before: Report, after: Report, circuit: Circuit) -> List[Finding]:
+def new_findings(before: Report, after: Report, circuit: Circuit, renamed: Mapping[str, str] = MappingProxyType({})) -> List[Finding]:
     """Return the errors and warnings of *after*, a check of *circuit*, that a change brought about.
 
     A net or a part that only got another name has the same problem as before.
+    *renamed* has the references that parts have now by the ones they had.  Of
+    several that were called the same, the rules knew only one.
     """
-    known = {finding.id for finding in before.findings}
-    parts = {(finding.rule, frozenset(finding.references)) for finding in before.findings if finding.references}
+    was = [replace(one, references=tuple(renamed.get(name, name) for name in one.references)) for one in before.findings]
+    known = {finding.id for finding in was}
+    parts = {(finding.rule, frozenset(finding.references)) for finding in was if finding.references}
     gone = {
-        (finding.rule, frozenset(finding.nets)) for finding in before.findings
+        (finding.rule, frozenset(finding.nets)) for finding in was
         if finding.nets and not any(reference in circuit.parts for reference in finding.references)
     }
+    shared = {now: plain for old, now in renamed.items() if (plain := reference_of(old)) != old}
     return [
         finding for finding in after.sorted_findings()
         if finding.severity != "note" and finding.id not in known
         and (finding.rule, frozenset(finding.references)) not in parts and (finding.rule, frozenset(finding.nets)) not in gone
+        and (finding.rule, frozenset(shared.get(name, name) for name in finding.references)) not in parts
     ]
 
 

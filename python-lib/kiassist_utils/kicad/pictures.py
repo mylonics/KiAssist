@@ -10,7 +10,8 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from types import MappingProxyType
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from ..cancellation import cancel_scope, current_event
 from .changeset import ChangeSet, Item, is_schematic
@@ -151,18 +152,22 @@ def _picture(title: str, png: bytes, dpi: int, marks: List[Tuple[str, Box]], mar
     )
 
 
-def sheet_pictures(root: Path, sheets: Dict[str, Any], changes: ChangeSet) -> List[Picture]:
+def sheet_pictures(
+    root: Path, sheets: Dict[str, Any], changes: ChangeSet, titles: Mapping[str, Box] = MappingProxyType({}),
+) -> List[Picture]:
     """Draw the sheets that *changes* touches.
 
     Args:
         root:   Saved schematic that has the changes in it.
         sheets: Every sheet by its key, with its ``name`` and ``page``.  Others are left out.
+        titles: Where title blocks change, by the key of their sheet.
     """
-    counts = Counter(item.sheet for item in (*changes.created, *changes.removed, *(a for _, a in changes.updated)))
+    counts = Counter([*(item.sheet for item in (*changes.created, *changes.removed, *(a for _, a in changes.updated))), *titles])
 
     def draw(key: str) -> Picture:
         png = sheet_png(root, sheets[key].page, _SHEET_DPI)
-        return _picture(sheets[key].name, png, _SHEET_DPI, _marks(key, changes), 15 * MM, (110 * MM, 70 * MM))
+        marks = _marks(key, changes) + ([("changed", titles[key])] if key in titles else [])
+        return _picture(sheets[key].name, png, _SHEET_DPI, marks, 15 * MM, (110 * MM, 70 * MM))
 
     drawn = [key for key, _ in Counter({key: count for key, count in counts.items() if key in sheets}).most_common(_MAX_PICTURES)]
     if len(drawn) < 2:
@@ -198,7 +203,9 @@ def _board_picture(board: Path, changes: ChangeSet) -> Picture:
 
     items = [*changes.created, *changes.removed, *(after for _, after in changes.updated)]
     layers = Counter(layer for item in items if (layer := getattr(item.wrapper, "layer", None)) is not None)
-    front, back = layers[BoardLayer.BL_F_Cu], layers[BoardLayer.BL_B_Cu]
+    front, back = (layers[copper] + layers[printed] for copper, printed in (
+        (BoardLayer.BL_F_Cu, BoardLayer.BL_F_SilkS), (BoardLayer.BL_B_Cu, BoardLayer.BL_B_SilkS),
+    ))
     inner = [name for layer in layers if (name := canonical_name(layer)).startswith("In") and name.endswith(".Cu")]
     title, png = _board_png(board, back > front, _BOARD_DPI, inner)
     return _picture(title, png, _BOARD_DPI, _marks("", changes), 5 * MM, (40 * MM, 25 * MM))

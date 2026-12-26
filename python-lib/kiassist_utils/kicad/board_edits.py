@@ -17,32 +17,41 @@ from .arrange import EDGES, arrange
 from .board_making import add_keepout, add_mounting_holes, add_outline, add_zone, fit_enclosure, parts_outside
 from .board_rules import RULE_EDITS, RuleEditor
 from .board_space import free_space
+from .board_texts import add_text
 from .changeset import sheet_key
 from .circuit import reference_key
+from .design_setup import TITLE_EDIT, set_copper_layers, set_titles
 from .geometry import MM, mm
+from .own_copper import own_copper
 from .reference_texts import place_references
 from .repeat_layout import repeat_layout
 from .router import route
 from .schematic_edits import EditError, check_edit
 from .session import KiCadError
+from .stitching import stitch_vias
 
 #: ``action: (required, optional)`` keys.
 EDITS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
-    "move_footprint": (("reference",), ("x", "y", "near", "rotation", "side")),
-    "arrange": ((), ("references", "edges", "spacing")),
+    "move_footprint": ((), ("reference", "references", "x", "y", "dx", "dy", "near", "rotation", "side")),
+    "arrange": ((), ("references", "edges", "spacing", "fixed")),
+    "lock": (("references",), ("locked",)),
     "place_references": ((), ("references",)),
     "add_footprint": (("lib_id",), ("x", "y", "near", "rotation", "side", "reference")),
     "add_track": (("points",), ("layer", "net", "width")),
     "set_track_width": (("width",), ("nets", "ids")),
     "add_via": (("net", "x", "y"), ("diameter", "drill")),
+    "stitch_vias": (("net",), ("spacing", "x", "y", "width", "height", "diameter", "drill")),
+    "add_text": (("text",), ("x", "y", "near", "layer", "side", "size", "rotation")),
     "add_outline": ((), ("width", "height", "x", "y", "corner_radius", "replace", "points")),
     "fit_enclosure": (("width", "height"), ("corner_radius", "x", "y", "cutouts", "screws", "keepouts", "replace")),
-    "add_mounting_holes": ((), ("screw", "positions", "inset")),
+    "add_mounting_holes": ((), ("screw", "diameter", "positions", "inset")),
     "add_zone": (("net",), ("layers", "points", "clearance", "min_width", "solid", "priority")),
     "add_keepout": ((), ("points", "x", "y", "width", "height", "layers", "no", "name")),
     "repeat_layout": (("source",), ("targets", "dx", "dy")),
     "route": ((), ("nets",)),
     "remove": ((), ("references", "ids", "tracks_of")),
+    "set_copper_layers": (("count",), ()),
+    **TITLE_EDIT,
     **RULE_EDITS,
 }
 
@@ -180,11 +189,10 @@ class BoardEditor:
     def _layer(self, name: str) -> Any:
         from kipy.util.board_layer import canonical_name, is_copper_layer
 
-        copper = {
-            alias: layer
-            for layer in self._board.get_enabled_layers() if is_copper_layer(layer)
-            for alias in (canonical_name(layer), self._board.get_layer_name(layer))
-        }
+        copper = {canonical_name(layer): layer for layer in self._board.get_enabled_layers() if is_copper_layer(layer)}
+        if name not in copper:
+            # Only a name that the user gave a layer has to be asked for, one by one.
+            copper.update({self._board.get_layer_name(layer): layer for layer in copper.values()})
         if name not in copper:
             raise EditError(f"There is no copper layer {name!r}. Use one of {', '.join(dict.fromkeys(copper))}.")
         return copper[name]
@@ -195,16 +203,27 @@ class BoardEditor:
     # --------------------------------------------------------------- edits
 
     def _move_footprint(
-        self, reference: str, x: Optional[float] = None, y: Optional[float] = None,
-        near: str = "", rotation: Optional[float] = None, side: Optional[str] = None,
+        self, reference: str = "", references: Sequence[str] = (), x: Optional[float] = None, y: Optional[float] = None,
+        dx: Optional[float] = None, dy: Optional[float] = None, near: str = "", rotation: Optional[float] = None,
+        side: Optional[str] = None,
     ) -> str:
         from kipy.geometry import Angle, Vector2
 
+        if bool(reference) == bool(references) or isinstance(references, str):
+            raise EditError('Say which part with reference, or which parts with references, for example ["U1", "C3"].')
+        by_how_much = dx is not None or dy is not None
+        if by_how_much and (x is not None or y is not None or near):
+            raise EditError("Give dx and dy, or where the part goes, not both.")
+        if references and (not by_how_much or rotation is not None or side is not None):
+            raise EditError("Several parts are moved together, by dx and dy in mm. Give each one its own place with reference.")
+        if references or by_how_much and rotation is None and side is None:
+            return self._move_together(references or [reference], _number(dx or 0, "dx"), _number(dy or 0, "dy"))
         if x is None and y is None and rotation is None and side is None and not near:
             raise EditError("Nothing to change was given.")
         footprint = self._footprint(reference)
-        if footprint.locked:
-            raise EditError(f"{reference} is locked. The user has to unlock it in KiCad first.")
+        _check_locked([footprint])
+        if by_how_much:
+            x, y = footprint.position.x / MM + _number(dx or 0, "dx"), footprint.position.y / MM + _number(dy or 0, "dy")
         beside = ""
         if near:
             x, y, rotation, side, beside = self._free_place(near, reference, reference, x, y, rotation, side)
@@ -229,7 +248,64 @@ class BoardEditor:
         flipped = f", on the {_side(now)}" if side is not None else ""
         return f"Move {reference} to {mm(now.position.x)}, {mm(now.position.y)}{turned}{flipped}{beside}"
 
-    def _arrange(self, references: Any = (), edges: Any = None, spacing: Optional[float] = None) -> str:
+    def _move_together(self, references: Sequence[str], dx: float, dy: float) -> str:
+        """Move parts by the same distance, with the tracks and vias that lead to nothing else."""
+        from kipy.geometry import Vector2
+
+        parts = [self._footprint(str(reference)) for reference in dict.fromkeys(references)]
+        _check_locked(parts)
+        if not dx and not dy:
+            raise EditError("dx and dy are both 0.")
+        by = Vector2.from_xy(round(dx * MM), round(dy * MM))
+        moving = {part.id.value for part in parts}
+        own = own_copper(self._board_now(), moving)
+        tracks = [track for track in self._board.get_tracks() if track.id.value in own]
+        vias = [via for via in self._board.get_vias() if via.id.value in own]
+        copper = [*tracks, *vias]
+        _check_locked(copper)
+        ends = sum(self._attached(part) for part in parts)
+        spots = {(pad.position.x, pad.position.y) for part in parts for pad in part.definition.pads}
+        ends -= sum((end.x, end.y) in spots for item in copper if hasattr(item, "start") for end in (item.start, item.end))
+        for item in (*parts, *copper):
+            if hasattr(item, "start"):
+                item.start, item.end = item.start + by, item.end + by
+                if hasattr(item, "mid"):
+                    item.mid = item.mid + by
+            else:
+                item.position = item.position + by
+        self._board.update_items([*parts, *copper])
+        self._moved |= moving
+        self._forget()
+        names = ", ".join(_reference(part) for part in parts)
+        if ends:
+            self.notes.append(f"Tracks to other parts do not follow {names}; {ends} track end{'s' if ends > 1 else ''} stayed where the pads were.")
+        way = " and ".join(
+            f"{abs(far):g} mm {'right' if far > 0 and axis == 'x' else 'left' if axis == 'x' else 'down' if far > 0 else 'up'}"
+            for axis, far in (("x", dx), ("y", dy)) if far
+        )
+        what = " and ".join(
+            f"{len(items)} {name}{'s' if len(items) > 1 else ''}" for items, name in ((tracks, "track"), (vias, "via")) if items
+        )
+        only = f"lead{'s' if len(copper) == 1 else ''} only to {'them' if len(parts) > 1 else 'it'}"
+        return f"Move {names} by {way}{f', with {what} that {only}' if what else ''}"
+
+    def _lock(self, references: Sequence[str], locked: bool = True) -> str:
+        if isinstance(references, str) and references != "all":
+            references = [references]
+        if not isinstance(locked, bool):
+            raise EditError("locked must be true or false.")
+        parts = self._footprints() if references in ("all", ["all"]) else [self._footprint(str(one)) for one in dict.fromkeys(references)]
+        changed = [part for part in parts if part.locked != locked]
+        if not changed:
+            raise EditError(f"{'These parts are' if len(parts) > 1 else 'This part is'} {'locked' if locked else 'not locked'} already.")
+        for part in changed:
+            part.locked = locked
+        self._board.update_items(changed)
+        return f"{'Lock' if locked else 'Unlock'} {', '.join(sorted(map(_reference, changed), key=reference_key))}"
+
+    def _arrange(
+        self, references: Any = (), edges: Any = None, spacing: Optional[float] = None, fixed: Sequence[str] = (),
+    ) -> str:
         from kipy.geometry import Angle, Vector2
 
         if edges is not None and not isinstance(edges, dict):
@@ -239,13 +315,15 @@ class BoardEditor:
         if isinstance(references, str) and references not in ("", "all"):
             references = [references]
         board = self._board_now()
+        stay = {self._footprint(str(one)).id.value for one in ([fixed] if isinstance(fixed, str) and fixed else fixed)}
         if isinstance(references, (list, tuple)) and references:
             parts = [self._footprint(str(reference)) for reference in dict.fromkeys(references)]
+            parts = [part for part in parts if part.id.value not in stay]
             _check_locked(parts)
         else:
             chosen = {part.uuid for part in self._to_arrange(board, everything=references == "all" or self._was_empty)}
             chosen |= {self._footprint(str(reference)).id.value for reference in edges or {}}
-            parts = [part for part in self._footprints() if part.id.value in chosen and not part.locked]
+            parts = [part for part in self._footprints() if part.id.value in chosen - stay and not part.locked]
             if not parts:
                 raise EditError(
                     'All parts are inside the outline, so it is not clear which ones to move. Give their references, or "all".'
@@ -474,6 +552,23 @@ class BoardEditor:
         self._board.create_items(via)
         return f"Add a via for {on.name} at {x:g}, {y:g}"
 
+    def _stitch_vias(self, net: str, diameter: Optional[float] = None, drill: Optional[float] = None, **more: Any) -> str:
+        on = self._net(net)
+        rules = self._net_class(on)
+        sizes = [given or (known and known / MM) for given, known in (
+            (diameter, getattr(rules, "via_diameter", None)), (drill, getattr(rules, "via_drill", None)),
+        )]
+        return stitch_vias(self._board, self._board_now(), on, *sizes, **more)
+
+    def _add_text(self, text: str, **more: Any) -> str:
+        return add_text(self._board, self._board_now(), text, **more)
+
+    def _set_copper_layers(self, count: int) -> str:
+        return set_copper_layers(self._board, count)
+
+    def _set_title_block(self, **more: Any) -> str:
+        return set_titles(self._board, **more)
+
     def _add_outline(self, **more: Any) -> str:
         return add_outline(self._board, **more)
 
@@ -563,7 +658,10 @@ def match_by_reference(board: Any, schematic: Any) -> bool:
 def _check_locked(items: Sequence[Any]) -> None:
     if locked := next((item for item in items if getattr(item, "locked", False)), None):
         name = _reference(locked) if hasattr(locked, "reference_field") else locked.id.value
-        raise EditError(f"{name} is locked. The user has to unlock it in KiCad first.")
+        raise EditError(
+            f"{name} is locked, so somebody wants it to stay there. Ask the user before you unlock it, with the action lock and "
+            "\"locked\": false."
+        )
 
 
 def _reference(footprint: Any) -> str:
@@ -574,6 +672,12 @@ def _side(footprint: Any) -> str:
     from kipy.proto.board.board_types_pb2 import BoardLayer
 
     return "back" if footprint.layer == BoardLayer.BL_B_Cu else "front"
+
+
+def _number(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise EditError(f"{name} must be a number of millimetres.")
+    return value
 
 
 def _check_side(side: str) -> None:

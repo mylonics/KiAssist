@@ -355,11 +355,12 @@ def _corners(board: Any) -> Box:
 
 
 def add_mounting_holes(
-    board: Any, screw: str = "M3", positions: Sequence[Any] = (), inset: Optional[float] = None,
+    board: Any, screw: str = "", positions: Sequence[Any] = (), inset: Optional[float] = None, diameter: Optional[float] = None,
 ) -> str:
     """Add holes for screws, one in each corner unless *positions* says where.
 
     Args:
+        diameter:  Of the holes, instead of the screw that goes through.
         positions: ``[x, y]`` of each hole.
         inset:     From the edges to the middle of a hole in a corner.
     """
@@ -367,6 +368,13 @@ def add_mounting_holes(
     from kipy.geometry import Angle, Vector2
     from kipy.proto.board.board_types_pb2 import BoardLayer
 
+    screw = str(screw).strip().upper() or "M3"
+    if diameter is not None:
+        holes = {name: float(re.search(r"_([\d.]+)mm", lib_id)[1]) for name, (lib_id, _) in _HOLES.items()}
+        screw = next((name for name, hole in holes.items() if abs(hole - diameter) < 0.15), "")
+        if not screw:
+            known = ", ".join(f"{hole:g} ({name})" for name, hole in holes.items())
+            raise EditError(f"There is no hole of {diameter:g} mm. Use one of {known}.")
     if screw not in _HOLES:
         raise EditError(f"There is no hole for {screw!r}. Use one of {', '.join(_HOLES)}.")
     lib_id, room = _HOLES[screw]

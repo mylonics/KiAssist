@@ -152,13 +152,19 @@ class TestExpand:
         names = [part["name"] for part in blocks.expand("decoupling", {"count": 2, "bulk": "none"})[0][0]["parts"]]
         assert names == ["c1", "c2"]
 
+    def test_a_parameter_by_the_name_that_models_give_it(self):
+        named = blocks.expand("decoupling", {"quantity": 2, "value": "1uF", "package": "0603"})[0]
+        assert named == blocks.expand("decoupling", {"count": 2, "capacitance": "1uF", "size": "0603"})[0]
+        with pytest.raises(BlockError, match="no parameter 'value'"):  # both are given, so it is something else
+            blocks.expand("decoupling", {"value": "1uF", "capacitance": "100nF"})
+
     @pytest.mark.parametrize("parameters, ports, message", [
         ({}, {}, "vin is missing: Voltage at the input. For example '12V'"),
         ({"vin": "lots"}, {}, "vin must be a value such as '12V', not 'lots'"),
         ({"vin": "12A"}, {}, "vin is in V, but '12A' is in A"),
         ({"vin": "48V"}, {}, "vin must be at most 24V, not 48V"),
         ({"vin": 0.5}, {}, "500mV is too low"),
-        ({"vin": "12V", "vout": 3}, {}, "has no parameter 'vout'. Its parameters are vin, current"),
+        ({"vin": "12V", "vout": 3}, {}, r"has no parameter 'vout'. Its parameters are vin \(12V\); current \(1mA\); pairs \(1\); size \(0402, 0603\); .*lines \(A, B\)"),
         ({"vin": "12V", "size": "1206"}, {}, "size must be one of 0402, 0603, not '1206'"),
         ({"vin": "12V", "pairs": 1.5}, {}, "pairs must be a whole number"),
         ({"vin": "12V", "pairs": 4}, {}, "pairs must be at least 1 and at most 3, not 4"),

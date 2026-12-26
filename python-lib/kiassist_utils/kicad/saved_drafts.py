@@ -18,6 +18,7 @@ from ..config_store import kiassist_home
 from .board_rules import RuleSet
 from .changeset import ChangeSet, Item
 from .checks import Issue
+from .design_setup import DesignSetup
 from .findings import Finding
 from .pictures import Picture
 
@@ -89,6 +90,7 @@ def save(draft: Any) -> None:
         "updated": [[_item(before), _item(after)] for before, after in changes.updated],
         "placed": [_item(item) for item in draft.placed],
         "rules": [rules.to_dict() for rules in draft.rules] if draft.rules else None,
+        "setup": [setup.to_dict() for setup in draft.setup] if draft.setup else None,
         "pictures": [
             {"title": p.title, "width": p.width, "height": p.height, "view": p.view, "marks": p.marks}
             for p in draft.pictures
@@ -161,6 +163,7 @@ def load(draft_id: str) -> Optional[Any]:
             before=files["before"], after=files["after"], placed=items(saved["placed"]),
             only_nets=saved["only_nets"], left_out=saved["left_out"], state=saved["state"],
             rules=tuple(RuleSet.from_dict(one) for one in saved["rules"]) if saved.get("rules") else None,
+            setup=tuple(DesignSetup.from_dict(one) for one in saved["setup"]) if saved.get("setup") else None,
             waiting=[item for item in created if item.id in waiting], edits=saved.get("edits", []),
         )
     except (OSError, ValueError, KeyError, TypeError, AssertionError, zipfile.BadZipFile) as exc:

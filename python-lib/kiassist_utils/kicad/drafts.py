@@ -13,21 +13,22 @@ import re
 import tempfile
 import threading
 import uuid
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from ..progress import say
 from . import saved_drafts, session
 from .board_edits import SYNC, BoardEditor, match_by_reference, sync_settings
 from .board_rules import RULE_EDITS, RuleSet, apply_rules, merged_project, read_rules
 from .changeset import (
-    ChangeSet, Item, Snapshot, apply_changes, compare, is_schematic, read_items, sheet_key, still_the_same, take_snapshot,
+    ChangeSet, Item, Snapshot, compare, is_schematic, read_items, sheet_key, still_the_same, take_snapshot,
 )
 from .checks import UNCONNECTED, Issue, item_names, new_and_fixed, new_and_fixed_on_board, run_checks
 from .circuit import Circuit, circuit_of, known_circuit, reference_key, remember_circuit, short_net_name
+from .design_setup import SETUP_EDITS, DesignSetup, apply_all, read_setup, title_areas
 from .design import (
     Design, Files, editor_of, find_design, format_version, read_current, read_open, read_saved, replace_files, write_copy,
 )
@@ -37,6 +38,7 @@ from .pictures import Picture, board_pictures, sheet_pictures
 from .placement import compare_placements, describe_placement, score_of
 from .legibility import UNTIDY, new_problems
 from .requirements_check import Requirements, check_requirements
+from .rewire import is_named
 from .rules import check_circuit, new_findings
 from .schematic_edits import EditError, PinNets, SchematicEditor, joined_nets, pin_nets
 from .session import KiCadError, connect, in_plain_words, libraries_ready, open_document, windowless
@@ -75,6 +77,12 @@ class Draft:
     waiting: List[Item] = field(default_factory=list, repr=False)
     #: The rules of the board before the change and with it, when it changes them.
     rules: Optional[Tuple[RuleSet, RuleSet]] = None
+    #: The title blocks and the number of copper layers before the change and with it, when it changes them.
+    setup: Optional[Tuple[DesignSetup, DesignSetup]] = None
+    #: Where the title blocks that change are drawn, by the key of their sheet.
+    titles: Dict[str, Box] = field(default_factory=dict, repr=False)
+    #: New references of parts that keep everything else, by the old ones.
+    renamed: Dict[str, str] = field(default_factory=dict)
     #: The sheets of a schematic, by their key.
     sheets: Dict[str, Sheet] = field(default_factory=dict)
     pictures: List[Picture] = field(default_factory=list)
@@ -127,10 +135,25 @@ class Draft:
         are on a board.  A few texts that lie on something are not worth it:
         moving them takes another draft, and the user sees them.
         """
-        judged = self.about if self.design.is_board else self.only_nets is None and self.nets
-        breaks = any(finding.severity == "error" for finding in self.design_issues)
-        unclear = len(self.hard_to_read) > _FEW_UNTIDY or any(issue.key[0] not in UNTIDY for issue in self.hard_to_read)
-        return bool(judged or self.warnings() or self.new_issues or unclear or breaks)
+        return bool(self.reasons_to_look())
+
+    def reasons_to_look(self) -> List[str]:
+        """Say what speaks against showing this draft to the user as it is."""
+        reasons = []
+        if self.new_issues:
+            reasons.append(f"new {self.check} findings")
+        if any(finding.severity == "error" for finding in self.design_issues):
+            reasons.append("an error in design_issues")
+        # Whoever only moves parts does it for the looks.
+        only_moves = bool(self.edits) and all(edit.get("action") == "move_symbol" for edit in self.edits)
+        few = 0 if only_moves else _FEW_UNTIDY
+        if len(self.hard_to_read) > few or any(issue.key[0] not in UNTIDY for issue in self.hard_to_read):
+            reasons.append("something in hard_to_read")
+        if self.notes:
+            reasons.append("warnings")
+        if self.about if self.design.is_board else self.only_nets is None and self.nets:
+            reasons.append("what it does to the placement" if self.design.is_board else "nets that change although nets was not given")
+        return reasons
 
     @property
     def summary(self) -> str:
@@ -204,6 +227,37 @@ def _different(before: PinNets, after: PinNets) -> Dict[Tuple[str, str], Tuple[s
         if pin in after and _shown(old) != _shown(new) and not pin[0].startswith("#"):
             found[pin] = (old, new)
     return found
+
+
+def _renamed(nets: PinNets, names: Mapping[str, str]) -> PinNets:
+    """Return *nets* with the references that parts have now, by the ones they had."""
+    kept = {pin: net for pin, net in nets.items() if pin[0] not in names}
+    return {**kept, **{(names[part], pin): net for (part, pin), net in nets.items() if part in names}}
+
+
+def _new_net_names(before: PinNets, after: PinNets) -> Dict[str, str]:
+    """Return the names that KiCad has now for nets without a name of their own, which have the same pins as *after*."""
+    def groups(nets: PinNets) -> Dict[str, FrozenSet[Tuple[str, str]]]:
+        pins_of: Dict[str, Set[Tuple[str, str]]] = {}
+        for pin, net in nets.items():
+            pins_of.setdefault(net, set()).add(pin)
+        return {net: frozenset(pins) for net, pins in pins_of.items()}
+
+    now = {pins: net for net, pins in groups(after).items()}
+    return {net: now[pins] for net, pins in groups(before).items() if not is_named(net) and now.get(pins, net) != net}
+
+
+def _with_new_names(before: PinNets, after: PinNets) -> PinNets:
+    names = _new_net_names(before, after)
+    return {pin: names.get(net, net) for pin, net in before.items()}
+
+
+def _new_references(changes: ChangeSet) -> Dict[str, str]:
+    """Return the new references of parts that are on the board under another one, by the old ones."""
+    pairs = [
+        [item.wrapper.reference_field.text.value for item in pair] for pair in changes.updated if pair[1].kind == "FootprintInstance"
+    ]
+    return {old: new for old, new in pairs if old != new and old and new}
 
 
 def _not_announced(before: PinNets, after: PinNets, nets: Sequence[str]) -> List[str]:
@@ -332,7 +386,9 @@ def _to_be_routed(issues: List[Issue], parts: Iterable[Item]) -> Tuple[List[Issu
     return [issue for issue in issues if issue not in open_ones], open_ones
 
 
-def _describe_sync(changes: ChangeSet, nets: Dict[Tuple[str, str], Tuple[str, str]]) -> List[str]:
+def _describe_sync(changes: ChangeSet, before: PinNets, after: PinNets) -> List[str]:
+    renamed = _new_references(changes)
+    nets = _different(_with_new_names(_renamed(before, renamed), after), after)
     exchanged = _other_footprints(changes)
     added, removed = ([name for name in _references(items) if name not in exchanged] for items in (changes.created, changes.removed))
     updated = [n for n in _references([after for _, after in changes.updated]) if n not in added and n not in exchanged]
@@ -342,6 +398,8 @@ def _describe_sync(changes: ChangeSet, nets: Dict[Tuple[str, str], Tuple[str, st
         said.append(f"Add {', '.join(added)} from the schematic")
     if removed:
         said.append(f"Remove {', '.join(removed)}, not in the schematic any more")
+    if renamed:
+        said.append("Rename " + ", ".join(f"{old} to {new}" for old, new in sorted(renamed.items(), key=lambda pair: reference_key(pair[1]))))
     said += [f"Give {name} the footprint {new} instead of {old}" for name, (old, new) in exchanged.items()]
     if connected:
         said.append(f"Change the nets of {', '.join(sorted(connected, key=reference_key))}")
@@ -352,7 +410,7 @@ def _describe_sync(changes: ChangeSet, nets: Dict[Tuple[str, str], Tuple[str, st
     }
     revalued = {name: values[name] for name in updated if name in values and values[name][0] != values[name][1]}
     said += [f"Set {name} value to {new} instead of {old}" for name, (old, new) in revalued.items()]
-    if rest := [name for name in updated if name not in connected and name not in revalued]:
+    if rest := [name for name in updated if name not in connected and name not in revalued and name not in renamed.values()]:
         said.append(f"Refresh the fields of {len(rest)} part{'s' if len(rest) > 1 else ''} from the schematic")
     return said or (["Bring the board in line with the schematic"] if changes else [])
 
@@ -451,7 +509,7 @@ def _what_the_rules_find(draft: Draft) -> List[Finding]:
     now = check_circuit(new)
     if all(finding.severity == "note" for finding in now.findings):
         return []
-    found = new_findings(check_circuit(old), now, new)
+    found = new_findings(check_circuit(old), now, new, draft.renamed)
     return Dismissals(draft.design.folder).split(found)[0] if found else []
 
 
@@ -638,9 +696,11 @@ class DraftStore:
             old_issues = run_checks(document, old)
             has_rules = design.is_board and any(change.get("action") in RULE_EDITS for change in changes)
             old_rules = read_rules(document) if has_rules else None
+            old_setup = read_setup(document) if any(change.get("action") in SETUP_EDITS for change in changes) else None
 
             notes: List[str] = []
             own_names: List[str] = []
+            renamed: Dict[str, str] = {}
             was = old_nets
             say("Making the changes")
             if sync:
@@ -649,7 +709,7 @@ class DraftStore:
                     sync.match_mode = _BY_REFERENCE
                 notes += _sync_notes(kicad.update_board_from_schematic(sync), document, schematic, sync)
                 updated = take_snapshot(document)
-                sentences = _describe_sync(compare(old, updated), _different(old_nets, _pad_nets(updated)))
+                sentences = _describe_sync(compare(old, updated), old_nets, _pad_nets(updated))
                 if others := changes[1:]:
                     editor = BoardEditor(document)
                     sentences += editor.run(others, first=2)
@@ -669,19 +729,31 @@ class DraftStore:
                     ) from None
                 notes += editor.notes
                 if isinstance(editor, SchematicEditor):
-                    own_names, was = editor.own_names, editor.with_new_pins(old_nets)
+                    old_nets = editor.with_parts_apart(old_nets)
+                    own_names, was, renamed = editor.own_names, editor.with_new_pins(old_nets), editor.renamed
 
-            if has_fills or any(change.get("action") in ("add_zone", "route") for change in changes):
+            if has_fills or any(change.get("action") in ("add_zone", "stitch_vias", "route") for change in changes):
                 document.refill_zones(max_poll_seconds=120, poll_interval_seconds=0.05)
             new = take_snapshot(document)
             changed = compare(old, new)
             read = document if design.is_board else _ReadOnce(document)
             new_nets = _pad_nets(new) if design.is_board else pin_nets(read)
+            net_names: Dict[str, str] = {}
+            if sync and (renamed := _new_references(changed)):
+                was = old_nets = _renamed(old_nets, renamed)
+            elif renamed:
+                old_nets = _renamed(old_nets, renamed)
+            if renamed:
+                # A part that only has another number keeps its nets, also those that KiCad names after it.
+                net_names = _new_net_names(old_nets, new_nets)
+                was, old_nets = _with_new_names(was, new_nets), _with_new_names(old_nets, new_nets)
             nets = _different(old_nets, new_nets)
             rules = (old_rules, new_rules) if old_rules and (new_rules := read_rules(document)) != old_rules else None
-            if not changed and not rules:
+            setup = (old_setup, new_setup) if old_setup and (new_setup := read_setup(document)) != old_setup else None
+            if not changed and not rules and not setup:
                 raise EditError("These changes leave the design as it is.")
-            known = None if only_nets is None else [*only_nets, *own_names]
+            # The nets of an update are those of the schematic, and nobody chose them here.
+            known = None if only_nets is None or sync else [*only_nets, *own_names]
             if known is not None and (surprises := _not_announced(was, new_nets, known)):
                 raise EditError(
                     "This would also change pins on nets that are not in nets: " + "; ".join(_cut(surprises))
@@ -705,8 +777,10 @@ class DraftStore:
             touched = {item.id for item in (*changed.created, *(after for _, after in changed.updated))}
             marks = [] if design.is_board else new_problems(document, old, new, touched)
             places = _places(document, new)
+            titles = title_areas(document, setup[1].other_sheets(setup[0])) if setup else {}
             added, fixed = (
-                new_and_fixed_on_board(old_issues, old, issues, new) if design.is_board else new_and_fixed(old_issues, issues)
+                new_and_fixed_on_board(old_issues, old, issues, new, renamed, net_names) if design.is_board
+                else new_and_fixed(old_issues, issues)
             )
             if sync:
                 added, issues = _without_parts(added, waiting), _without_parts(issues, waiting)
@@ -726,6 +800,7 @@ class DraftStore:
             "", design, sentences, notes, changed, nets, added, fixed, len(issues), sync, rules=rules, sheets=sheets,
             waiting=waiting, places=places, hard_to_read=marks, circuits=circuits,
             only_nets=None if only_nets is None else [str(net) for net in only_nets],
+            setup=setup, titles=titles, renamed=renamed,
         )
 
     @staticmethod
@@ -734,7 +809,7 @@ class DraftStore:
             if draft.design.is_board:
                 shown = _what_an_update_shows(draft.changes, len(draft.edits) > 1) if draft.sync else draft.changes
                 return board_pictures(root, shown, draft.waiting)
-            return sheet_pictures(root, draft.sheets if sheets is None else sheets, draft.changes)
+            return sheet_pictures(root, draft.sheets if sheets is None else sheets, draft.changes, draft.titles)
         except (OSError, ValueError) as exc:
             logger.warning("No picture of the draft: %s", exc)
             return []
@@ -770,7 +845,7 @@ class DraftStore:
                 replace_files(draft.design.folder, _touched_files(draft), draft.before)
                 draft.state = "files"
                 saved_drafts.save(draft)
-                if draft.circuits:  # the next question about the design needs no KiCad then
+                if draft.circuits and not _adds_unseen_parts(draft):  # the next question about the design needs no KiCad then
                     remember_circuit(draft.design, read_saved(draft.design), draft.circuits[1])
                 return self._placed(
                     draft, "file", "The design is not open in KiCad, so it is saved to its file. kicad_undo takes it back.",
@@ -800,7 +875,7 @@ class DraftStore:
                     if draft.rules:
                         apply_rules(document, *draft.rules)
                     try:
-                        steps = apply_changes(document, draft.changes, f"KiAssist: {draft.summary}"[:200])
+                        steps = apply_all(document, draft.changes, draft.setup, f"KiAssist: {draft.summary}"[:200])
                     except KiCadError:
                         if draft.rules:
                             apply_rules(document, *reversed(draft.rules))
@@ -815,8 +890,8 @@ class DraftStore:
             saved_drafts.save(draft)
             result = self._placed(
                 draft, "KiCad",
-                "It is in the open design, not saved yet. Only kicad_undo takes back the rules of a board; Ctrl+Z in "
-                "KiCad does not." if draft.rules else
+                f"It is in the open design, not saved yet. Only kicad_undo takes back {_beyond_undo(draft)}; Ctrl+Z in KiCad does not."
+                if draft.rules or draft.setup else
                 f"It is in the open design as {'one step' if steps < 2 else f'{steps} steps'}, not saved yet. "
                 f"{'Ctrl+Z' if steps < 2 else f'{steps} times Ctrl+Z'} in KiCad or kicad_undo takes it back.",
             )
@@ -833,6 +908,15 @@ class DraftStore:
             result["left_out"] = draft.left_out
             result["note"] += " The user did not want the changes in left_out. Do not make them again."
         return result
+
+    def known(self, draft_ids: Iterable[str]) -> List[Draft]:
+        """Return those of the drafts that are still there."""
+        with self._lock:
+            return [draft for name in draft_ids if (draft := self._drafts.get(name)) is not None]
+
+    def not_placed(self, draft_ids: Iterable[str]) -> List[Draft]:
+        """Return those of the drafts that are still there and not in the design."""
+        return [draft for draft in self.known(draft_ids) if draft.state == "draft"]
 
     def errors_left(self, draft_ids: Sequence[str]) -> List[Issue]:
         """Return the ERC errors that placed drafts brought and none of them solved."""
@@ -878,7 +962,8 @@ class DraftStore:
                         raise KiCadError(f"Some of these items were changed since. {by_hand}")
                     if draft.rules:
                         apply_rules(document, *reversed(draft.rules))
-                    apply_changes(document, changes, f"KiAssist: undo {draft.summary}"[:200])
+                    setup = (draft.setup[1], draft.setup[0]) if draft.setup else None
+                    apply_all(document, changes, setup, f"KiAssist: undo {draft.summary}"[:200])
             draft.state = "undone"
             saved_drafts.save(draft)
             return {"undone": True, "changes": draft.sentences}
@@ -891,6 +976,22 @@ def _rules_can_be_written(draft: Draft) -> None:
             "The project is open in KiCad, which keeps its rules in memory and would write the other ones back. "
             f"Open {draft.design.root.name} there as well, or close KiCad, then try again."
         )
+
+
+def _beyond_undo(draft: Draft) -> str:
+    """Say what KiCad changes at once, without an undo step."""
+    said = ["the rules of a board"] if draft.rules else []
+    if draft.setup:
+        now, wanted = draft.setup
+        said += ["the copper layers"] if now.copper_layers != wanted.copper_layers else []
+        said += ["a title block"] if wanted.other_sheets(now) else []
+    return " and ".join(said)
+
+
+def _adds_unseen_parts(draft: Draft) -> bool:
+    """True when something is added to a sheet that is used twice.  KiCad only knows it on both after it read the files."""
+    uses = Counter(sheet.file for sheet in draft.sheets.values())
+    return any(item.sheet in draft.sheets and uses[draft.sheets[item.sheet].file] > 1 for item in draft.changes.created)
 
 
 def _sheet_of_file(document: Any, name: str) -> str:
@@ -906,9 +1007,10 @@ def _touched_files(draft: Draft, *, rules: bool = True) -> Files:
         board = draft.design.root.name
         return {
             name: content for name, content in draft.after.items()
-            if (bool(draft.changes) if name == board else rules and content != draft.before.get(name))
+            if (bool(draft.changes or draft.setup) if name == board else rules and content != draft.before.get(name))
         }
-    names = {draft.sheets[key].file for key in draft.changes.sheets} | (draft.after.keys() - draft.before.keys())
+    touched = {*draft.changes.sheets, *(draft.setup[1].other_sheets(draft.setup[0]) if draft.setup else ())}
+    names = {draft.sheets[key].file for key in touched} | (draft.after.keys() - draft.before.keys())
     return {name: draft.after[name] for name in sorted(names)}
 
 

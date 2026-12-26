@@ -453,11 +453,20 @@ class _Draft:
     """A draft that was made earlier, without KiCad."""
 
     id, state, removes_parts, sync = "d1", "draft", False, None
-    summary, needs_a_look = "Add R7", False
+    summary = "Add R7"
+    #: Why the model has to look at it first.
+    reasons: List[str] = []
 
     def __init__(self, root: Path) -> None:
         self.design = type("Design", (), {"root": root, "folder": root.parent})()
         self.sentences = ["Add R7"]
+
+    @property
+    def needs_a_look(self) -> bool:
+        return bool(self.reasons)
+
+    def reasons_to_look(self) -> List[str]:
+        return self.reasons
 
     def to_dict(self, *, pictures: bool = False) -> Dict[str, Any]:
         return {"draft_id": self.id, "changes": self.sentences, **({"pictures": ["svg"]} if pictures else {})}
@@ -577,7 +586,7 @@ class TestPlacingDrafts:
     @pytest.mark.parametrize("why", ["a finding", "place is false", "two drafts", "edits are allowed"])
     def test_the_model_looks_at_other_drafts_first(self, api, monkeypatch, draft, drafted, why):  # noqa: F811
         """In a chat in which the user is not asked, nobody else would."""
-        draft.needs_a_look = why == "a finding"
+        draft.reasons = ["new ERC findings"] if why == "a finding" else []
         calls = [_call("kicad_draft", path="/a", changes=[], **({"place": False} if why == "place is false" else {}))]
         if why == "two drafts":
             calls.append(_call("kicad_draft", "c2", path="/a", changes=[]))
@@ -588,7 +597,55 @@ class TestPlacingDrafts:
         _use(api, monkeypatch, model)
         _wait_done(api, api.start_stream_message("go")["stream_id"])
         assert {name for name, _ in drafted} == {"kicad_draft"} and "place" not in drafted[0][1]
-        assert "kicad_place" not in model.results()[0].content
+        answer = json.loads(model.results()[0].content)
+        assert "kicad_place" not in answer
+        # A draft that was meant for the design says first that it is not there.
+        assert list(answer)[0] == ("not_placed" if why in ("a finding", "edits are allowed") else "status")
+        if why == "a finding":
+            assert "has not changed" in answer["not_placed"] and "because it has new ERC findings" in answer["not_placed"]
+
+    def test_a_draft_that_was_forgotten(self, api, monkeypatch, draft, drafted):  # noqa: F811
+        """Models have said "I placed the fix" about a draft that nobody had seen."""
+        draft.reasons = ["something in hard_to_read"]
+        model = _Scripted([_call("kicad_draft", path="/a", changes=[])])
+        _use(api, monkeypatch, model)
+        run = _wait_done(api, api.start_stream_message("go")["stream_id"])
+        reminder = model.seen[-1][-1]
+        assert len(model.seen) == 3 and reminder.role == "user" and "- d1: Add R7" in reminder.content
+        assert [part["text"] for part in run["parts"] if part["type"] == "note"] == [
+            "Not finished: a change is worked out, but it is not in the design"
+        ]
+
+    @pytest.mark.parametrize("decision", ["allow", "deny"])
+    def test_no_reminder_of_a_draft_that_the_user_saw(self, api, monkeypatch, draft, drafted, decision):  # noqa: F811
+        draft.reasons = ["warnings"]
+        model = _Scripted([_call("kicad_draft", path="/a", changes=[])], [_call("kicad_place", "c2", draft_id="d1")])
+        _use(api, monkeypatch, model)
+        stream = api.start_stream_message("go")["stream_id"]
+        api.respond_to_approval(stream, _approval(api, stream)["id"], decision)
+        run = _wait_done(api, stream)
+        assert not [part for part in run["parts"] if part["type"] == "note"] and len(model.seen) == 3
+
+    def test_a_corrected_draft_replaces_the_one_before(self, api, monkeypatch, draft):  # noqa: F811
+        """Only the second one went to the user, and the model has nothing to explain about the first."""
+        from kiassist_utils.kicad.drafts import drafts
+
+        draft.reasons, corrected = ["new ERC findings"], _Draft(draft.design.root)
+        corrected.id = "d2"
+        monkeypatch.setitem(drafts._drafts, "d2", corrected)
+        made = iter(("d1", "d2"))
+
+        async def execute(name: str, arguments: dict):
+            data = {"draft_id": next(made)} if name == "kicad_draft" else {"placed": True}
+            return json.dumps({"status": "ok", "data": data}), False
+
+        monkeypatch.setattr(api, "_execute_mcp_tool", execute)
+        model = _Scripted(*([_call("kicad_draft", call_id, path="/a", changes=[])] for call_id in ("c1", "c2")))
+        _use(api, monkeypatch, model)
+        stream = api.start_stream_message("go")["stream_id"]
+        api.respond_to_approval(stream, _approval(api, stream)["id"], "allow")
+        run = _wait_done(api, stream)
+        assert not [part for part in run["parts"] if part["type"] == "note"] and len(model.seen) == 3
 
     def test_unknown_draft(self, api):  # noqa: F811
         assert api.get_draft("d99")["success"] is False

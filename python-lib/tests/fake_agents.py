@@ -55,7 +55,8 @@ class Claude:
         options = dict(argument.lstrip("-").partition("=")[::2] for argument in arguments)
         files = {name: open(options[name], encoding="utf-8").read()
                  for name in ("system-prompt-file", "mcp-config") if name in options}
-        log("start", {"options": options, "files": files, "nested": "CLAUDECODE" in os.environ})
+        log("start", {"options": options, "files": files, "nested": "CLAUDECODE" in os.environ,
+                      "description_length": int(os.environ.get("CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", 4096))})
         while True:
             message = read()
             if message["type"] == "control_request":

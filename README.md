@@ -43,7 +43,7 @@ Open KiCad and its Schematic Editor once, close KiCad, and click **Settings → 
 
 KiAssist can answer through Claude Code or Codex. Your Claude or ChatGPT plan then pays for the chat, within its limits, and you need no API key.
 
-1. Install [Claude Code](https://code.claude.com/docs/en/setup) or [Codex](https://developers.openai.com/codex/cli) (0.179 or later).
+1. Install [Claude Code](https://code.claude.com/docs/en/setup) (2.1.280 or later) or [Codex](https://developers.openai.com/codex/cli) (0.179 or later).
 2. Sign in in a terminal, with `claude auth login` or `codex login`.
 3. Choose **Claude Code** or **Codex** in **Settings → Assistant**. It shows the account that pays.
 

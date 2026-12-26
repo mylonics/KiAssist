@@ -234,8 +234,8 @@ def schematic_lint(path: str | os.PathLike) -> ValidationReport:
             "warning",
             "unannotated_reference",
             f"{len(placeholder)} symbol(s) still have placeholder references "
-            f"(e.g. {placeholder[:3]}). Run KiCad's annotate or set explicit "
-            f"references.",
+            f"(e.g. {placeholder[:3]}). kicad_draft numbers them with renumber "
+            f"and \"by\": \"missing\".",
         )
 
     # Missing value / footprint — flag as warnings since some symbols

@@ -8,18 +8,22 @@ earlier one added.  Positions are in millimetres, as KiCad shows them.
 
 from __future__ import annotations
 
+import math
 import re
+from collections import Counter
 from typing import Any, Callable, Collection, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from ..cancellation import Cancelled, is_cancelled
 from .changeset import sheet_key
-from .circuit import reference_key
+from .circuit import has_number, reference_key, told_apart
+from .design_setup import TITLE_OF_SHEET, set_titles
 from .geometry import (
-    GRID, MM, Box, Pin, Point, body_box, definition_pins, drawing_box, field_box, item_box, mm, page_frame,
-    shown_fields, snap, symbol_box, symbol_pins, text_offsets,
+    GRID, MM, Box, Pin, Point, body_box, definition_pins, drawing_box, field_box, item_box, label_box, mm, page_frame,
+    shown_fields, snap, symbol_box, symbol_outline, symbol_pins, text_offsets, text_width,
 )
-from .layout import Arrangement, BlockNet, BlockPart, NoRoom, Shape, arrange, text_choices
-from .rewire import Rewiring, joined_nets, pin_nets
+from .layout import Arrangement, BlockNet, BlockPart, NoRoom, Shape, arrange, beside, text_choices
+from .remembered import Remembered
+from .rewire import Rewiring, joined_nets, nets_of_symbols, pin_nets
 from .symbol_items import (
     SHAPES, EditError, PinKey, PinNets, pick_pin, place_text, power_types, quarter_turns, set_fields, set_mirror, set_text,
     turned_box,
@@ -35,6 +39,7 @@ EDITS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
     )),
     "add_block": (("parts", "connections"), ("near", "x", "y", "sheet")),
     "edit_symbol": ((), ("reference", "references", "new_reference", "value", "footprint", "fields", "dnp")),
+    "renumber": ((), ("references", "prefix", "start", "by", "sheet")),
     "move_symbol": (("reference",), ("x", "y", "rotation", "mirror", "unit")),
     "replace_symbol": (("reference", "lib_id"), ("value", "footprint", "fields", "pins")),
     "move_to_sheet": (("references", "sheet"), ()),
@@ -44,9 +49,11 @@ EDITS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
     "add_wire": (("points",), ("sheet",)),
     "add_label": (("text",), ("x", "y", "pin", "kind", "shape", "direction", "sheet")),
     "add_no_connect": (("pins",), ()),
+    "add_text": (("text",), ("x", "y", "near", "size", "sheet")),
     "add_sheet": (("name",), ("file", "near", "x", "y", "width", "height", "sheet")),
     "add_sheet_pins": (("sheet",), ("names", "side")),
     "remove": ((), ("references", "ids")),
+    **TITLE_OF_SHEET,
 }
 
 #: The keys of a part in ``add_block``.
@@ -58,6 +65,10 @@ _OUTWARD = {(-1, 0): 1, (0, -1): 2, (1, 0): 3, (0, 1): 4}
 _SIDES = {"left": (1, (-1, 0)), "right": (2, (1, 0)), "top": (3, (0, -1)), "bottom": (4, (0, 1))}
 #: A new sheet, and the room between two of its pins.
 _SHEET_SIZE, _SHEET_PITCH = (24 * GRID, 16 * GRID), 2 * GRID
+#: How much farther away a part may be where its texts have room, in steps of the search.
+_WORTH_FOR_TEXTS = 8
+#: KiCad's numbers for inputs and supply inputs, which do not work without a net.
+_NEEDS_A_NET = {1, 8}
 #: KiCad's frame and the border of its title block.
 _MARGIN = 12 * MM
 
@@ -67,19 +78,33 @@ class SchematicEditor(Rewiring):
 
     def __init__(self, kicad: Any, schematic: Any, default_sheet: str = "/") -> None:
         self._kicad = kicad
-        self._schematic = schematic
+        self._schematic = Remembered(schematic)
         self._read_sheets()
         self._default_sheet = default_sheet if default_sheet in self._sheets else "/"
         self._symbols: Optional[List[Any]] = None
         #: References of new parts, by the name the edits use for them.
         self._names: Dict[str, str] = {}
+        #: The units that were added under a name of their own.
+        self._units: Dict[str, int] = {}
         #: Sheet and id of parts that were added one by one.
         self._added: List[Tuple[str, str]] = []
         #: Things the user should know that are not errors.
         self.notes: List[str] = []
         #: Names that KiAssist gave to nets which had none.
         self.own_names: List[str] = []
-        self._exchanged: List[Tuple[str, Dict[PinKey, PinKey]]] = []
+        #: References that parts of the design have now, by the ones they had.
+        self.renamed: Dict[str, str] = {}
+        #: The nets at the start, by the sheet and id of a symbol, its reference and the number of the pin.
+        self._at_start: Dict[Tuple[str, str, str, str], str] = {}
+        #: Names for the symbols of parts that share their reference with another, by sheet and id.
+        self._told_apart: Dict[Tuple[str, str], str] = {}
+        self._exchanged: List[Tuple[Set[str], Dict[PinKey, PinKey]]] = []
+        #: The room inside the frame, by the names of sheets.
+        self._pages: Dict[str, Box] = {}
+        #: Symbols of the libraries, by library and name.
+        self._library: Dict[str, Any] = {}
+        #: Nets that have no symbol in KiCad's library for supplies.
+        self._no_supplies: Set[str] = set()
         self._handlers: Dict[str, Callable[..., str]] = {
             name: getattr(self, f"_{name}") for name in EDITS
         }
@@ -92,6 +117,8 @@ class SchematicEditor(Rewiring):
     def run(self, edits: Sequence[Dict[str, Any]]) -> List[str]:
         """Make *edits* in order and return a sentence for each."""
         done = []
+        if any(isinstance(edit, dict) and edit.get("action") == "renumber" for edit in edits):
+            self._at_start = nets_of_symbols(self._schematic)
         for number, edit in enumerate(edits, start=1):
             if is_cancelled():
                 raise Cancelled("Stopped by the user.")
@@ -139,6 +166,18 @@ class SchematicEditor(Rewiring):
 
     def _find(self, reference: str) -> List[Any]:
         """Return the placed units of a part."""
+        found = self._called(reference)
+        # On a sheet that is used twice, the same symbol is there twice.
+        drawn = {s.id.value: s.unit for s in found}
+        if not reference.startswith("#") and (parts := max(Counter(drawn.values()).values())) > 1:
+            raise EditError(
+                f"{parts} parts have the reference {reference}. Give each a number of its own first, with renumber and "
+                "\"by\": \"missing\"."
+            )
+        return found
+
+    def _called(self, reference: str) -> List[Any]:
+        """Return all symbols with a reference, also those of several parts that share it."""
         reference = self._names.get(reference, reference)
         found = [s for s in self.symbols if s.reference == reference]
         if not found:
@@ -147,6 +186,14 @@ class SchematicEditor(Rewiring):
             hint = f" Parts with that prefix: {', '.join(close[:30])}." if close else ""
             raise EditError(f"There is no part {reference!r}.{hint}")
         return found
+
+    def _unit(self, name: str, first: bool = False) -> Any:
+        """Return the unit called ``"U1B"``, or any one of ``"U1"``, the *first* if that matters."""
+        if (match := re.fullmatch(r"([A-Za-z]+\d+)([A-Z])", str(name))) and all(s.reference != name for s in self.symbols):
+            if found := [s for s in self.symbols if s.reference == match[1] and s.unit == ord(match[2]) - ord("A") + 1]:
+                return found[0]
+        found = self._find(name)
+        return min(found, key=lambda symbol: symbol.unit) if first else found[0]
 
     def _pin(self, name: str) -> Tuple[Any, Pin]:
         """Resolve ``"U1.5"`` or ``"U1.SDA"``, or the pin of a sheet, ``"Power.VBUS"``."""
@@ -159,8 +206,11 @@ class SchematicEditor(Rewiring):
                 if not pins:
                     raise EditError(f"The sheet {match[1]} has no pins yet. Use add_sheet_pins.")
                 return box, pins[pick_pin(pins, f"The sheet {match[1]}", match[2], by_function=False)]
-        units = self._find(match[1])
+        units, meant = self._find(match[1]), self._units.get(match[1])
         pins = [(unit, pin) for unit in units for pin in symbol_pins(unit) if pin.active]
+        # Each amplifier in a package has a pin called "+".
+        own = [(unit, pin) for unit, pin in pins if unit.unit == meant and match[2] in (pin.number, pin.name)]
+        pins = own or pins
         return pins[pick_pin([pin for _, pin in pins], match[1], match[2])]
 
     def _shown(self, name: str) -> str:
@@ -170,28 +220,42 @@ class SchematicEditor(Rewiring):
 
     # -------------------------------------------------------------- places
 
-    def _free_place(self, sheet: str, anchor: Any, area: Box) -> Point:
-        """Return a place for something of size *area* close to *anchor*."""
+    def _free_place(self, sheet: str, anchor: Any, area: Box, texts: Sequence[str] = ()) -> Point:
+        """Return a place for something of size *area* close to *anchor*, with room for *texts* beside it where there is some."""
         view = self._view(sheet)
         taken = [box for item in view.get_items() if (box := item_box(item)) is not None]
-        page = page_frame(view, _MARGIN)
+        page = self._page(sheet)
         start = (snap(anchor.position.x), snap(anchor.position.y))
         steps = [
             (dx, dy) for dx in range(-30, 31) for dy in range(-30, 31) if dx or dy
         ]
         # Beside the part reads better than above or below it.
         steps.sort(key=lambda s: (s[0] ** 2 + 2 * s[1] ** 2, s[0] < 0, s[1] < 0))
+        written = area
+        for place, text in zip(beside(area, len(texts)), texts):
+            written = written.joined(place.box(text))
+        narrow: Optional[Point] = None
+        far = math.inf
         for dx, dy in steps:
+            if math.hypot(dx, dy) > far:
+                break
             x, y = start[0] + dx * 2 * GRID, start[1] + dy * 2 * GRID
             wanted = area.moved(x, y).grown(2 * GRID)
-            if page and not page.contains(wanted):
+            if not page.contains(wanted) or any(wanted.overlaps(box) for box in taken):
                 continue
-            if not any(wanted.overlaps(box) for box in taken):
+            with_texts = written.moved(x, y)
+            if page.contains(with_texts) and not any(with_texts.overlaps(box) for box in taken):
                 return x, y
-        raise EditError(f"There is no free space near {anchor.reference}. Give x and y instead.")
+            if narrow is None:
+                narrow, far = (x, y), math.hypot(dx, dy) + _WORTH_FOR_TEXTS
+        if narrow is None:
+            raise EditError(f"There is no free space near {anchor.reference}. Give x and y instead.")
+        return narrow
 
     def _page(self, sheet: str) -> Box:
-        return page_frame(self._view(sheet), _MARGIN) or Box(0, 0, 420 * MM, 297 * MM)
+        if sheet not in self._pages:
+            self._pages[sheet] = page_frame(self._view(sheet), _MARGIN) or Box(0, 0, 420 * MM, 297 * MM)
+        return self._pages[sheet]
 
     def _taken(self, sheet: str) -> List[Box]:
         return [box for item in self._view(sheet).get_items() if (box := item_box(item)) is not None]
@@ -246,12 +310,14 @@ class SchematicEditor(Rewiring):
 
         if ":" not in str(lib_id):
             raise EditError(f"lib_id must be LIBRARY:SYMBOL, for example \"Device:R\", not {lib_id!r}.")
-        try:
-            return self._kicad.get_library_symbol(lib_id)
-        except KipyError as exc:
-            raise EditError(
-                f"The library symbol {lib_id!r} was not found. Use library_search to find the right one."
-            ) from exc
+        if lib_id not in self._library:
+            try:
+                self._library[lib_id] = self._kicad.get_library_symbol(lib_id)
+            except KipyError as exc:
+                raise EditError(
+                    f"The library symbol {lib_id!r} was not found. Use library_search to find the right one."
+                ) from exc
+        return self._library[lib_id]
 
     def _add_symbol(
         self, lib_id: str, name: str = "", near: str = "", x: Optional[float] = None, y: Optional[float] = None,
@@ -260,7 +326,7 @@ class SchematicEditor(Rewiring):
         sheet: Optional[str] = None,
     ) -> str:
         definition = self._library_symbol(lib_id)
-        anchor = self._find(near)[0] if near else None
+        anchor = self._unit(near) if near else None
         sheet_name = self._sheet_of(anchor) if anchor is not None and sheet is None else self._sheet_name(sheet)
         turns = quarter_turns(rotation)
         if not 1 <= unit <= max(definition.unit_count, 1):
@@ -269,7 +335,9 @@ class SchematicEditor(Rewiring):
         if x is not None and y is not None:
             position = snap(x * MM), snap(y * MM)
         elif anchor is not None:
-            position = self._free_place(sheet_name, anchor, turned_box(drawing_box(definition, unit), turns))
+            area = turned_box(drawing_box(definition, unit), turns)
+            texts = [reference or definition.reference_field.text.value + "00", definition.value_field.text.value if value is None else value]
+            position = self._free_place(sheet_name, anchor, area, texts)
         elif x is None and y is None:
             position = self._free_area(sheet_name, turned_box(drawing_box(definition, unit), turns), None)
         else:
@@ -284,7 +352,7 @@ class SchematicEditor(Rewiring):
 
         symbol = self._place(sheet_name, lib_id, position, turns, unit, reference)
         if name:
-            self._names[name] = reference
+            self._names[name], self._units[name] = reference, unit
         changed = False
         if mirror:
             changed |= set_mirror(symbol, mirror)
@@ -296,7 +364,7 @@ class SchematicEditor(Rewiring):
         if copies:
             self.notes.append(
                 f"The sheet {sheet_name} is also used as {', '.join(copies)}, so {reference} appears there too "
-                "and needs a reference on each. Run Tools > Annotate Schematic in KiCad."
+                "and needs a reference on each. After this draft is placed, one with renumber and \"by\": \"missing\" does that."
             )
         self._join_wires(sheet_name, [pin.position for pin in symbol_pins(symbol) if pin.active])
         shown = f" ({symbol.value})" if symbol.value else ""
@@ -306,6 +374,7 @@ class SchematicEditor(Rewiring):
     def _tidy_texts(self) -> None:
         """Move the reference and value of added parts that ended up on top of something."""
         for sheet in dict.fromkeys(name for name, _ in self._added):
+            page = page_frame(self._view(sheet))
             items = {item.id.value: item for item in self._view(sheet).get_items()}
             boxes = {name: _drawn_boxes(item) for name, item in items.items()}
             for symbol in (items[name] for where, name in self._added if where == sheet and name in items):
@@ -316,11 +385,15 @@ class SchematicEditor(Rewiring):
                 }
                 others = [box for other, drawn in boxes.items() if other != name for box in drawn]
                 crowded = any(text.overlaps(box) for text in now.values() for box in others)
+                crowded |= page is not None and not all(page.contains(text) for text in now.values())
                 if symbol.reference.startswith("#") or not crowded:
                     continue
                 texts = [getattr(symbol, field).text.value for field in now]
                 for places in text_choices(symbol_box(symbol), len(texts)):
-                    if not any(place.box(text).overlaps(box) for place, text in zip(places, texts) for box in others):
+                    drawn = [place.box(text) for place, text in zip(places, texts)]
+                    if page is not None and not all(page.contains(box) for box in drawn):
+                        continue
+                    if not any(text.overlaps(box) for text in drawn for box in others):
                         for field, place in zip(now, places):
                             place_text(symbol, field, place)
                         self._update(sheet, [symbol])
@@ -340,7 +413,7 @@ class SchematicEditor(Rewiring):
         self, parts: Sequence[Dict[str, Any]], connections: Sequence[Dict[str, Any]], near: str,
         x: Optional[float], y: Optional[float], sheet: Optional[str],
     ) -> str:
-        anchor = self._find(near)[0] if near else None
+        anchor = self._unit(near) if near else None
         sheet_name = self._sheet_of(anchor) if anchor is not None and sheet is None else self._sheet_name(sheet)
         members = self._block_parts(parts)
         nets, outside = self._block_nets(members, connections)
@@ -377,6 +450,7 @@ class SchematicEditor(Rewiring):
             symbol, found = self._pin(pin)
             reference = getattr(symbol, "reference", "")  # a sheet has none
             if pin_nets(self._schematic).get((reference, found.number), "").rsplit("/", 1)[-1] != net:
+                self._unmark(self._sheet_of(symbol), found)
                 self._name_net(self._sheet_of(symbol), found, net)
 
         shown = dict.fromkeys(
@@ -492,7 +566,7 @@ class SchematicEditor(Rewiring):
         kind = "ground" if below else "supply" if lib_id or volts else "signal"
         net = BlockNet(name, kind, pins, label=self._label_kind(name))
         if lib_id:
-            definition = self._kicad.get_library_symbol(lib_id)
+            definition = self._library_symbol(lib_id)
             text = definition.value_field.text
             shown = text_offsets(text, name, 1.3).moved(text.position.x, text.position.y)
             net.symbol = drawing_box(definition).joined(shown)
@@ -515,7 +589,7 @@ class SchematicEditor(Rewiring):
             for field, text in zip(member.text_fields, place.texts):
                 place_text(symbol, field, text.moved(dx, dy))
             self._update(sheet, [symbol])
-            self._names[member.name] = member.reference
+            self._names[member.name], self._units[member.name] = member.reference, member.unit
         ends = []
         for net, (px, py), turns in drawing.symbols:
             ends.append((px + dx, py + dy))
@@ -577,12 +651,12 @@ class SchematicEditor(Rewiring):
         for symbol in units:
             before = symbol.proto.SerializeToString()
             set_fields(symbol, value=value, footprint=footprint, fields=fields, dnp=dnp)
-            if new_reference:
-                set_text(symbol, "reference_field", new_reference)
             if symbol.proto.SerializeToString() != before:
                 changed.setdefault(self._sheet_of(symbol), []).append(symbol)
         for sheet, symbols in changed.items():
             self._update(sheet, symbols)
+        if new_reference:
+            self._rename({units[0].reference: new_reference})
         said = [f"{name} to {text or 'empty'}" for name, text in changes.items() if text is not None]
         if new_reference:
             said.append(f"reference to {new_reference}")
@@ -593,6 +667,129 @@ class SchematicEditor(Rewiring):
         # The user reads this before they place the draft, so all parts are named.
         shown = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]} ({len(names)} parts):"
         return f"Set {shown} {', '.join(said)}"
+
+    def with_parts_apart(self, nets: PinNets) -> PinNets:
+        """Return the *nets* from before the edits, with a name for each part that shared its reference with others."""
+        if not self._told_apart:
+            return nets
+        return {
+            (self._told_apart.get((sheet, symbol), reference), number): net
+            for (sheet, symbol, reference, number), net in self._at_start.items()
+        }
+
+    def _parts(self) -> Dict[str, List[Any]]:
+        """Return the units of each part, by its reference.  Where several have the same, all but one get another name.
+
+        Of those with a number the first keeps it.  Units belong together when
+        they are of the same kind and none is there twice, as KiCad does it.
+        """
+        parts: Dict[str, List[Any]] = {}
+        alike: Dict[str, List[str]] = {}
+        order = {name: number for number, name in enumerate(self._sheets)}
+        for symbol in sorted(self.symbols, key=lambda s: (order[self._sheet_of(s)], s.position.y, s.position.x, s.id.value)):
+            reference, kind = symbol.reference, (str(symbol.definition.id), symbol.value)
+            names = alike.setdefault(reference, [])
+            name = next((
+                one for one in names if all(unit.unit != symbol.unit for unit in parts[one])
+                and (str(parts[one][0].definition.id), parts[one][0].value) == kind
+            ), None)
+            if name is None:
+                # A sheet that is used twice has the same symbols twice.
+                name = reference if not names else told_apart(reference, f"{symbol.id.value}{order[self._sheet_of(symbol)]}")
+                names.append(name)
+                parts[name] = []
+            parts[name].append(symbol)
+        return parts
+
+    def _rename(self, new: Dict[str, str], parts: Optional[Dict[str, List[Any]]] = None) -> None:
+        """Give parts the references *new*, by the ones they have.  All at once, so two can change places.
+
+        *parts* has the units of each by its name, when some have the same reference.
+        """
+        changed: Dict[str, List[Any]] = {}
+        pins: Dict[PinKey, PinKey] = {}
+        for symbol, called in [(unit, name) for name, units in parts.items() for unit in units] if parts else [
+            (symbol, symbol.reference) for symbol in self.symbols
+        ]:
+            if name := new.get(called):
+                pins.update({(name, pin.number): (called, pin.number) for pin in symbol.definition.pins})
+                if called != symbol.reference:
+                    self._told_apart[sheet_key(symbol.path), symbol.id.value] = called
+                set_text(symbol, "reference_field", name)
+                changed.setdefault(self._sheet_of(symbol), []).append(symbol)
+        for sheet, symbols in changed.items():
+            self._update(sheet, symbols)
+        self._exchanged.append(({*new}, pins))
+        self._names = {name: new.get(reference, reference) for name, reference in self._names.items()}
+        first = {old: name for old, name in new.items() if old not in self.renamed.values()}
+        self.renamed = {**{old: new.get(now, now) for old, now in self.renamed.items()}, **first}
+
+    def _renumber(
+        self, references: Sequence[str] = (), prefix: Any = (), start: int = 1, by: str = "rows", sheet: Optional[str] = None,
+    ) -> str:
+        if by not in ("rows", "columns", "number", "missing"):
+            raise EditError(
+                "by must be rows (from left to right, row by row), columns (from top to bottom, column by column), number, which "
+                "keeps the order and closes the gaps, or missing, only for parts without a number of their own."
+            )
+        if isinstance(start, bool) or not isinstance(start, int) or start < 0:
+            raise EditError("start must be a whole number.")
+        if isinstance(references, str):
+            references = [references] if references not in ("", "all") else []
+        chosen = {unit.reference for name in references for unit in self._called(str(name))}
+        prefixes = {str(one).rstrip("?*") for one in ([prefix] if isinstance(prefix, str) else prefix) if one}
+        only = self._sheet_name(sheet) if sheet else ""
+        sheets = {name: number for number, name in enumerate(self._sheets)}
+        parts = self._parts()
+        has_own = {name: has_number(name) and name == units[0].reference for name, units in parts.items()}
+        first: Dict[str, Tuple[int, int, int, int]] = {}
+        for name, units in parts.items():
+            kind, number = _kind(units[0].reference), reference_key(units[0].reference)[1]
+            if name.startswith("#") or prefixes and kind not in prefixes or chosen and units[0].reference not in chosen:
+                continue
+            if by == "missing" and has_own[name]:
+                continue
+            for symbol in units:
+                where = self._sheet_of(symbol)
+                if only and where != only:
+                    continue
+                along, across = symbol.position.x, symbol.position.y
+                if by == "columns":
+                    along, across = across, along
+                # Parts in a row are seldom at exactly the same height.
+                key = (1, sheets[where], round(across / (10 * GRID)), along)
+                if by == "number" and has_own[name]:
+                    key = (0, 0, 0, number)
+                first[name] = min(first.get(name, key), key)
+        if not first:
+            raise EditError(
+                "All of these parts have a number of their own." if by == "missing" else
+                "There are no such parts. Give references, a prefix such as \"R\", a sheet, or nothing for all parts."
+            )
+        kept = {name for name in parts if name not in first}
+        new: Dict[str, str] = {}
+        following: Dict[str, int] = {}
+        for reference in sorted(first, key=lambda name: (first[name], reference_key(name))):
+            kind = _kind(parts[reference][0].reference)
+            number = following.get(kind, start)
+            while f"{kind}{number}" in kept:
+                number += 1
+            new[reference], following[kind] = f"{kind}{number}", number + 1
+        new = {old: name for old, name in new.items() if old != name}
+        if not new:
+            raise EditError("These parts have those references already.")
+        self._rename(new, parts)
+        others = sorted((name for name in new if has_own[name]), key=reference_key)
+        given = sorted((name for name in new if not has_own[name]), key=lambda name: reference_key(new[name]))
+        said = []
+        for names, does, shown in (
+            (others, "renumber", [f"{old} is {new[old]}" for old in others]),
+            # The value tells the user which one it is.
+            (given, "give a number to", [new[name] + (f" ({value})" if (value := parts[name][0].value) else "") for name in given]),
+        ):
+            if names:
+                said.append(f"{does} {len(names)} part{'s' if len(names) > 1 else ''}: {', '.join(shown)}")
+        return _capital("; ".join(said))
 
     def _connect(self, pins: Sequence[str], net: str = "") -> str:
         if isinstance(pins, str) or not pins:
@@ -625,7 +822,7 @@ class SchematicEditor(Rewiring):
         kind, shape = self._label_kind(net), "passive"
         if kind == "local" and (shape_of_pin := self._missing_label(sheet, local)):
             kind, shape = "hierarchical", shape_of_pin
-        self._label(sheet, local, pin.position, kind, _OUTWARD.get(pin.outward, 3), shape)
+        self._label_pin(sheet, local, pin, kind, shape)
 
     def _missing_label(self, sheet: str, name: str) -> str:
         """Return the shape of the pin *name* of a sheet when no label in the sheet belongs to it, or else ``""``."""
@@ -651,20 +848,20 @@ class SchematicEditor(Rewiring):
 
     def _power_symbol(self, net: str) -> str:
         """Return the library symbol that stands for the supply *net*, or ``""``."""
-        from kipy.errors import KiCadError as KipyError
-
         power = power_types()
         for symbol in self.symbols:
             if symbol.definition.type in power and symbol.value == net and symbol.definition.id.library:
                 return f"{symbol.definition.id.library}:{symbol.definition.id.name}"
-        try:
-            self._kicad.get_library_symbol(f"power:{net}")
-        except KipyError:
-            return ""
-        return f"power:{net}"
+        if net not in self._no_supplies:
+            try:
+                self._library_symbol(f"power:{net}")
+                return f"power:{net}"
+            except EditError:
+                self._no_supplies.add(net)
+        return ""
 
     def _add_power(self, sheet: str, pin: Pin, lib_id: str) -> None:
-        definition = self._kicad.get_library_symbol(lib_id)
+        definition = self._library_symbol(lib_id)
         box = drawing_box(definition)
         natural = (0, 1) if box.bottom > -box.top else (0, -1)
         end = pin.position
@@ -722,11 +919,15 @@ class SchematicEditor(Rewiring):
         parts = [symbol_box(s).grown(-GRID // 4) for s in self.symbols if self._sheet_of(s) == sheet]
         # KiCad makes one wire of two that lie on each other, and a trial could not be taken back.
         wires_there = self._wires(view)
-        free = [
-            route for route in _routes(a, b)
-            if not _runs_along(route, wires_there) and not (clean and _crossings(route, parts))
-        ]
-        routes = sorted(free, key=lambda route: (_crossings(route, parts), len(route)))
+        ways = _routes(a, b)
+        # With room for the ways around a part.
+        area = Box.around([a.position, b.position, *(point for way in ways for point in way)]).grown(20 * GRID)
+        texts = [box.grown(-GRID // 4) for box in self._texts_near(sheet, area)]
+        if ways and all(_crossings(route, parts) for route in ways):
+            ways += _detours(a, b, ways, parts)
+        hits = {tuple(route): (_crossings(route, parts), _crossings(route, texts), len(route)) for route in ways}
+        free = [route for route in ways if not _runs_along(route, wires_there) and not (clean and hits[tuple(route)][0])]
+        routes = sorted(free, key=lambda route: hits[tuple(route)])
         touched: Set[PinKey] = set()
         for route in routes[:12]:
             result = self._try_route(sheet, route, a, expected)
@@ -777,10 +978,13 @@ class SchematicEditor(Rewiring):
 
         view = self._view(sheet)
         wires = self._wires(view)
+        points = [point for point in dict.fromkeys(points) if any(point in wire or on_wire(point, wire) for wire in wires)]
+        if not points:
+            return []
         have = {(j.position.x, j.position.y) for j in view.get_junctions()}
         pins = [pin.position for s in self.symbols if self._sheet_of(s) == sheet for pin in symbol_pins(s) if pin.active]
         needed = []
-        for point in dict.fromkeys(points):
+        for point in points:
             ends = sum(point in wire for wire in wires) + (1 if point in pins else 0)
             through = sum(on_wire(point, wire) for wire in wires)
             if point not in have and through and ends + 2 * through >= 3 or point not in have and ends >= 3:
@@ -841,12 +1045,44 @@ class SchematicEditor(Rewiring):
             label.shape = SHAPES[shape]
         self._view(sheet).create_items(label)
 
+    def _label_pin(self, sheet: str, text: str, pin: Pin, kind: str = "local", shape: str = "passive") -> None:
+        """Write a label at *pin*: away from the part, or to a side where that would run across something."""
+        outward = _OUTWARD.get(pin.outward, 3)
+        upright = outward in (2, 4)
+        spins = [outward, *((3, 1) if upright else (2, 4))]
+        boxes = {spin: label_box(kind, text, pin.position, spin).grown(-GRID // 4) for spin in spins}
+        area = Box.around([pin.position]).grown(text_width(text) + 2 * GRID)
+        there = [Box.around(wire).grown(1) for wire in self._wires(self._view(sheet))] + self._texts_near(sheet, area)
+        for symbol in self._symbols_near(sheet, area):
+            # The part itself is only in the way with its body.
+            own = any(one.position == pin.position for one in symbol_pins(symbol))
+            if body := symbol_outline(symbol):
+                there.append(Box.around(body) if own else symbol_box(symbol))
+        page = self._page(sheet)
+        spin = min(spins, key=lambda one: (not page.contains(boxes[one])) + sum(box.overlaps(boxes[one]) for box in there))
+        self._label(sheet, text, pin.position, kind, spin, shape)
+
+    def _symbols_near(self, sheet: str, area: Box) -> List[Any]:
+        """Return the symbols on *sheet* that may reach into *area*, or a text of theirs."""
+        about = area.grown(40 * GRID)
+        return [
+            symbol for symbol in self.symbols
+            if about.contains(Box.around([(symbol.position.x, symbol.position.y)])) and self._sheet_of(symbol) == sheet
+        ]
+
+    def _texts_near(self, sheet: str, area: Box) -> List[Box]:
+        """Return the areas of the texts of symbols and the labels on *sheet* in *area*."""
+        boxes = [field_box(symbol, field, height=1.2) for symbol in self._symbols_near(sheet, area) for field in shown_fields(symbol)]
+        boxes += map(item_box, self._view(sheet).get_labels())
+        return [box for box in boxes if box is not None and box.overlaps(area)]
+
     def _add_no_connect(self, pins: Sequence[str]) -> str:
         from kipy.geometry import Vector2
         from kipy.schematic_types import NoConnectMarker
 
         if isinstance(pins, str) or not pins:
-            raise EditError('pins must be a list, for example ["U1.7"].')
+            raise EditError('pins must be a list, for example ["U1.7"], or ["U1"] for all open pins of a part.')
+        pins = [pin for name in pins for pin in (self._open_pins(name) if not re.search("[.:]", str(name)) else [name])]
         found = {name: self._pin(name) for name in pins}
         wirings = {sheet: self._wiring(sheet) for sheet in {self._sheet_of(symbol) for symbol, _ in found.values()}}
         for name, (symbol, pin) in found.items():
@@ -860,6 +1096,70 @@ class SchematicEditor(Rewiring):
             marker.position = Vector2.from_xy(*pin.position)
             self._view(self._sheet_of(symbol)).create_items(marker)
         return f"Mark {', '.join(map(self._shown, pins))} as not connected"
+
+    def _open_pins(self, reference: str) -> List[str]:
+        """Return the pins of a part that lead nowhere and are not marked yet."""
+        units, nets = self._find(reference), pin_nets(self._schematic)
+        users = Counter(nets.values())
+        found, needed = [], []
+        for unit in units:
+            wiring = self._wiring(self._sheet_of(unit))
+            for pin in symbol_pins(unit):
+                here = [anchor for anchor in wiring.at(pin.position) if anchor.id not in (unit.id.value, pin.id)]
+                alone = users[nets.get((unit.reference, pin.number), "")] < 2
+                if pin.active and alone and not here and not wiring.has_wire(pin.position):
+                    (needed if _kind_of(unit, pin) in _NEEDS_A_NET else found).append((f"{unit.reference}.{pin.number}", pin.name))
+        if needed:
+            # A mark would only silence ERC about them.
+            names = ", ".join(dict.fromkeys(f"{pin} ({name})" for pin, name in sorted(needed, key=lambda one: reference_key(one[0]))))
+            left = (
+                f"{names} {'are supply pins or inputs' if len(needed) > 1 else 'is a supply pin or an input'}, open and not marked. "
+                "Connect what has to be connected; name a pin itself in pins if its datasheet says that it may stay open."
+            )
+            if not found:
+                raise EditError(left)
+            self.notes.append(left)
+        found = [pin for pin, _ in found]
+        if not found:
+            raise EditError(f"{self._shown(reference)} has no open pins: all are connected or marked already.")
+        return sorted(dict.fromkeys(found), key=lambda name: reference_key(name.rpartition(".")[2]))
+
+    def _add_text(
+        self, text: str, x: Optional[float] = None, y: Optional[float] = None, near: str = "", size: Optional[float] = None,
+        sheet: Optional[str] = None,
+    ) -> str:
+        from kipy.geometry import Vector2
+        from kipy.schematic_types import SchematicText
+
+        text = str(text).strip()
+        if not text:
+            raise EditError("text is empty.")
+        if size is not None and (isinstance(size, bool) or not isinstance(size, (int, float)) or not 0.5 <= size <= 50):
+            raise EditError("size is the height of the letters in mm, 1.27 by default.")
+        anchor = self._unit(near, first=True) if near else None
+        name = self._sheet_of(anchor) if anchor is not None and sheet is None else self._sheet_name(sheet)
+        item = SchematicText()
+        content, height = item.text, GRID if size is None else round(size * MM)
+        content.value = text
+        attributes = content.attributes
+        attributes.size = Vector2.from_xy(height, height)
+        attributes.horizontal_alignment, attributes.vertical_alignment = 1, 1  # so that x and y are its upper left corner
+        content.attributes = attributes
+        item.text = content
+        if x is not None and y is not None:
+            left, top = snap(x * MM), snap(y * MM)
+        elif x is None and y is None:
+            left, top = self._free_area(name, text_offsets(content, text, 1.6), item_box(anchor) if anchor is not None else None)
+        else:
+            raise EditError("Give x and y, near a part, or neither for a free place.")
+        item.position = Vector2.from_xy(left, top)
+        self._view(name).create_items(item)
+        said = " ".join(text.split())
+        where = f"near {self._shown(near)}" if anchor is not None and x is None else f"at {mm(left)}, {mm(top)}"
+        return f"Write \u201c{said if len(said) <= 80 else said[:79] + chr(0x2026)}\u201d {where}" + (f" on {name}" if name != "/" else "")
+
+    def _set_title_block(self, **more: Any) -> str:
+        return set_titles(self._schematic, **more)
 
     def _remove(self, references: Sequence[str] = (), ids: Sequence[str] = ()) -> str:
         if isinstance(references, str) or isinstance(ids, str):
@@ -917,7 +1217,7 @@ class SchematicEditor(Rewiring):
         name = str(name).strip()
         if not name or re.search(r"[/\\.:\"{}\n]", name):
             raise EditError("A sheet needs a name without / . : and quotes.")
-        anchor = self._find(near)[0] if near else None
+        anchor = self._unit(near) if near else None
         parent = self._sheet_of(anchor) if anchor is not None and sheet is None else self._sheet_name(sheet)
         if f"{parent}{name}/" in self._sheets:
             raise EditError(f"There is already a sheet {parent}{name}/.")
@@ -1192,13 +1492,51 @@ def _routes(a: Pin, b: Pin) -> List[List[Point]]:
             ways += [[(ax, ay + d), (bx, ay + d)] for d in aside if ay == by]
             for corners in ways:
                 route = _simplified([a.position, start, *corners, stop, b.position])
-                # KiCad makes one wire of two that lie on each other, so none may turn back on itself.
-                turns_back = any(
-                    p[0] == q[0] == r[0] or p[1] == q[1] == r[1] for p, q, r in zip(route, route[1:], route[2:])
-                )
-                if route not in routes and not turns_back:
+                if route not in routes and not _turns_back(route):
                     routes.append(route)
     return routes
+
+
+def _detours(a: Pin, b: Pin, routes: Iterable[Sequence[Point]], boxes: Sequence[Box]) -> List[List[Point]]:
+    """Return ways from *a* to *b* around those of *boxes* that the best of *routes* runs through.
+
+    The output of an amplifier gets back to its input like this.
+    """
+    best = min(routes, key=lambda route: _crossings(route, boxes))
+    hit = [box for box in boxes if _crossings(best, [box])]
+    around, found = Box.around(point for box in hit for point in ((box.left, box.top), (box.right, box.bottom))), []
+    # Close to the pins only where the part beside it has a wire already.
+    for stub in (2 * GRID, GRID):
+        (ax, ay), (bx, by) = ((pin.position[0] + pin.outward[0] * stub, pin.position[1] + pin.outward[1] * stub) for pin in (a, b))
+        for apart in (2 * GRID, 4 * GRID, 6 * GRID):
+            corners = [[(ax, y), (bx, y)] for y in (snap(around.top) - apart, snap(around.bottom) + apart)]
+            corners += [[(x, ay), (x, by)] for x in (snap(around.left) - apart, snap(around.right) + apart)]
+            ways = [_simplified([a.position, (ax, ay), *way, (bx, by), b.position]) for way in corners]
+            found += sorted((way for way in ways if not _turns_back(way)), key=_length)
+    return found
+
+
+def _kind_of(symbol: Any, pin: Pin) -> int:
+    """Return KiCad's number for the electrical type of a pin."""
+    return next((one.electrical_type for one in symbol.definition.pins if one.id.value == pin.id), 0)
+
+
+def _kind(reference: str) -> str:
+    """Return ``R`` for ``R12`` and for ``R?``."""
+    return reference_key(reference)[0].rstrip("?*")
+
+
+def _capital(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
+def _length(route: Sequence[Point]) -> float:
+    return sum(math.dist(*pair) for pair in zip(route, route[1:]))
+
+
+def _turns_back(route: Sequence[Point]) -> bool:
+    """True when *route* has a part that lies on the one before.  KiCad would make one wire of the two."""
+    return any(p[0] == q[0] == r[0] or p[1] == q[1] == r[1] for p, q, r in zip(route, route[1:], route[2:]))
 
 
 def _simplified(path: Sequence[Point]) -> List[Point]:

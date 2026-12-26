@@ -15,7 +15,8 @@ import kiassist_utils
 from kiassist_utils.ai import agent_cli, claude_code, codex
 from kiassist_utils.ai.agents import AGENTS, AgentStatuses
 from kiassist_utils.ai.base import AIImage, AIMessage, AIProviderError, AIToolResult
-from kiassist_utils.tool_catalog import LOAD_TOOLS_NAME
+from kiassist_utils.mcp_server import mcp
+from kiassist_utils.tool_catalog import LOAD_TOOLS_NAME, build_tool_list
 
 kiassist_utils.KiAssistAPI  # noqa: B018 - trigger lazy import
 _main = sys.modules["kiassist_utils.main"]
@@ -343,6 +344,20 @@ def test_claude_code_gets_nothing_but_kiassist(claude, monkeypatch):
     assert options["allowedTools"] == "mcp__kiassist"
     assert start["files"]["system-prompt-file"].startswith("You are KiAssist.")
     assert not start["nested"]
+
+
+def test_claude_code_passes_on_all_of_what_a_tool_does(claude):
+    """It cuts long descriptions, and the model then guesses which changes there are."""
+    provider = claude.agent.provider("sonnet")
+    ask(provider, [AIMessage("user", "hello")])
+    provider.close()
+    [start] = claude.got("start")
+    schemas = build_tool_list([
+        {"name": tool.name, "description": tool.description or "", "inputSchema": tool.inputSchema} for tool in asyncio.run(mcp.list_tools())
+    ])
+    longest = max(len(schema["description"]) for schema in schemas)
+    assert 4096 < longest < start["description_length"]
+
 
 
 def test_codex_gets_nothing_but_kiassist(codex_program):

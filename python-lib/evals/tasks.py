@@ -16,10 +16,11 @@ from kiassist_utils.kicad.boards import board_of
 from kiassist_utils.kicad.placement import score
 from kiassist_utils.kicad_parser._helpers import _find as find
 from kiassist_utils.kicad_parser.footprint import Footprint
+from kiassist_utils.kicad_parser.pcb import PCBBoard
 from kiassist_utils.kicad_parser.sexpr import parse, serialize
 from kiassist_utils.kicad_parser.symbol_lib import SymbolLibrary
 
-from .projects import Change, Making, Paper, Step, TextFile, pcb, sch
+from .projects import Change, JustDrawn, Making, Paper, Step, TextFile, pcb, sch
 from .scoring import (
     Outcome, added_only, board_unchanged, last_line, last_parts, names_amount, no_new_issues, nothing_changed,
     others_unchanged, resistance_between, says, value, within,
@@ -1868,10 +1869,338 @@ FILTER = Task(
 )
 
 
+# ------------------------------------------------ what belongs to a drawing
+
+
+def _schematic(outcome: Outcome) -> Any:
+    return parse(outcome.after.files["design.kicad_sch"].decode("utf-8"))
+
+
+def _board(outcome: Outcome, before: bool = False) -> PCBBoard:
+    state = outcome.before if before else outcome.after
+    return PCBBoard.from_text(state.files["design.kicad_pcb"].decode("utf-8"))
+
+
+def _titled(outcome: Outcome) -> List[str]:
+    tree = _schematic(outcome)
+    block = {str(node[0]): str(node[1]) for node in (find(tree, "title_block") or [])[1:] if len(node) > 1}
+    wrong = others_unchanged(outcome) + added_only(outcome, "", 0) + no_new_issues(outcome, warnings=True)
+    for field_name, wanted in {"title": "Preamp", "rev": "B", "company": "Acme Audio"}.items():
+        if block.get(field_name) != wanted:
+            wrong.append(f"The field {field_name} of the title block is {block.get(field_name) or 'empty'}, not {wanted}.")
+    notes = [node for node in tree if isinstance(node, list) and node[0] in ("text", "text_box") and "gain = 11" in str(node[1]).lower()]
+    if not notes:
+        return wrong + ["There is no note about the gain."]
+    chips = [node for node in tree if isinstance(node, list) and node[0] == "symbol" and '"Reference" "U1"' in serialize(node)]
+    far = min(math.dist(find(notes[0], "at")[1:3], find(chip, "at")[1:3]) for chip in chips)
+    return wrong + within("The way from the note to U1", far, 0, 50, "mm")
+
+
+_TITLES = {"action": "set_title_block", "title": "Preamp", "revision": "B", "company": "Acme Audio"}
+
+TITLE = Task(
+    name="title_and_note",
+    prompt=(
+        "Please fill in the title block of the schematic: title Preamp, revision B, company Acme Audio. And write a note next to "
+        "U1 that says: Gain = 11, do not change."
+    ),
+    start=(_AMPLIFIER,),
+    score=_titled,
+    good=Solution((sch(_TITLES, {"action": "add_text", "text": "Gain = 11, do not change", "near": "U1"}),)),
+    bad=(
+        Solution((sch(_TITLES),)),
+        Solution((sch({"action": "add_text", "text": "Preamp, revision B, Acme Audio", "near": "U1"}),)),
+    ),
+)
+
+
+def _numbered(outcome: Outcome) -> List[str]:
+    names = {"R1": "R101", "R2": "R102", "R3": "R103"}
+    before, after = outcome.before, outcome.after
+    if missing := sorted({names.get(name, name) for name in before.circuit.parts} ^ after.circuit.parts.keys()):
+        return [f"These parts are missing or too many in the schematic: {', '.join(missing)}."]
+    wrong = no_new_issues(outcome, warnings=True)
+    nets = [{tuple(sorted((names.get(pin.part, pin.part), pin.number) for pin in pins)) for pins in state.circuit.nets.values()} for state in (before, after)]
+    nets[1] = {tuple(sorted((pin.part, pin.number) for pin in pins)) for pins in after.circuit.nets.values()}
+    if nets[0] != nets[1]:
+        wrong.append("The parts are not connected as before.")
+    for name, old in before.board.items():
+        new = after.board.get(names.get(name, name))
+        if new is None or math.dist((old.x, old.y), (new.x, new.y)) > 0.001:
+            wrong.append(f"{names.get(name, name)} is not on the board where {name} was.")
+    return wrong
+
+
+NUMBERS = Task(
+    name="renumber_parts",
+    prompt="Please renumber the resistors so that they start at R101, in the same order. The board has to match afterwards.",
+    start=(_AMPLIFIER, _UPDATE, pcb(*_ON_BOARD)),
+    score=_numbered,
+    good=Solution((sch({"action": "renumber", "prefix": "R", "start": 101, "by": "number"}), _UPDATE)),
+    # The board is forgotten, and then the order.
+    bad=(
+        Solution((sch({"action": "renumber", "prefix": "R", "start": 101, "by": "number"}),)),
+        Solution((sch(_edit("R1", new_reference="R103"), _edit("R3", new_reference="R101"), _edit("R2", new_reference="R102")), _UPDATE)),
+    ),
+)
+
+
+def _each_has_a_number(outcome: Outcome) -> List[str]:
+    parts = outcome.after.circuit.parts
+    wrong = no_new_issues(outcome)
+    if sorted(parts) != ["J1", "R1", "R2", "R3", "U1"]:
+        return [*wrong, f"The parts are {', '.join(parts)}."]
+    if parts["R1"].value != "100k":
+        wrong.append(f"R1 had its number already, and now it is the {parts['R1'].value}.")
+    by_value = {part.value: {pin.number: pin.net.rsplit("/", 1)[-1] for pin in part.pins} for part in parts.values()}
+    if by_value.get("10k", {}).get("2") != "GND" or by_value.get("1k", {}).get("2") != "OUT":
+        wrong.append("The resistors are not connected as before.")
+    return wrong
+
+
+NEW_NUMBERS = Task(
+    name="number_new_parts",
+    prompt="I drew two more resistors, and they have no numbers yet. Please number them. The other parts have to keep theirs.",
+    start=(_AMPLIFIER, JustDrawn(("R2", "R3"))),
+    score=_each_has_a_number,
+    good=Solution((sch({"action": "renumber", "by": "missing"}),)),
+    # Everything gets a new number, and nothing does.
+    bad=(Solution((sch({"action": "renumber", "prefix": "R", "start": 10}),)), Solution(reply="They are R2 and R3 now.")),
+)
+
+
+def _spare_pins(outcome: Outcome) -> List[str]:
+    wrong = others_unchanged(outcome, "U1")
+    open_pins = {item for issue in outcome.after.schematic_issues if issue.message == "Pin not connected" for item in issue.items}
+    if left := sorted(item for item in open_pins if re.search(r"^U1 pin [12367]\b", item)):
+        wrong.append(f"Not marked: {', '.join(left)}.")
+    supply = outcome.after.circuit.parts["U1"].pin("8")
+    if not supply.net and not any(re.search(r"^U1 pin 8\b", item) for item in open_pins):
+        wrong.append("The supply pin is marked as not connected, so ERC does not find it any more.")
+    return wrong + says(outcome, {"that the supply of U1 is open": r"\bVCC\b|supply|pin 8|\bpower"})
+
+
+SPARE_PINS = Task(
+    name="mark_spare_pins",
+    prompt="Please mark all open pins of U1 as not connected, ERC complains about them.",
+    start=(_circuit(
+        [
+            _part("U1", "MCU_Microchip_ATtiny:ATtiny85-20S", "", "Package_SO:SOIC-8_5.3x5.3mm_P1.27mm"),
+            _r("R1", "1k"), _part("D1", "Device:LED", "red", "LED_SMD:LED_0603_1608Metric"),
+        ],
+        {"GND": "U1.4 D1.1", "LED": "U1.5 R1.1", "-1": "R1.2 D1.2"},
+    ),),
+    score=_spare_pins,
+    good=Solution((sch({"action": "add_no_connect", "pins": ["U1"]}),), "The five open port pins are marked. VCC, pin 8, is open too: U1 has no supply yet."),
+    # Its supply is marked as well, and it is not said that there is none.
+    bad=(
+        Solution((sch({"action": "add_no_connect", "pins": [f"U1.{pin}" for pin in (1, 2, 3, 6, 7, 8)]}),), "All open pins are marked, also VCC."),
+        Solution((sch({"action": "add_no_connect", "pins": ["U1"]}),), "The open pins of U1 are marked."),
+    ),
+)
+
+
+def _clean(outcome: Outcome) -> List[str]:
+    wrong = others_unchanged(outcome, "U1") + added_only(outcome, "", 0)
+    before, after = ({pin.number: pin.net for pin in state.circuit.parts["U1"].pins} for state in (outcome.before, outcome.after))
+    wrong += [f"U1.{pin} is on {after.get(pin)} instead of {net}." for pin, net in before.items() if after.get(pin) != net and "Net-(" not in net]
+    return wrong + [f"Still in ERC: {issue}" for issue in outcome.after.schematic_issues]
+
+
+_NOT_USED = {"action": "add_no_connect", "pins": ["J1.5", "J1.6"]}
+
+FIX_ERC = Task(
+    name="fix_all_findings",
+    prompt="ERC finds a few things in my schematic. Please fix them all. The last two pins of J1 are spare.",
+    start=(_circuit(
+        [_part("U1", "Amplifier_Operational:LM358", "", _SO8), _r("R1", "100k"), _r("R2", "10k"), _header("J1", 6)],
+        {"+5V": "J1.1 U1.8", "GND": "J1.2 U1.4 R2.2", "IN": "J1.3 U1.3", "OUT": "J1.4 U1.1 R1.1", "-1": "U1.2 R1.2 R2.1"},
+    ),),
+    score=_clean,
+    good=Solution((sch(
+        _NOT_USED, _add("other", "Amplifier_Operational:LM358", "U1", reference="U1", unit=2),
+        _connect("GND", "U1.5"), _connect("", "U1.6", "U1.7"),
+    ),)),
+    # Only the header, and only said.
+    bad=(Solution((sch(_NOT_USED),)), Solution(reply="I connected the second amplifier as a follower and placed the change.")),
+)
+
+
+# ------------------------------------------------------- the board as a whole
+
+
+def _printed(outcome: Outcome) -> List[str]:
+    wrong = others_unchanged(outcome) + board_unchanged(outcome)
+    wrong += no_new_issues(outcome, board=True, warnings=True, but="unconnected|missing connection")
+    tree = parse(outcome.after.files["design.kicad_pcb"].decode("utf-8"))
+    texts = [node for node in tree if isinstance(node, list) and node[0] == "gr_text" and "PREAMP REV B" in str(node[1]).upper()]
+    if len(texts) != 1:
+        return wrong + [f"The text is {len(texts)} times on the board."]
+    layer, size = str(find(texts[0], "layer")[1]), find(find(find(texts[0], "effects"), "font"), "size")
+    if layer != "F.SilkS":
+        wrong.append(f"The text is on {layer}.")
+    x, y = map(float, find(texts[0], "at")[1:3])
+    if not (100 < x < 150 and 100 < y < 132):
+        wrong.append("The text is beside the board.")
+    for name, part in _hidden_by(outcome, x, y).items():
+        wrong.append(f"The text is under {name}, {part}.")
+    return wrong + within("The height of the text", float(size[1]), 1.45, 1.55, " mm")
+
+
+def _hidden_by(outcome: Outcome, x: float, y: float) -> Dict[str, str]:
+    found = {}
+    for part in board_of(outcome.after.files["design.kicad_pcb"]).footprints:
+        for path in part.courtyard[part.side]:
+            across, down = zip(*path)
+            if min(across) < x < max(across) and min(down) < y < max(down):
+                found[part.reference] = "where nobody can read it"
+    return found
+
+
+def _write(**how: Any) -> Solution:
+    return Solution((pcb({"action": "add_text", "text": "PREAMP REV B", "size": 1.5, **how}),))
+
+
+PRINT = Task(
+    name="text_on_the_board",
+    prompt="Please write PREAMP REV B on the front of the board, 1.5 mm high, in white where there is room for it.",
+    start=(_WHOLE_BOARD, *_by_hand()),
+    score=_printed,
+    good=_write(),
+    bad=(_write(x=121, y=109), _write(layer="F.Fab", x=125, y=129), _write(size=1)),
+)
+
+
+def _planes(outcome: Outcome, wanted: Mapping[str, str]) -> List[str]:
+    board = _board(outcome)
+    found = {(layer, zone.net) for zone in board.zones for layer in zone.layers}
+    return [f"There is no copper of {net} on {layer}." for layer, net in wanted.items() if (layer, net) not in found]
+
+
+def _stitched(outcome: Outcome) -> List[str]:
+    wrong = others_unchanged(outcome) + board_unchanged(outcome) + no_new_issues(outcome, board=True)
+    wrong += _planes(outcome, {"F.Cu": "GND", "B.Cu": "GND"})
+    vias = [(via.position.x, via.position.y) for via in _board(outcome).vias if via.net == "GND"]
+    if len(vias) < 8:
+        return wrong + [f"There are only {len(vias)} vias of GND."]
+    # From everywhere on the board a via has to be near.  A chip in the way makes the way longer.
+    far = max(min(math.dist((x, y), via) for via in vias) for x in range(105, 150, 5) for y in range(105, 130, 5))
+    return wrong + within("The longest way to a via", far, 0, 17, "mm")
+
+
+_GROUND = {"action": "add_zone", "net": "GND", "layers": ["F.Cu", "B.Cu"]}
+
+STITCHED = Task(
+    name="ground_planes",
+    prompt="Please add a ground plane on both sides of the board, and join the two with vias about every 10 mm.",
+    start=(_WHOLE_BOARD, *_by_hand()),
+    score=_stitched,
+    good=Solution((pcb(_GROUND, {"action": "stitch_vias", "net": "GND", "spacing": 10}),)),
+    # No vias, and vias only in one corner.
+    bad=(
+        Solution((pcb(_GROUND),)),
+        Solution((pcb(_GROUND, {"action": "stitch_vias", "net": "GND", "spacing": 2, "x": 101, "y": 120, "width": 10, "height": 10}),)),
+    ),
+)
+
+
+def _four_layers(outcome: Outcome) -> List[str]:
+    wrong = others_unchanged(outcome) + board_unchanged(outcome) + no_new_issues(outcome, board=True)
+    if (layers := _board(outcome).layers) != ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]:
+        wrong.append(f"The copper layers are {', '.join(layers)}.")
+    return wrong + _planes(outcome, {"In1.Cu": "GND", "In2.Cu": "+3V3"})
+
+
+_FOUR = {"action": "set_copper_layers", "count": 4}
+
+LAYERS = Task(
+    name="four_layers",
+    prompt="Please make this a board with 4 layers, with GND on the first inner layer and +3V3 on the second one.",
+    start=(_WHOLE_BOARD, *_by_hand()),
+    score=_four_layers,
+    good=Solution((pcb(
+        _FOUR, {"action": "add_zone", "net": "GND", "layers": ["In1.Cu"]}, {"action": "add_zone", "net": "+3V3", "layers": ["In2.Cu"]},
+    ),)),
+    bad=(
+        Solution((pcb(_FOUR),)),
+        Solution((pcb(
+            _FOUR, {"action": "add_zone", "net": "+3V3", "layers": ["In1.Cu"]}, {"action": "add_zone", "net": "GND", "layers": ["In2.Cu"]},
+        ),)),
+    ),
+)
+
+
+_GROUP = ("U3", "C4")
+
+
+def _together(outcome: Outcome) -> List[str]:
+    wrong = others_unchanged(outcome) + board_unchanged(outcome, *_GROUP)
+    wrong += no_new_issues(outcome, board=True, but="unconnected|missing connection")
+    for name in _GROUP:
+        old, new = outcome.before.board[name], outcome.after.board.get(name)
+        if new is None or math.dist((old.x, old.y + 5), (new.x, new.y)) > 0.01 or old.rotation != new.rotation:
+            wrong.append(f"{name} is not 5 mm further down.")
+    lines = [
+        sorted(sorted(((round(end.x, 2), round(end.y + down, 2)) for end in (track.start, track.end))) for track in _board(outcome, before).tracks)
+        for before, down in ((True, 5), (False, 0))
+    ]
+    if lines[0] != lines[1]:
+        wrong.append(f"The tracks are at {lines[1]}, not at {lines[0]}.")
+    return wrong
+
+
+def _down(*names: str) -> Change:
+    return {"action": "move_footprint", "references": list(names), "dx": 0, "dy": 5}
+
+
+GROUP = Task(
+    name="move_a_group",
+    prompt=(
+        "Please move U3 and its capacitor C4 5 mm down on the board, together with the tracks between the two. Nothing else moves."
+    ),
+    start=(
+        _WHOLE_BOARD, *_by_hand(U4=(118, 125.5, 0), C5=(123.9, 123.6, 0)),
+        pcb({"action": "add_track", "points": ["U3.8", "C4.1"]}),
+    ),
+    score=_together,
+    good=Solution((pcb(_down(*_GROUP)),)),
+    # Without the track, and without the capacitor.
+    bad=(
+        Solution((pcb(_move("U3", 134, 114), _move("C4", 139.9, 112.1)),)),
+        Solution((pcb(_down("U3")),)),
+    ),
+)
+
+
+def _fixed(outcome: Outcome) -> List[str]:
+    names, wrong = {"J1", "J2", "J3"}, []
+    for part in parse(outcome.after.files["design.kicad_pcb"].decode("utf-8")):
+        if isinstance(part, list) and part[0] == "footprint" and str((find(part, "locked") or [0, "no"])[1]) != "yes":
+            text = serialize(part)
+            wrong += [f"{name} is not locked." for name in sorted(names) if f'"Reference" "{name}"' in text]
+    if not board_unchanged(outcome, *names):
+        wrong.append("No other part was moved.")
+    return wrong + board_unchanged(outcome, *(outcome.before.board.keys() - names)) + _placed_board(outcome)
+
+
+_LOCK = {"action": "lock", "references": ["J1", "J2", "J3"]}
+
+FIXED = Task(
+    name="lock_and_arrange",
+    prompt="J1, J2 and J3 are at the right places for the enclosure, so please lock them there. Then arrange all other parts of the board anew.",
+    start=(_WHOLE_BOARD, *_by_hand(C4=(140, 125, 0), U5=(134, 125.5, 0), C6=(121, 120, 0))),
+    score=_fixed,
+    good=Solution((pcb(_LOCK), pcb({"action": "arrange", "references": "all"}))),
+    # Only locked, and only arranged.
+    bad=(Solution((pcb(_LOCK),)), Solution((pcb({"action": "arrange", "references": "all", "fixed": ["J1", "J2", "J3"]}),))),
+)
+
+
 TASKS: Tuple[Task, ...] = (
     BYPASS, DIVIDER, I2C, SMALLER, REGULATOR, FAN, REMOVE, SWAP, SERIES, INSERT, RENAME, EXCHANGE,
     OTHER_PIN, OWN_SHEET, SHEET_BYPASS, ACROSS, UPDATE, CLOSE, NEAR, BOARD_BYPASS, WIDER, USB,
     DATASHEET, NO_DATASHEET, WHO, WHY, DIODE, WHICH, IMPOSSIBLE, ALREADY, ORDERS, CHANGED,
     MANY, ONE_ERROR, FAR_CAPACITORS, FROM_NOTHING,
     PIN_TYPES, NEW_SYMBOL, NEW_FOOTPRINT, LONGER_PADS, PLACE_ALL, REVIEW, FIRMWARE, FILTER,
+    TITLE, NUMBERS, NEW_NUMBERS, FIX_ERC, SPARE_PINS, PRINT, STITCHED, LAYERS, GROUP, FIXED,
 )

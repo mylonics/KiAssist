@@ -56,6 +56,9 @@ _ENVIRONMENT = {
     "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS": "0",
     "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT": "0",
     "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
+    # Otherwise the model gets the first 4096 characters of what a tool does, which is not even half of the
+    # changes that kicad_draft knows, and has to guess the others.  Needs Claude Code 2.1.280 or later.
+    "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH": "100000",
     # The model is told what KiAssist knows, not what is on the computer.
     "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
     "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",

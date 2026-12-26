@@ -88,6 +88,8 @@ class Run:
         self.search_web: Optional[Callable[[str], Any]] = None
         #: Drafts that were placed, by their ids.
         self.placed: List[str] = []
+        #: The last draft for each design that is meant to be placed, but was neither placed nor declined yet.
+        self.waiting: Dict[str, str] = {}
         #: The model works on a plan in this reply, and was reminded of open ends.
         self.plan_used = False
         self.reminded = False

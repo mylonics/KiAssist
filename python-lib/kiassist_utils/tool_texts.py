@@ -71,6 +71,7 @@ _RUNNING: Dict[str, str] = {
     "design_bench_plan": "Planning the first tests",
     "part_check_pins": "Comparing the part with its datasheet",
     "design_bom": "Listing the parts to buy",
+    "design_bom_file": "Saving the parts list",
     "design_compare": "Comparing versions",
     "order_check": "Checking the board for an order",
     "order_files": "Making the files for the order",
@@ -148,6 +149,15 @@ _CHANGES: Dict[str, Callable[[Mapping[str, Any]], str]] = {
     "set_net_class": lambda c: f"set the net class {_short(c['name'], 24)}",
     "add_outline": lambda c: "draw the outline",
     "add_zone": lambda c: f"fill copper for {_short(c['net'], 24)}",
+    "move_footprint": lambda c: f"move {_names(c.get('references') or c.get('reference'))}",
+    "renumber": lambda c: (
+        "number the parts that have none" if c.get("by") == "missing" else f"renumber {_names(c.get('references') or c.get('prefix')) or 'the parts'}"
+    ),
+    "set_title_block": lambda c: "fill in the title block",
+    "add_text": lambda c: f"write {_quoted(c['text'])}",
+    "set_copper_layers": lambda c: f"make it {c['count']} copper layers",
+    "stitch_vias": lambda c: f"join the copper of {_short(c['net'], 24)} with vias",
+    "lock": lambda c: f"{'unlock' if c.get('locked') is False else 'lock'} {_names(c['references'])}",
     "set_track_width": lambda c: f"set the width of {_names(c.get('nets') or c.get('net')) or 'tracks'}",
 }
 
@@ -350,6 +360,7 @@ _DONE: Dict[str, Callable[[Any], str]] = {
     "board_fit_print": lambda d: ", ".join(str(file).replace("\\", "/").rsplit("/", 1)[-1] for file in d["files"]),
     "router_install": lambda d: f"{d['name']} {d['version']} is ready",
     "design_bom": lambda d: count(d["part_count"], "part"),
+    "design_bom_file": lambda d: _file(d["file"]),
     "design_compare": lambda d: "Nothing changed" if d["same"] else count(len(d["schematic"]) + len(d["board"]), "change"),
     "order_check": lambda d: d["summary"],
     "order_files": lambda d: d["summary"],
@@ -429,4 +440,6 @@ def considering(steps: Sequence[Mapping[str, Any]]) -> str:
     if len(steps) > 1:
         return f"Going through {len(steps)} results"
     found = str(last.get("result", ""))
+    if last["name"] == "kicad_draft":  # else the user would have it already
+        return _short(f"Looking at the draft again: {found}", _LABEL_CHARS)
     return _short(f"Going through the result: {found}", _LABEL_CHARS) if found not in ("", "Done", "Read") else "Going through the result"

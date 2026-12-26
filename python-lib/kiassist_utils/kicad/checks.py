@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import time
 from collections import Counter
-from dataclasses import dataclass
-from typing import Any, Dict, FrozenSet, Iterable, List, Tuple
+from dataclasses import dataclass, replace
+from types import MappingProxyType
+from typing import Any, Collection, Dict, FrozenSet, Iterable, List, Mapping, Tuple
 
 from ..cancellation import Cancelled, is_cancelled
 from .changeset import Snapshot, is_schematic, sheet_key
@@ -92,6 +93,23 @@ def item_names(snapshot: Snapshot) -> Dict[str, str]:
     return names
 
 
+def _drawn_on_parts(snapshot: Snapshot, wanted: Collection[str]) -> Dict[str, str]:
+    """Return a name for those of the ids *wanted* that are texts and lines of a footprint, as on the silkscreen."""
+    names: Dict[str, str] = {}
+    for item in snapshot.values():
+        if item.kind != "FootprintInstance":
+            continue
+        part = item.wrapper
+        reference = part.reference_field.text.value or part.definition.id.name
+        for field in (part.reference_field, part.value_field):
+            names[field.text.id.value] = f"the {field.name.lower()} of {reference}"
+        for drawn in part.definition.items:
+            identity = getattr(getattr(drawn, "id", None), "value", "")
+            if identity in wanted:
+                names[identity] = f"{'a text' if 'Text' in type(drawn).__name__ else 'the drawing'} of {reference}"
+    return {identity: name for identity, name in names.items() if identity in wanted}
+
+
 def run_checks(document: Any, snapshot: Snapshot) -> List[Issue]:
     """Run ERC on a schematic or DRC on a board.
 
@@ -117,8 +135,8 @@ def run_checks(document: Any, snapshot: Snapshot) -> List[Issue]:
 
     def stays(item: str, place: str) -> str:
         """Return something that still stands for *item* after an edit."""
-        # A pad gets a new id with every change of its part, a teardrop always.
-        if " pad " in names.get(item, ""):
+        # A pad or a printed line gets a new id with every change of its part, a teardrop always.
+        if item in on_parts or " pad " in names.get(item, ""):
             return names[item]
         return item if item in names else place
 
@@ -132,6 +150,10 @@ def run_checks(document: Any, snapshot: Snapshot) -> List[Issue]:
 
     severities = {RuleSeverity.RS_ERROR: "error", RuleSeverity.RS_WARNING: "warning"}
     names = item_names(snapshot)
+    # KiCad says a slightly different place each time for where a text lies on something.
+    unknown = {item.value for marker in found.violations for item in marker.items} - names.keys()
+    on_parts = _drawn_on_parts(snapshot, unknown) if unknown and not sheets else {}
+    names.update(on_parts)
     issues = []
     for marker in found.violations:
         if marker.excluded or marker.severity not in severities:
@@ -180,23 +202,36 @@ def new_and_fixed(before: List[Issue], after: List[Issue]) -> Tuple[List[Issue],
     return [i for i in after if i.key not in old], [i for i in before if i.key not in new]
 
 
+def _with_new_reference(name: str, parts: Mapping[str, str]) -> str:
+    """Return ``"R101 pad 1"`` for ``"R1 pad 1"``.  Ids stay as they are."""
+    return " ".join(parts.get(word, word) for word in name.split(" ")) if " " in name else name
+
+
 def new_and_fixed_on_board(
-    before: List[Issue], old: Snapshot, after: List[Issue], new: Snapshot,
+    before: List[Issue], old: Snapshot, after: List[Issue], new: Snapshot, parts: Mapping[str, str] = MappingProxyType({}),
+    nets: Mapping[str, str] = MappingProxyType({}),
 ) -> Tuple[List[Issue], List[Issue]]:
     """Like :func:`new_and_fixed`, for a DRC.
 
     KiCad names the two items that are closest to each other for a missing
     connection.  With every track these are others, although it is the same
     connection that is missing.  So for them only their number counts.
+
+    *parts* and *nets* have the new names of those that are called something else now.
     """
+    if parts:
+        before = [replace(issue, key=(issue.key[0], frozenset(_with_new_reference(name, parts) for name in issue.key[1]))) for issue in before]
     added, fixed = new_and_fixed(before, after)
-    was, now = open_connections(before, old), open_connections(after, new)
+    now, was = open_connections(after, new), Counter()
+    for net, number in open_connections(before, old).items():
+        was[nets.get(net, net)] += number
 
     def really(issues: List[Issue], snapshot: Snapshot, more: "Counter[str]") -> List[Issue]:
-        nets, kept = _nets_of(snapshot), []
+        net_of, kept = _nets_of(snapshot), []
         for issue in issues:
             if issue.key[0] == UNCONNECTED:
-                net = _net_of(issue, nets)
+                net = _net_of(issue, net_of)
+                net = nets.get(net, net) if snapshot is old else net
                 if more[net] <= 0:
                     continue
                 more[net] -= 1

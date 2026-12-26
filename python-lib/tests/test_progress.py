@@ -40,6 +40,12 @@ class TestLabels:
         ]}, "Drafting: add 10k, connect R1.1 to SDA and 2 more changes"),
         ("kicad_draft", {"changes": [{"action": "remove", "references": ["R1", "R2", "R3", "R4", "R5"]}]},
          "Drafting: remove R1, R2, R3 and 2 more"),
+        ("kicad_draft", {"changes": [{"action": "set_copper_layers", "count": 4}, {"action": "stitch_vias", "net": "GND"}]},
+         "Drafting: make it 4 copper layers, join the copper of GND with vias"),
+        ("kicad_draft", {"changes": [{"action": "move_footprint", "references": ["U3", "C4"], "dy": 5}, {"action": "lock", "references": "all", "locked": False}]},
+         "Drafting: move U3, C4, unlock all"),
+        ("kicad_draft", {"changes": [{"action": "renumber"}, {"action": "add_text", "text": "Gain = 11"}, {"action": "set_title_block", "title": "a"}]},
+         "Drafting: renumber the parts, write “Gain = 11” and 1 more change"),
     ])
     def test_it_says_what_the_call_is_about(self, name, arguments, label):
         assert tool_texts.doing(name, arguments) == label
@@ -70,6 +76,7 @@ class TestLabels:
         ([("pcb_open", "3 nets", False), ("pcb_nearby", "x", False)], "Going through 2 results"),
         ([("kicad_draft", "1 change", False), ("kicad_place", "In the design", False)], "The change is in the design, looking at what is left to do"),
         ([("kicad_place", "You declined: on the left", True)], "Going on with your answer"),
+        ([("kicad_draft", "1 change, 2 new findings", False)], "Looking at the draft again: 1 change, 2 new findings"),
         ([("pcb_open", "There is no board", True)], "Looking at what did not work"),
         ([("load_skill", "Read", False)], "Following the instructions"),
     ])

@@ -16,7 +16,7 @@ tools: board_details
 8. When a sheet is used several times, lay out one copy and give the others the same layout with `repeat_layout`. Zones and drawings are not copied.
 9. Tracks do not follow a part that moves. Say so, and remove them in the same draft (`remove` with the nets in `tracks_of`), then draw them again.
 10. Tracks, widths and vias come from the net classes of the project. Only give a width when the current needs a wider one. `set_track_width` changes those that are there.
-11. A ground plane is an `add_zone` on GND. Without points it covers the whole board. Zones are filled again in every draft.
+11. A ground plane is an `add_zone` on GND. Without points it covers the whole board. `stitch_vias` joins those on several layers, where vias fit. Zones are filled again in every draft.
 12. Each draft runs DRC. Place it only without new errors.
 
 ## Routing
