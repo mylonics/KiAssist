@@ -36,7 +36,8 @@ logger = logging.getLogger(__name__)
 _RATE_LIMIT_SECONDS: Dict[str, float] = {
     "octopart": 2.0,
     "digikey": 5.0,
-    "jlcpcb": 2.0,
+    # A parts list has dozens of parts, and somebody waits for it.
+    "jlcpcb": 0.5,
     "ultralibrarian": 3.0,
 }
 
@@ -603,6 +604,17 @@ def _may_be(found: str, wanted: str) -> bool:
     """Say if the part *found* may be meant by *wanted*, as LM358DR by LM358."""
     a, b = (re.sub(r"[^a-z0-9]", "", text.lower()) for text in (found, wanted))
     return min(len(a), len(b)) >= 4 and (a.startswith(b) or b.startswith(a))
+
+
+def variant_of(found: str, wanted: str) -> bool:
+    """Say if *found* is *wanted* with an ending for its package or reel, as LM358DR is for LM358, or the other way round.
+
+    A digit that follows makes another part of it: EP6003Q is no EP600.
+    """
+    # Texas Instruments writes SN before the names that everybody has for logic.
+    short, long = sorted((re.sub(r"^sn(?=[57]4)", "", text.lower()) for text in (found, wanted)), key=len)
+    letters = re.sub(r"[^a-z0-9]", "", short)
+    return len(letters) >= 4 and re.match(r"[^a-z0-9]*".join(letters) + r"(?!\d)", long) is not None
 
 
 def jlcpcb_parts(keyword: str, limit: int = 10, *, basic: bool = False, specs: bool = False) -> List[Dict[str, Any]]:
