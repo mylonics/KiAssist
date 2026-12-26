@@ -46,8 +46,8 @@ EDITS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
     **RULE_EDITS,
 }
 
-#: Brings a board in line with its schematic.  It has to be the only change,
-#: because KiCad does it itself, as its own undo step.
+#: Brings a board in line with its schematic.  KiCad does it itself, so it comes
+#: before all other changes of a draft.
 SYNC = "update_from_schematic"
 _SYNC_EDIT = {SYNC: ((), ("delete_extra",))}
 
@@ -75,13 +75,13 @@ class BoardEditor:
             name: getattr(rules, name) if name in RULE_EDITS else getattr(self, f"_{name}") for name in EDITS
         }
 
-    def run(self, edits: Sequence[Dict[str, Any]]) -> List[str]:
-        """Make *edits* in order and return a sentence for each."""
+    def run(self, edits: Sequence[Dict[str, Any]], first: int = 1) -> List[str]:
+        """Make *edits* in order and return a sentence for each.  Errors count them from *first*."""
         from kipy.errors import KiCadError as KipyError
 
         done = []
         outlined = not any(edit.get("action") in _OUTLINES for edit in edits if isinstance(edit, dict)) or bool(self._board_now().outline)
-        for number, edit in enumerate(edits, start=1):
+        for number, edit in enumerate(edits, start=first):
             if is_cancelled():
                 raise Cancelled("Stopped by the user.")
             try:

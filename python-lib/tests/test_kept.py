@@ -212,7 +212,7 @@ def test_libraries_of_the_user_are_watched(tmp_path, monkeypatch):
     list_one("Own")
     monkeypatch.setattr("kiassist_utils.kicad_parser.library._kicad_config_dir", lambda: settings)
     before = library_state()
-    assert str(own) in str(before) and library_state() == before
+    assert any(str(own) == one[0] for one in before if one) and library_state() == before
     own.write_text("(kicad_symbol_lib (symbol))", encoding="utf-8")
     assert library_state() != before
     before = library_state()

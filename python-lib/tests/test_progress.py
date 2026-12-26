@@ -59,6 +59,24 @@ class TestLabels:
         assert [writing.add(piece) for piece in pieces] == [*["Drafting the change"] * 2, *["Drafting the change, 2 parts so far"] * 2]
 
 
+    def test_what_makes_the_model_look_again_is_said(self):
+        draft = {"changes": ["a"], "new_issues": [], "hard_to_read": ["Texts overlap"] * 4}
+        assert tool_texts.outcome("kicad_draft", json.dumps({"data": draft}), False) == "1 change, nothing new in the check, 4 things hard to read"
+
+    @pytest.mark.parametrize("steps, label", [
+        ([], ""),
+        ([("schematic_run_erc", "2 errors, 0 warnings", False)], "Going through the result: 2 errors, 0 warnings"),
+        ([("web_read", "Done", False)], "Going through the result"),
+        ([("pcb_open", "3 nets", False), ("pcb_nearby", "x", False)], "Going through 2 results"),
+        ([("kicad_draft", "1 change", False), ("kicad_place", "In the design", False)], "The change is in the design, looking at what is left to do"),
+        ([("kicad_place", "You declined: on the left", True)], "Going on with your answer"),
+        ([("pcb_open", "There is no board", True)], "Looking at what did not work"),
+        ([("load_skill", "Read", False)], "Following the instructions"),
+    ])
+    def test_the_time_after_a_step_has_a_label(self, steps, label):
+        assert tool_texts.considering([dict(zip(("name", "result", "is_error"), step)) for step in steps]) == label
+
+
 class TestStages:
     def test_nobody_listens(self):
         say("Running ERC")
@@ -131,3 +149,29 @@ class TestStages:
         _use(api, monkeypatch, Model())
         _wait_done(api, api.start_stream_message("draw")["stream_id"])
         assert seen == ["Drafting the change, 3 parts so far"] and api._run.activity is None
+
+
+class TestAfterAStep:
+    """Newer models say nothing for seconds after the answer of a tool."""
+
+    def test_it_is_said_until_the_first_word(self, api, monkeypatch):  # noqa: F811
+        seen = []
+
+        class Model(_Scripted):
+            async def chat_stream(self, *args, **kwargs):
+                if self.seen:
+                    seen.append(api._run.activity)
+                    yield AIChunk(thinking="Hm.")
+                    seen.append(api._run.activity)
+                    yield AIChunk(text="All")
+                    seen.append(api._run.activity)
+                async for chunk in super().chat_stream(*args, **kwargs):
+                    yield chunk
+
+        async def execute(name, arguments):
+            return json.dumps({"status": "ok", "data": [1, 2]}), False
+
+        monkeypatch.setattr(api, "_execute_mcp_tool", execute)
+        _use(api, monkeypatch, Model([_call("pcb_list_nets", path="/a")]))
+        assert _wait_done(api, api.start_stream_message("go")["stream_id"])["error"] is None
+        assert seen == ["Going through the result: 2 nets"] * 2 + [None]

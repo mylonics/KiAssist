@@ -168,8 +168,8 @@ _PLACE = {
 }
 _ASKED_AT_ONCE = """
 
-A draft that leaves nothing to look at (no new issues, no warnings, nothing hard to read, only nets you named) goes to
-the user at once, who sees it and decides.  Then ``kicad_place`` in the result says what came of it: do not call that
+A draft that leaves nothing to look at (no new issues, no warnings, no more hard to read than a few texts, only nets
+you named) goes to the user at once, who sees it and decides.  Then ``kicad_place`` in the result says what came of it: do not call that
 tool for this draft."""
 
 

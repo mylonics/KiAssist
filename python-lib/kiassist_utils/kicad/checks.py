@@ -15,6 +15,8 @@ from .session import KiCadError
 _TIMEOUT_S = 180.0
 #: The finding of a DRC that two items of a net are not joined, from kiapi's DrcErrorType.
 UNCONNECTED = 1
+#: The finding that the outline of the board is missing or open.  It is about the board, not about a place on it.
+_BAD_OUTLINE = 33
 
 
 @dataclass(frozen=True)
@@ -120,6 +122,14 @@ def run_checks(document: Any, snapshot: Snapshot) -> List[Issue]:
             return names[item]
         return item if item in names else place
 
+    def about(marker: Any) -> FrozenSet[str]:
+        """Return what tells a finding from others of its kind."""
+        ids = [item.value for item in marker.items]
+        if marker.error_type == _BAD_OUTLINE and names.keys().isdisjoint(ids):
+            # Without any outline KiCad reports it in the middle of all parts, which moves with them.
+            return frozenset()
+        return frozenset(stays(i, f"{marker.position.x_nm},{marker.position.y_nm}") for i in ids)
+
     severities = {RuleSeverity.RS_ERROR: "error", RuleSeverity.RS_WARNING: "warning"}
     names = item_names(snapshot)
     issues = []
@@ -137,9 +147,7 @@ def run_checks(document: Any, snapshot: Snapshot) -> List[Issue]:
             severity=severities[marker.severity], message=marker.description,
             items=tuple(dict.fromkeys(names[i] for i in ids if i in names)), ids=ids,
             x=mm(marker.position.x_nm), y=mm(marker.position.y_nm), sheet=sheet,
-            key=(marker.error_type, frozenset(
-                stays(i, f"{marker.position.x_nm},{marker.position.y_nm}") for i in ids
-            )),
+            key=(marker.error_type, about(marker)),
         ))
     issues.sort(key=lambda issue: (issue.severity != "error", issue.sheet, issue.message))
     return issues
