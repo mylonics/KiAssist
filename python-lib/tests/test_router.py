@@ -121,7 +121,7 @@ class TestRouting:
         draft = drafts.make(str(file), [{"action": "route"}])
 
         assert draft.sentences == ["Route the board with 7 track pieces, 2 vias: 2 of 3 open connections made"]
-        assert draft.notes[:-1] == [
+        assert draft.notes == [
             "1 connection is still open: B. Some were routed, but broke the rules of the board or led nowhere, and were taken out again."
         ]
         # A missing connection that was missing before is not a new error.
@@ -151,7 +151,7 @@ class TestRouting:
         file = _board(tmp_path / "small")
         draft = drafts.make(str(file), [{"action": "route", "nets": ["A"]}])
         assert draft.sentences == ["Route A with 1 track piece, 0 vias: 1 of 1 open connections made"]
-        assert not any("open" in note for note in draft.notes[:-1])
+        assert not any("open" in note for note in draft.notes)
         arguments = _seen(stand_in)["arguments"]
         assert arguments[arguments.index("--nets"):] == ["--nets", "A"]
         with pytest.raises(EditError, match="nothing to route: C is connected already"):

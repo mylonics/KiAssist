@@ -494,6 +494,11 @@ class TestPCBNets:
 
 class TestPCBFootprints:
     def test_list_footprints(self):
+        everything = _call("pcb_list_footprints", path=str(FIXTURE_PCB))["data"]
+        name = everything[0]["reference"]
+        found = _call("pcb_list_footprints", path=str(FIXTURE_PCB), query=f"{name} {everything[0]['layer']}")["data"]
+        assert found[0]["reference"] == name
+        assert _call("pcb_list_footprints", path=str(FIXTURE_PCB), query="ZZZNOMATCH")["data"] == []
         result = _call("pcb_list_footprints", path=str(FIXTURE_PCB))
         assert result["status"] == "ok"
         fps = result["data"]
@@ -556,7 +561,8 @@ class TestPCBVias:
         # The fixture has no vias, but the call should still succeed
         result = _call("pcb_list_vias", path=str(FIXTURE_PCB))
         assert result["status"] == "ok"
-        assert isinstance(result["data"], list)
+        assert result["data"] == {"count": 0, "sizes": [], "nets": {}, "vias": []}
+        assert "no net 'NONE' on the board" in _call("pcb_list_vias", path=str(FIXTURE_PCB), net="NONE")["message"]
 
     def test_list_not_found(self):
         result = _call("pcb_list_vias", path="/no/such/file.kicad_pcb")

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from statistics import median
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from .enclosure import (
     HEAD_CLEARANCE_MM, SCREW_HEADS, Outline, circle_points, cuts_of, described, draw_edge, entries, number,
@@ -31,6 +31,8 @@ _LINE_MM = 0.05
 _ZONE_CLEARANCE_MM = 0.5
 _ZONE_MIN_WIDTH_MM = 0.25
 _THERMAL_MM = 0.5
+#: An area that covers this much of another one is in the same place.
+_NEARLY_ALL = 0.8
 
 
 def _nm(value: Any, name: str) -> int:
@@ -450,8 +452,11 @@ def add_zone(
     thinnest = _nm(_ZONE_MIN_WIDTH_MM if min_width is None else min_width, "min_width")
     if gap < 0 or thinnest <= 0:
         raise EditError("clearance must be 0 or more, and min_width more than 0.")
+    covered: List[Any] = []
+    has_one: List[int] = []
     if priority is None:
-        priority = _free_priority(board, box, layers)
+        layers, has_one = _without_an_area(board, box, layers, net)
+        priority, covered = _free_priority(board, box, layers)
     elif not isinstance(priority, int) or priority < 0:
         raise EditError("priority must be a whole number from 0.")
 
@@ -469,28 +474,80 @@ def add_zone(
     zone.connection.zone_connection = ZoneConnectionStyle.ZCS_FULL if solid else ZoneConnectionStyle.ZCS_THERMAL
     zone.connection.thermal_spokes.gap = zone.connection.thermal_spokes.width = round(_THERMAL_MM * MM)
     board.create_items(zone)
+    if covered:
+        board.update_items(covered)
 
     where = "over the whole board"
     if points:
         where = f"with {len(corners)} corners in {_size(box)} at {mm(box.left):g}, {mm(box.top):g}"
     names = ", ".join(board.get_layer_name(layer) for layer in zone.layers)
     rank = f", with priority {priority}" if priority else ""
+    if covered:
+        inside = list(dict.fromkeys(_zone_name(one) for one in covered))
+        rank += f", below {'the zone' if len(inside) == 1 else 'the zones'} {', '.join(inside)}, which {'gets' if len(covered) == 1 else 'get'} a higher priority"
+    if has_one:
+        rank += f"; on {', '.join(board.get_layer_name(layer) for layer in has_one)} it has one already"
     return f"Add a copper zone for {net.name} on {names} {where}{rank}"
 
 
-def _free_priority(board: Any, box: Box, layers: Sequence[int]) -> int:
-    """Return a priority that puts a new zone above those it lies in."""
-    under: List[int] = []
+def _zone_name(zone: Any) -> str:
+    return zone.name or (zone.net.name if zone.net else "") or "without a net"
+
+
+def _areas(board: Any, layers: Sequence[int]) -> Iterator[Tuple[Any, Box]]:
+    """Return the copper areas on *layers* and what is around them."""
+    from kipy.proto.board.board_types_pb2 import ZoneType
+
     for zone in board.get_zones():
-        if zone.is_rule_area() or not set(zone.layers) & set(layers):
-            continue
-        other = item_box(zone)
-        if other is None or not other.overlaps(box):
-            continue
-        if box.contains(other):
+        if zone.type == ZoneType.ZT_COPPER and set(zone.layers) & set(layers) and (box := item_box(zone)):
+            yield zone, box
+
+
+def _is_most_of(box: Box, other: Box) -> bool:
+    """True when *other* covers nearly all of *box*."""
+    if not other.overlaps(box):
+        return False
+    both = other.common(box)
+    return (both.right - both.left) * (both.bottom - both.top) >= _NEARLY_ALL * (box.right - box.left) * (box.bottom - box.top)
+
+
+def _without_an_area(board: Any, box: Box, layers: Sequence[int], net: Any) -> Tuple[List[int], List[int]]:
+    """Split *layers* into those where *net* still needs an area as large as *box*, and those where it has one."""
+    there = {
+        layer: zone for zone, other in _areas(board, layers) for layer in zone.layers
+        if zone.net and zone.net.name == net.name and _is_most_of(box, other)
+    }
+    left = [layer for layer in layers if layer not in there]
+    if not left:
+        zone = next(iter(there.values()))
+        raise EditError(
+            f"{net.name} has a copper area there already, on {', '.join(board.get_layer_name(layer) for layer in layers)} "
+            f"(id {zone.id.value}). Remove it first to draw another one."
+        )
+    return left, [layer for layer in layers if layer in there]
+
+
+def _free_priority(board: Any, box: Box, layers: Sequence[int]) -> Tuple[int, List[Any]]:
+    """Return a priority that puts a new zone above those it lies in and below those it covers.
+
+    With it come the zones that need a higher priority for that.  They keep their order.
+    """
+    under, inside, areas = [], [], list(_areas(board, layers))
+    for zone, other in areas:
+        if box.contains(other) and _is_most_of(box, other):
             raise EditError(
-                f"This zone covers the zone {zone.name or zone.net.name} (id {zone.id.value}), which would get no "
-                "copper. Remove that one and add it again after this one, or give priority."
+                f"The zone {_zone_name(zone)} (id {zone.id.value}) is in the same place, and only one of the two can have the copper. "
+                "Give points or another layer, or priority: the higher one gets it."
             )
-        under.append(zone.priority)
-    return max(under, default=-1) + 1
+        if box.contains(other):
+            inside.append(zone.priority)
+        elif other.overlaps(box):
+            under.append(zone.priority)
+    priority = max(under, default=-1) + 1
+    if not inside or min(inside) > priority:
+        return priority, []
+    more = priority + 1 - min(inside)
+    raised = [zone for zone, other in areas if zone.priority >= min(inside) and (box.contains(other) or not other.overlaps(box))]
+    for zone in raised:
+        zone.priority += more
+    return priority, raised

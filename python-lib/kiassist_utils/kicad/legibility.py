@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Collection, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 from .changeset import Snapshot, sheet_key
-from .checks import Issue, new_and_fixed
+from .checks import Issue, cancel_out, new_and_fixed
 from .geometry import (
     GRID, Box, Point, field_box, label_box, mm, overlap_depth, page_frame, shown_fields, symbol_outline, symbol_pins,
     text_box,
@@ -85,7 +85,8 @@ def new_problems(schematic: Any, before: Snapshot, after: Snapshot, changed_ids:
             frame, name = page_frame(schematic.for_sheet(sheet)), sheet.path.path_human_readable or "/"
             was.append(_read(frame, items[key][0], name))
             now.append(_read(frame, items[key][1], name))
-    return new_and_fixed(_look_at_all(was), _look_at_all(now, changed_ids))[0]
+    # A label that is drawn again, and lies on the same one as before, is nothing new.
+    return cancel_out(*new_and_fixed(_look_at_all(was), _look_at_all(now, changed_ids)))[0]
 
 
 def _look_at_all(sheets: Iterable[_Sheet], changed_ids: Optional[Collection[str]] = None) -> List[Issue]:

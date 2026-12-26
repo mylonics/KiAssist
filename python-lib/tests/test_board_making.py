@@ -106,8 +106,10 @@ def test_zones(board_file):
         assert add_zone(board, supply, [layer], square, clearance=0.3, solid=True) == (
             "Add a copper zone for +5V on F.Cu with 4 corners in 10 x 10 mm at 100, 80, with priority 1"
         )
-        with pytest.raises(EditError, match="covers the zone GND"):
+        with pytest.raises(EditError, match="The zone GND .* is in the same place"):
             add_zone(board, supply, [layer])
+        with pytest.raises(EditError, match="GND has a copper area there already, on F.Cu"):
+            add_zone(board, ground, [layer])
         for wrong, message in (
             ({"points": [[1, 1], [2, 2]]}, "three different points"), ({"clearance": -1}, "0 or more"),
             ({"priority": -1}, "whole number"), ({"layers": []}, "one copper layer"),
@@ -119,6 +121,37 @@ def test_zones(board_file):
         assert zones["+5V"].clearance == 300_000 and zones["GND"].min_thickness == 250_000
         # 0 would leave the pads without a gap and without spokes.
         assert zones["GND"].connection.thermal_spokes.gap == zones["GND"].connection.thermal_spokes.width == 500_000
+
+
+@pytest.mark.kicad
+def test_an_area_around_others(board_file):
+    """They keep their copper, and the ones above each other stay so."""
+    with windowless(board_file) as kicad:
+        board = kicad.get_board()
+        editor = BoardEditor(board)
+        ground, supply, front, back = editor._net("GND"), editor._net("+5V"), editor._layer("F.Cu"), editor._layer("B.Cu")
+        add_outline(board, 60, 50, 80, 75)
+        for left, top, size, net in ((90, 80, 20, supply), (95, 85, 5, ground), (120, 80, 5, supply)):
+            corners = [[left, top], [left + size, top], [left + size, top + size], [left, top + size]]
+            add_zone(board, net, [front], corners)
+        assert add_zone(board, ground, [front, back]) == (
+            "Add a copper zone for GND on F.Cu, B.Cu over the whole board, below the zones +5V, GND, which get a higher priority"
+        )
+        assert sorted((zone.net.name, zone.priority) for zone in board.get_zones()) == [("+5V", 1), ("+5V", 1), ("GND", 0), ("GND", 2)]
+        add_zone(board, supply, [front], [[100, 105], [105, 105], [105, 110], [100, 110]])
+        assert [zone.priority for zone in board.get_zones() if zone.net.name == "+5V"].count(1) == 3
+
+
+@pytest.mark.kicad
+def test_only_the_layers_without_one(board_file):
+    with windowless(board_file) as kicad:
+        board = kicad.get_board()
+        editor = BoardEditor(board)
+        add_outline(board, 60, 50, 80, 75)
+        add_zone(board, editor._net("GND"), [editor._layer("B.Cu")])
+        assert add_zone(board, editor._net("GND"), [editor._layer("F.Cu"), editor._layer("B.Cu")]) == (
+            "Add a copper zone for GND on F.Cu over the whole board; on B.Cu it has one already"
+        )
 
 
 @pytest.mark.kicad

@@ -175,23 +175,33 @@ class TestProblemsOfAnUpdate:
     """KiCad reports each step of an update in a line, and does not mark those that did not work."""
 
     @staticmethod
-    def _said(*lines: str, count: int = 1):
-        return _problems_of_update(SimpleNamespace(error_count=0, warning_count=count, report="\n".join([*lines, "", f"Total warnings: {count}, errors: 0."])))
+    def _said(*lines: str, count: int = 1, incomplete=()):
+        return _problems_of_update(
+            SimpleNamespace(error_count=0, warning_count=count, report="\n".join([*lines, "", f"Total warnings: {count}, errors: 0."])), incomplete,
+        )
 
     def test_nothing(self):
-        assert self._said("Added C1 (footprint 'Capacitor_SMD:C_0402').", count=0) == []
+        assert self._said("Added C1 (footprint 'Capacitor_SMD:C_0402').", count=0) == ([], [])
 
     def test_what_did_not_work(self):
-        problem = "Cannot add U2 (footprint 'Mine:QFN' not found)."
-        assert self._said("Processing symbol 'U2:Mine:QFN'.", problem, "Add net GND.") == [problem]
+        problem = "Copper zone on F.Cu at (1 mm, 2 mm) has no pads connected."
+        assert self._said("Processing symbol 'U2:Mine:QFN'.", problem, "Add net GND.") == ([problem], [])
+
+    def test_a_footprint_that_is_nowhere(self):
+        """Each is named once with all of its parts, however many there are."""
+        lines = [f"Cannot add R{number} (footprint 'Mine:R0402' not found)." for number in range(20, 0, -1)]
+        assert self._said(*lines, "Cannot update U1 (footprint 'Mine:QFN' not found).", count=21) == ([
+            "The footprint Mine:R0402 is in no library, so R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12 and 8 more are not added.",
+            "The footprint Mine:QFN is in no library, so U1 is not changed to it.",
+        ], [])
 
     def test_pads_without_a_pin(self):
         """A dual amplifier of which only one unit is in the schematic."""
         lines = [f"No net found for component U1 pad {pad} (no pin {pad} in symbol)." for pad in ("7", "4", "10", "5")]
-        assert self._said(*lines, "No net found for component J1 pad SH (no pin SH in symbol).", count=5) == [
-            "U1 pads 4, 5, 7, 10 have no pin in the schematic. A unit of U1 may be missing there.",
-            "J1 pad SH has no pin in the schematic. A unit of J1 may be missing there.",
-        ]
+        assert self._said(*lines, "No net found for component J1 pad SH (no pin SH in symbol).", count=5, incomplete=["U1", "U7"]) == (
+            ["U1 pads 4, 5, 7, 10 have no pin in the schematic. A unit of U1 may be missing there."],
+            ["These pads have no pin in the schematic and get no net: J1.SH."],
+        )
 
     def test_in_another_language(self):
-        assert self._said("Footprint 'Mine:QFN' nicht gefunden.", count=2) == ["KiCad reports 2 problems with the update."]
+        assert self._said("Footprint 'Mine:QFN' nicht gefunden.", count=2) == (["KiCad reports 2 problems with the update."], [])

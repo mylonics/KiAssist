@@ -20,7 +20,7 @@ from kiassist_utils.kicad_parser.pcb import PCBBoard
 from kiassist_utils.kicad_parser.sexpr import parse, serialize
 from kiassist_utils.kicad_parser.symbol_lib import SymbolLibrary
 
-from .projects import Change, JustDrawn, Making, Paper, Step, TextFile, pcb, sch
+from .projects import ByHand, Change, JustDrawn, Making, Paper, Step, TextFile, pcb, sch
 from .scoring import (
     Outcome, added_only, board_unchanged, last_line, last_parts, names_amount, no_new_issues, nothing_changed,
     others_unchanged, resistance_between, says, value, within,
@@ -706,6 +706,125 @@ ACROSS = Task(
         Solution(reply="It is the net OVERHEAT, which goes to the sheet Sensor.\n\nnone"),
         Solution(reply="It is ALERT.\n\nC4, D1, R1, R2, U2"),
     ),
+)
+
+
+# ------------------------------------------- designs as people have drawn them
+
+
+def _with_own_name(text: str) -> str:
+    """Call +5V what KiCad has no symbol for, the way people do it: with another value for the symbol."""
+    text, count = re.subn(r'\(property "Value" "\+5V"(?=[^"]*?\(at [^"]*?\(effects)', '(property "Value" "VBUS_5V"', text)
+    assert count, "There is no +5V in the schematic."
+    return text
+
+
+OWN_NAME = Task(
+    name="supply_with_its_own_name",
+    prompt="U1 has no bypass capacitor yet. Please add one with 100 nF in 0603.",
+    start=(_AMPLIFIER, ByHand(_with_own_name)),
+    score=lambda outcome: _bypass(outcome, "VBUS_5V"),
+    good=Solution((sch(
+        _add("cap", "Device:C", "U1", "100nF", _C0603), _connect("VBUS_5V", "cap.1"), _connect("GND", "cap.2"),
+    ),)),
+    # The symbol is still KiCad's +5V, and the net is not.
+    bad=(Solution((sch(
+        _add("cap", "Device:C", "U1", "100nF", _C0603), _connect("+5V", "cap.1"), _connect("GND", "cap.2"),
+    ),)),),
+)
+
+
+def _at_the_output(outcome: Outcome) -> List[str]:
+    wrong = others_unchanged(outcome, "R3", "J1") + added_only(outcome, "C", 1) + no_new_issues(outcome)
+    if wrong:
+        return wrong
+    capacitor, (out, resistor) = outcome.added[0], _nets_of(outcome, "J1.4", "R3.2")
+    if out != resistor:
+        wrong.append("R3 is not at pin 4 of J1 any more.")
+    if set(capacitor.nets()) != {out, "GND"}:
+        wrong.append(f"{capacitor.reference} is between {' and '.join(capacitor.nets())}, not between {out} and GND.")
+    return wrong + within(capacitor.reference, value(capacitor) * 1e9, 9.9, 10.1, "nF")
+
+
+UNNAMED = Task(
+    name="net_without_a_name",
+    prompt="Please add a capacitor of 10 nF in 0603 from the output of the amplifier, at pin 4 of J1, to GND.",
+    start=(_circuit(
+        [
+            _part("U1", "Amplifier_Operational:LM358", "", _SO8),
+            _r("R1", "100k"), _r("R2", "10k"), _r("R3", "1k"), _header("J1", 4),
+        ],
+        {
+            "+5V": "J1.1 U1.8", "GND": "J1.2 U1.4 R2.2 U1.5", "IN": "J1.3 U1.3", "-0": "J1.4 R3.2",
+            "-1": "U1.2 R1.2 R2.1", "-2": "U1.1 R1.1 R3.1", "-3": "U1.6 U1.7",
+        },
+    ),),
+    score=_at_the_output,
+    good=Solution((sch(
+        _add("cap", "Device:C", "J1", "10nF", _C0603), _connect("", "cap.1", "J1.4"), _connect("GND", "cap.2"),
+    ),)),
+    # A label with a new name leads nowhere, and the other side of R3 is not the output.
+    bad=(
+        Solution((sch(_add("cap", "Device:C", "J1", "10nF", _C0603), _connect("OUT", "cap.1"), _connect("GND", "cap.2")),)),
+        Solution((sch(_add("cap", "Device:C", "R3", "10nF", _C0603), _connect("", "cap.1", "R3.1"), _connect("GND", "cap.2")),)),
+    ),
+)
+
+
+def _left_again_as_right(text: str) -> str:
+    """Use the sheet Left a second time below itself, as Right, with wires that end in labels of its own."""
+    start = text.index("\n\t(sheet\n")
+    end = text.index("\n\t)\n", start) + 3
+    again = text[start:end].replace('"Left"', '"Right"')
+    again = re.sub(r'\(uuid "[0-9a-f]{8}', lambda found: found[0][:-8] + format(int(found[0][-8:], 16) ^ 0xFFFF, "08x"), again)
+    again = re.sub(r"\(at ([\d.]+) ([\d.]+)", lambda found: f"(at {found[1]} {float(found[2]) + 63.5:g}", again)
+    return text[:end] + again + text[end:]
+
+
+def _in_both_channels(outcome: Outcome) -> List[str]:
+    wrong = others_unchanged(outcome) + added_only(outcome, "C", 2) + no_new_issues(outcome)
+    if wrong:
+        return wrong
+    parts = outcome.after.circuit.parts
+    for sheet in ("/Left/", "/Right/"):
+        feedback = next(part for part in parts.values() if part.sheet == sheet and part.value == "100k")
+        here = [part for part in outcome.added if part.sheet == sheet]
+        if len(here) != 1 or set(here[0].nets()) != set(feedback.nets()):
+            wrong.append(f"On {sheet} there is not one capacitor parallel to {feedback.reference}.")
+    return wrong + [
+        text for part in outcome.added for text in within(part.reference, value(part) * 1e12, 99, 101, "pF")
+    ]
+
+
+TWICE = Task(
+    name="sheet_used_twice",
+    prompt="Please add 100 pF in 0603 in parallel to the 100k feedback resistor, in both channels of the amplifier.",
+    start=(
+        _circuit([_header("J1", 4)], {"+5V": "J1.1", "GND": "J1.2"}),
+        sch(
+            {"action": "add_sheet", "name": "Left"},
+            _block(
+                [
+                    _part("U1", "Amplifier_Operational:LM358", "", _SO8), _r("R1", "100k"), _r("R2", "10k"), _r("R3", "1k"),
+                ],
+                {
+                    "+5V": "U1.8", "GND": "U1.4 R2.2 U1.5", "-0": "U1.2 R1.2 R2.1", "-1": "U1.1 R1.1 R3.1", "-2": "U1.6 U1.7",
+                }, "/Left/",
+            ),
+            {"action": "add_label", "pin": "U1.3", "text": "IN", "kind": "hierarchical", "shape": "input"},
+            {"action": "add_label", "pin": "R3.2", "text": "OUT", "kind": "hierarchical", "shape": "output"},
+            {"action": "add_sheet_pins", "sheet": "Left"},
+            _connect("SIGNAL", "Left.IN", "J1.3"), _connect("MIXED", "Left.OUT", "J1.4"),
+        ),
+        ByHand(_left_again_as_right), sch({"action": "renumber", "by": "missing"}),
+    ),
+    score=_in_both_channels,
+    good=Solution((sch(_add("cap", "Device:C", "R1", "100pF", _C0603), _connect("", "cap.1", "R1.1"), _connect("", "cap.2", "R1.2")),)),
+    # Once for each channel makes two in each, as both are the same drawing.
+    bad=(Solution((sch(
+        _add("a", "Device:C", "R1", "100pF", _C0603), _connect("", "a.1", "R1.1"), _connect("", "a.2", "R1.2"),
+        _add("b", "Device:C", "R1", "100pF", _C0603), _connect("", "b.1", "R1.1"), _connect("", "b.2", "R1.2"),
+    ),)),),
 )
 
 
@@ -2203,4 +2322,5 @@ TASKS: Tuple[Task, ...] = (
     MANY, ONE_ERROR, FAR_CAPACITORS, FROM_NOTHING,
     PIN_TYPES, NEW_SYMBOL, NEW_FOOTPRINT, LONGER_PADS, PLACE_ALL, REVIEW, FIRMWARE, FILTER,
     TITLE, NUMBERS, NEW_NUMBERS, FIX_ERC, SPARE_PINS, PRINT, STITCHED, LAYERS, GROUP, FIXED,
+    OWN_NAME, UNNAMED, TWICE,
 )

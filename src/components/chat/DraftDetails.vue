@@ -26,6 +26,7 @@ defineProps<{ draft: DraftSummary }>();
     </ul>
   </details>
   <p v-else class="quiet">{{ checkResult(draft) }}</p>
+  <p v-if="draft.usual_issues?.length" class="quiet">More of what {{ draft.check }} finds all over this design: {{ draft.usual_issues.join(', ') }}</p>
   <details v-if="draft.design_issues?.length" class="more" open>
     <summary>What KiAssist's rules find</summary>
     <ul><li v-for="issue in draft.design_issues" :key="issue.message"><b>{{ issue.severity }}</b> {{ issue.message }} {{ issue.fix }}</li></ul>

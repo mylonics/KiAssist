@@ -134,8 +134,15 @@ class JustDrawn:
     references: Tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class ByHand:
+    """A change to the file of the first sheet, for what KiAssist has no action for but people do in KiCad."""
+
+    edit: Callable[[str], str]
+
+
 #: What makes a project: drafts, files beside them, and what only somebody in KiCad would do.
-Making = Union[Step, Paper, TextFile, JustDrawn]
+Making = Union[Step, Paper, TextFile, JustDrawn, ByHand]
 
 
 def _write_paper(file: Path, pages: Sequence[Sequence[str]]) -> None:
@@ -182,6 +189,10 @@ def carry_out(project: Path, steps: Sequence[Making]) -> None:
             for reference in step.references:
                 text = text.replace(f'"{reference}"', f'"{reference.rstrip("0123456789")}?"')
             schematic.write_text(text, encoding="utf-8")
+            continue
+        if isinstance(step, ByHand):
+            schematic = project.with_suffix(".kicad_sch")
+            schematic.write_text(step.edit(schematic.read_text(encoding="utf-8")), encoding="utf-8")
             continue
         changes = [change for entry in step.changes for change in (entry(project) if callable(entry) else [entry])]
         drafts.place(drafts.make(str(project.with_suffix(step.suffix)), changes).id)

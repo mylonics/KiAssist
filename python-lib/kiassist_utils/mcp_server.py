@@ -43,7 +43,7 @@ from .exceptions import PathValidationError
 from .kicad import editor as kicad_editor
 from .kicad.bench import plan_of
 from .kicad.board_rules import rules_of
-from .kicad.board_space import free_space, nearby, tracks_of
+from .kicad.board_space import free_space, nearby, tracks_of, vias_of
 from .kicad.boards import read_board
 from .kicad.bom import read_bom, save_bom
 from .kicad.calculator import calculate as run_calculation
@@ -271,6 +271,10 @@ def _read_design(path: str) -> Tuple[Design, Circuit, Dict[str, str]]:
     return design, circuit, {"note": note} if note else {}
 
 
+#: With more parts than this a search leaves out their fields.  On a large design one letter finds nearly every part.
+_WHOLE_PARTS = 25
+
+
 def _part_row(part: Part, whole: bool = False) -> Dict[str, Any]:
     row: Dict[str, Any] = {
         "reference": part.reference, "value": part.value, "footprint": part.footprint, "sheet": part.sheet,
@@ -330,8 +334,8 @@ def schematic_search(path: str, query: str = "", sheet: str = "") -> Dict[str, A
         sheet: Only parts on this sheet, for example ``/Power/``.
 
     Returns:
-        A list of parts with ``reference``, ``value``, ``footprint`` and ``sheet``; with a query also ``lib_id``,
-        ``description``, ``datasheet`` and ``fields``.
+        A list of parts with ``reference``, ``value``, ``footprint`` and ``sheet``; when a query finds only a few also
+        ``lib_id``, ``description``, ``datasheet`` and ``fields``.
     """
     try:
         _, circuit, note = _read_design(path)
@@ -349,7 +353,11 @@ def schematic_search(path: str, query: str = "", sheet: str = "") -> Dict[str, A
             found.append(part)
     # A part that is named exactly comes first: R1 before R10.
     found.sort(key=lambda part: part.reference.lower() not in words)
-    return {**_ok([_part_row(part, whole=bool(words)) for part in found]), **note}
+    few = len(found) <= _WHOLE_PARTS
+    if words and not few:
+        short = f"{len(found)} parts match, so their fields are left out. More words, or a sheet, find fewer."
+        note = {"note": " ".join(filter(None, (note.get("note"), short)))}
+    return {**_ok([_part_row(part, whole=bool(words) and few) for part in found]), **note}
 
 
 @_tool
@@ -798,7 +806,7 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
     ``kicad_place`` is called with the ``draft_id`` that is returned.  Put
     everything that belongs together into one draft: it becomes one undo step.
     The result says which pins changed their net, which ERC or DRC issues are
-    new, in ``design_issues`` what KiAssist's own rules find that was not there before (an LED
+    new (``usual_issues`` counts warnings of a kind that this design is full of anyway), in ``design_issues`` what KiAssist's own rules find that was not there before (an LED
     without a resistor, a bus without pull-ups), in ``hard_to_read`` which texts and parts lie on
     top of each other, and in ``warnings`` what the user should know.
     If something is not as intended, make a corrected draft.
@@ -816,7 +824,7 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
       with its capacitors, and connects them.  Use it instead of add_symbol for more than one part.
       ``parts``: objects with name, lib_id, [value, footprint, fields, unit, reference, dnp].
       ``connections``: objects with pins (``"name.PIN"``, or ``"U1.5"`` for a part that is there), [net].  With net
-      they get its power symbol or label; without, the pins are only wired together.
+      they get its power symbol or label; without, the pins are only wired together, on the net of a part that is there.
       Places, rotations and wires are chosen for you.  x and y are the upper left corner; without room there it goes
       to the closest free place.
     * add_ready: block, [parameters, ports, near or x and y, sheet].  A usual circuit from ``block_list``, such as a
@@ -833,6 +841,7 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
     * move_to_sheet: references, sheet.  Moves parts to another sheet with their connections; labels and sheet pins are made.
     * connect: pins, [net].  With net, each pin gets that net's power symbol or label. Without, the pins are wired
       together, or named where no simple wire fits.  It adds to what is there: a pin that is on a net joins the two.
+      net can be any name that the tools give, also one of KiCad's own such as ``Net-(U1-FB)``.
     * disconnect: pins.  Takes them off their nets, and only them.  To move a pin to another net, use connect after it;
       one that stays free needs add_no_connect, or ERC reports it.
     * rename_net: net, to.  Changes all of its labels or power symbols.
@@ -853,7 +862,8 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
 
     Board actions:
 
-    * update_from_schematic: [delete_extra].  Brings in new parts and nets; parts that are there keep their places.
+    * update_from_schematic: [delete_extra, keep_footprints].  Brings in new parts and nets; parts that are there keep
+      their places, but get the footprints that the schematic names, unless keep_footprints is true.
       Has to be the first change of a draft; the others can place the new parts by their references.
     * move_footprint: reference, near or x and y, [rotation, side (front, back)].  ``near`` is a pad (``"U3.7"``), a part
       or a point ``"x,y"``: it goes to the closest free place, turned so that its pad on the net of that pad is closest.
@@ -884,7 +894,8 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
       and diameter or width and height.  ``screws``: x, y, screw, [head].  ``keepouts``: x, y, diameter or width and
       height, [side (front, back, both), what].
     * add_mounting_holes: [screw (M2 to M5) or diameter, positions, inset].  One in each corner without positions.
-    * add_zone: net, [layers, points, clearance, min_width, solid, priority].  The whole board without points.
+    * add_zone: net, [layers, points, clearance, min_width, solid, priority].  The whole board without points, below the
+      areas inside of it.  Layers where the net has such an area already are left out.
     * add_keepout: points, or x, y, width and height; [layers, no (tracks, vias, copper, pads, footprints), name]
     * repeat_layout: source (a sheet, e.g. ``"/Ch1/"``), [targets, dx, dy].  Other copies of that sheet get its layout.
     * route: [nets].  Draws the tracks that are missing with a separate router, everything without nets.  Tracks that
@@ -1295,16 +1306,26 @@ def pcb_list_nets(path: str) -> Dict[str, Any]:
 
 
 @_tool
-def pcb_list_footprints(path: str) -> Dict[str, Any]:
-    """List every part on a board with its value, footprint, side, position, and its size before it is turned.
+def pcb_list_footprints(path: str, query: str = "") -> Dict[str, Any]:
+    """List the parts on a board with their value, footprint, side, position, and size before they are turned.
 
     For what is close to a part or a pin use ``pcb_nearby``.
 
     Args:
-        path: Path to a ``.kicad_pcb`` file.
+        path:  Path to a ``.kicad_pcb`` file.
+        query: Words that a part must have in its reference, value, footprint or layer, for example ``100nF 0402`` or
+               ``B.Cu``.  Without it, every part is listed.
     """
     board = _load_board(path)
-    return board if isinstance(board, dict) else _ok([_sized_footprint(fp) for fp in board.footprints])
+    if isinstance(board, dict):
+        return board
+    words = query.lower().split()
+    found = [
+        fp for fp in board.footprints
+        if all(word in f"{fp.reference} {fp.value} {fp.name} {fp.layer}".lower() for word in words)
+    ]
+    found.sort(key=lambda fp: fp.reference.lower() not in words)
+    return _ok([_sized_footprint(fp) for fp in found])
 
 
 @_tool
@@ -1442,25 +1463,23 @@ def pcb_list_tracks(path: str, net: str = "") -> Dict[str, Any]:
 
 @_tool
 def pcb_list_vias(path: str, net: str = "") -> Dict[str, Any]:
-    """List the vias of a board, or those of one net.
+    """Count the vias of a board by size and net, and list those of a net.
 
     Args:
         path: Path to a ``.kicad_pcb`` file.
-        net:  Name of a net.
+        net:  Name of a net, or a pattern such as ``"/USB_*"``.
 
     Returns:
-        List of dicts with ``position``, ``drill``, ``size``, ``layer_from``, ``layer_to``, ``net`` and ``id``.
+        ``count``, ``sizes`` (``size``, ``drill`` in mm, ``layers``, ``count``) and ``nets`` with the number for each.
+        With net, or when there are few, also ``vias`` with ``x``, ``y``, ``net``, ``size``, ``drill`` and ``id``.
     """
     board = _load_board(path)
     if isinstance(board, dict):
         return board
-    return _ok([
-        {
-            "position": {"x": via.position.x, "y": via.position.y}, "drill": via.drill, "size": via.size,
-            "layer_from": via.layer_from, "layer_to": via.layer_to, "net": via.net, "id": via.uuid,
-        }
-        for via in board.vias if not net or via.net == net
-    ])
+    try:
+        return _ok(vias_of(board, net))
+    except KiCadError as exc:
+        return _err(str(exc))
 
 
 # ===========================================================================

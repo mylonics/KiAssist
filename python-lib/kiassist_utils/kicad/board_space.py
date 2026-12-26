@@ -229,6 +229,42 @@ def _pairs_of(tracks: Dict[str, List[PCBTrack]], nets: Iterable[str]) -> List[Di
     return found
 
 
+def _nets_like(board: PCBBoard, net: str) -> List[str]:
+    """Return the nets with the name or pattern *net*, all of them without one."""
+    names = [name for name in board.nets if not net or name == net or fnmatchcase(name, net)]
+    if net and not names:
+        close = difflib.get_close_matches(net, board.nets, n=5, cutoff=0.4)
+        raise KiCadError(f"There is no net {net!r} on the board." + (f" Close: {', '.join(close)}." if close else ""))
+    return names
+
+
+def vias_of(board: PCBBoard, net: str = "") -> Dict[str, Any]:
+    """Return how many vias of which size there are, on which nets, and each of them when that is not a long list.
+
+    Args:
+        net: A name, or a pattern such as ``/USB_*``.  Empty for all.
+    """
+    names = set(_nets_like(board, net)) if net else None
+    vias = [via for via in board.vias if names is None or via.net in names]
+    sizes = Counter((via.size, via.drill, f"{via.layer_from} - {via.layer_to}") for via in vias)
+    nets = Counter(via.net or "no net" for via in vias).most_common()
+    answer: Dict[str, Any] = {
+        "count": len(vias),
+        "sizes": [{"size": size, "drill": drill, "layers": layers, "count": number} for (size, drill, layers), number in sizes.most_common()],
+        "nets": dict(nets[:_SHOWN]),
+    }
+    if len(nets) > _SHOWN:
+        answer["not_shown"] = f"{len(nets) - _SHOWN} more nets. Give a name or a pattern such as /USB_*."
+    if names is not None or len(vias) <= _SHOWN:
+        answer["vias"] = [
+            {**_at((via.position.x, via.position.y)), "net": via.net, "size": via.size, "drill": via.drill, "id": via.uuid}
+            for via in vias[:_SHOWN_TRACKS]
+        ]
+        if len(vias) > _SHOWN_TRACKS:
+            answer["not_shown"] = f"{len(vias) - _SHOWN_TRACKS} more vias."
+    return answer
+
+
 def tracks_of(board: PCBBoard, net: str = "") -> Dict[str, Any]:
     """Return how long and wide the tracks of each net are, the longest first, and the pieces when it is only one.
 
@@ -237,10 +273,7 @@ def tracks_of(board: PCBBoard, net: str = "") -> Dict[str, Any]:
     Args:
         net: A name, or a pattern such as ``/USB_*``.  Empty for all.
     """
-    names = [name for name in board.nets if not net or name == net or fnmatchcase(name, net)]
-    if not names:
-        close = difflib.get_close_matches(net, board.nets, n=5, cutoff=0.4)
-        raise KiCadError(f"There is no net {net!r} on the board." + (f" Close: {', '.join(close)}." if close else ""))
+    names = _nets_like(board, net)
     tracks: Dict[str, List[PCBTrack]] = {name: [] for name in names}
     vias = Counter(via.net for via in board.vias)
     for track in board.tracks:

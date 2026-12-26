@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from kiassist_utils.kicad.board_space import free_space, nearby, tracks_of
+from kiassist_utils.kicad.board_space import free_space, nearby, tracks_of, vias_of
 from kiassist_utils.kicad.drafts import drafts
 from kiassist_utils.kicad.session import KiCadError
 from kiassist_utils.kicad.stackup import stackup_of
@@ -120,6 +120,22 @@ def test_lengths_of_tracks_by_net_and_layer():
     assert len(tracks_of(board, "/USB_P")["tracks"]) == 2
     with pytest.raises(KiCadError, match="no net '/USB_X'.*Close: /USB"):
         tracks_of(board, "/USB_X")
+
+
+def test_vias_are_counted_and_those_of_a_net_are_listed():
+    def via(x: float, net: str, size: float = 0.6) -> str:
+        return f'(via (at {x} 1) (size {size}) (drill 0.3) (layers "F.Cu" "B.Cu") (net "{net}") (uuid "v{x}"))'
+
+    few = vias_of(_board(_part("U1", 0, 0, ("GND", "/USB_P")), via(1, "GND"), via(2, "GND", 0.8), via(3, "/USB_P")))
+    assert (few["count"], few["nets"], len(few["vias"])) == (3, {"GND": 2, "/USB_P": 1}, 3)
+    assert few["sizes"][0] == {"size": 0.6, "drill": 0.3, "layers": "F.Cu - B.Cu", "count": 2}
+
+    many = _board(_part("U1", 0, 0, ("GND", "/USB_P")), *(via(x, "GND") for x in range(500)), via(501, "/USB_P"))
+    assert vias_of(many)["count"] == 501 and "vias" not in vias_of(many)
+    assert vias_of(many, "/USB_*")["vias"] == [{"x": 501, "y": 1, "net": "/USB_P", "size": 0.6, "drill": 0.3, "id": "v501"}]
+    assert vias_of(many, "GND")["not_shown"].endswith("more vias.")
+    with pytest.raises(KiCadError, match="no net 'GDN'.*Close: GND"):
+        vias_of(many, "GDN")
 
 
 def test_the_gap_of_a_pair():

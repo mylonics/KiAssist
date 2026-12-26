@@ -78,10 +78,11 @@ def save(draft: Any) -> None:
     saved = {
         "version": _VERSION, "id": draft.id, "state": draft.state,
         "root": str(draft.design.root), "project": str(draft.design.project or ""), "sheet_file": draft.design.sheet_file,
-        "sentences": draft.sentences, "notes": draft.notes, "left_out": draft.left_out, "only_nets": draft.only_nets,
+        "sentences": draft.sentences, "notes": draft.notes, "asides": draft.asides, "left_out": draft.left_out, "only_nets": draft.only_nets,
         "nets": [[*pin, *nets] for pin, nets in draft.nets.items()],
         "new_issues": [_issue(issue) for issue in draft.new_issues],
         "fixed_issues": [_issue(issue) for issue in draft.fixed_issues],
+        "usual_issues": [_issue(issue) for issue in draft.usual_issues],
         "design_issues": [finding.to_dict() for finding in draft.design_issues],
         "issue_count": draft.issue_count, "sync": bool(draft.sync),
         "waiting": [item.id for item in draft.waiting], "edits": draft.edits,
@@ -149,7 +150,7 @@ def load(draft_id: str) -> Optional[Any]:
         # Those of an earlier version are the update alone, which leaves every new part at the corner.
         waiting = set(saved.get("waiting", [item.id for item in created if saved["sync"] and item.kind == "FootprintInstance"]))
         return Draft(
-            id=saved["id"], design=design, sentences=saved["sentences"], notes=saved["notes"],
+            id=saved["id"], design=design, sentences=saved["sentences"], notes=saved["notes"], asides=saved.get("asides", []),
             changes=ChangeSet(
                 tuple(created), tuple(items(saved["removed"])),
                 tuple(tuple(items(pair)) for pair in saved["updated"]),
@@ -157,6 +158,7 @@ def load(draft_id: str) -> Optional[Any]:
             nets={(reference, pin): (old, new) for reference, pin, old, new in saved["nets"]},
             new_issues=[_issue_from(issue) for issue in saved["new_issues"]],
             fixed_issues=[_issue_from(issue) for issue in saved["fixed_issues"]],
+            usual_issues=[_issue_from(issue) for issue in saved.get("usual_issues", ())],
             design_issues=[Finding.from_dict(finding) for finding in saved.get("design_issues", ())],
             issue_count=saved["issue_count"], sync=saved["sync"] or None,
             sheets={key: Sheet(*sheet) for key, sheet in saved["sheets"].items()}, pictures=pictures,

@@ -98,7 +98,8 @@ class TestCurves:
         for number in range(3):
             ids.append(simulations.keep({"analysis": "ac", "curves": {"OUT": [[number, 0, 0]]}}))
             file = simulations._folder() / f"{ids[-1]}.json"
-            os.utime(file, ns=(number + 1, number + 1))
+            # Whole seconds: Windows keeps times in steps of 100 ns, so 1 and 2 ns are the same there.
+            os.utime(file, (number + 1, number + 1))
         # The last one is newer than any of the times above when it is saved.
         assert [bool(list(simulations._folder().glob(f"{id}.json"))) for id in ids] == [False, True, True]
         assert simulations.get(ids[2])["curves"]["OUT"] == [[2, 0, 0]]

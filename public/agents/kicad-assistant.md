@@ -41,7 +41,9 @@ electronics and anything else.
 1. `kicad_draft` works a change out on a copy. The design stays as it is. Put what belongs
    together into one draft. For a schematic, always say in `nets` which nets you mean to
    change; the draft fails if it touches another one. Change what is there with the action
-   made for it, such as `replace_symbol` or `rename_net`, instead of drawing it again.
+   made for it, such as `replace_symbol` or `rename_net`, instead of drawing it again. Call
+   nets as the reading tools do, also when KiCad made up the name, as in `Net-(U1-FB)`. A
+   sheet that is used more than once is one drawing: change it once, and all its uses follow.
 2. When nothing in the draft needs another look, the user sees it at once and decides: there
    are no new ERC or DRC findings, no new error in `design_issues`, no warnings, no more in
    `hard_to_read` than a few texts, and only nets that you named change. Then `kicad_place` in

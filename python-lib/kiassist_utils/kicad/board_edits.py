@@ -58,7 +58,7 @@ EDITS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
 #: Brings a board in line with its schematic.  KiCad does it itself, so it comes
 #: before all other changes of a draft.
 SYNC = "update_from_schematic"
-_SYNC_EDIT = {SYNC: ((), ("delete_extra",))}
+_SYNC_EDIT = {SYNC: ((), ("delete_extra", "keep_footprints"))}
 
 _SIDES = ("front", "back")
 _OUTLINES = ("add_outline", "fit_enclosure")
@@ -71,8 +71,10 @@ _SHOWN = 40
 class BoardEditor:
     """Makes edits on the copy of a board that is open without a window."""
 
-    def __init__(self, board: Any) -> None:
+    def __init__(self, board: Any, open_in_editor: bool = False) -> None:
+        """Change *board*.  With *open_in_editor* the changes will go into a board that is open in KiCad."""
         self._board = board
+        self._open_in_editor = open_in_editor
         #: Things the user should know that are not errors.
         self.notes: List[str] = []
         #: The parts that a change of this draft put somewhere, and if the board had no outline before it.
@@ -369,7 +371,7 @@ class BoardEditor:
     def _put_references(self, ids: Optional[Set[str]] = None) -> int:
         """Move the references of the parts *ids*, or of all, to where they can be read."""
         self._forget()  # the parts may just have been moved
-        count, covered = place_references(self._board, self._board_now(), ids)
+        count, covered = place_references(self._board, self._board_now(), ids, along_parts=self._open_in_editor)
         if covered:
             self.notes.append(f"No free place was found for the reference{'s' if len(covered) > 1 else ''} {', '.join(covered[:_SHOWN])}.")
         return count
@@ -537,12 +539,10 @@ class BoardEditor:
         from kipy.geometry import Vector2
 
         on = self._net(net)
-        rules = self._net_class(on)
         via = Via()
         via.position = Vector2.from_xy(round(x * MM), round(y * MM))
         via.net = on
-        size = round(diameter * MM) if diameter else getattr(rules, "via_diameter", None)
-        hole = round(drill * MM) if drill else getattr(rules, "via_drill", None)
+        size, hole, _ = self._via_sizes(on, diameter, drill)
         if size:
             via.diameter = size
         if hole:
@@ -554,11 +554,26 @@ class BoardEditor:
 
     def _stitch_vias(self, net: str, diameter: Optional[float] = None, drill: Optional[float] = None, **more: Any) -> str:
         on = self._net(net)
-        rules = self._net_class(on)
-        sizes = [given or (known and known / MM) for given, known in (
-            (diameter, getattr(rules, "via_diameter", None)), (drill, getattr(rules, "via_drill", None)),
-        )]
-        return stitch_vias(self._board, self._board_now(), on, *sizes, **more)
+        size, hole, clearance = self._via_sizes(on, diameter, drill)
+        return stitch_vias(
+            self._board, self._board_now(), on, size and size / MM, hole and hole / MM, clearance=clearance / MM, **more,
+        )
+
+    def _via_sizes(self, net: Any, diameter: Optional[float], drill: Optional[float]) -> Tuple[Optional[int], Optional[int], int]:
+        """Return the size and hole of a via of *net* and the clearance to others.
+
+        They are as wanted or as in the net class, but then not below what the board allows.
+        """
+        rules = self._net_class(net)
+        least = self._board.get_design_rules().rules.constraints
+        size, hole = getattr(rules, "via_diameter", None), getattr(rules, "via_drill", None)
+        hole = round(drill * MM) if drill else hole and max(hole, least.min_through_drill)
+        if diameter:
+            size = round(diameter * MM)
+        elif size:
+            size = max(size, least.min_via_size, (hole or 0) + 2 * least.min_via_annular_width)
+        ring = (size - hole) // 2 if size and hole else 0
+        return size, hole, max(getattr(rules, "clearance", None) or 0, least.min_clearance, least.hole_clearance - ring)
 
     def _add_text(self, text: str, **more: Any) -> str:
         return add_text(self._board, self._board_now(), text, **more)
@@ -625,10 +640,11 @@ def sync_settings(edit: Dict[str, Any]) -> Any:
     """Return the options for updating the board, as KiCad's own dialog has them."""
     from kipy.annotation import ForwardAnnotationSettings
 
+    options = check_edit(edit, _SYNC_EDIT)
     settings = ForwardAnnotationSettings()
-    settings.update_footprints = True
+    settings.update_footprints = not options.get("keep_footprints")
     settings.update_fields = True
-    settings.delete_extra_footprints = bool(check_edit(edit, _SYNC_EDIT).get("delete_extra"))
+    settings.delete_extra_footprints = bool(options.get("delete_extra"))
     return settings
 
 
