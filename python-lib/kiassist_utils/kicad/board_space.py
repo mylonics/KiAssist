@@ -187,8 +187,52 @@ def nearby(board: PCBBoard, place: str, radius: float = 5.0) -> Dict[str, Any]:
     return answer
 
 
+def _partner(net: str) -> str:
+    """Return the other net of a differential pair, for the one that carries the signal as it is."""
+    for end, other in (("+", "-"), ("DP", "DM"), ("P", "N")):
+        if net.endswith(end):
+            return net[:-len(end)] + other
+    return ""
+
+
+def _beside(one: PCBTrack, two: PCBTrack) -> Optional[Tuple[float, float]]:
+    """Return the gap between two straight tracks and how long they run side by side, ``None`` when they do not."""
+    (ax, ay), (bx, by) = (one.start.x, one.start.y), (one.end.x, one.end.y)
+    chord, other = math.dist((ax, ay), (bx, by)), math.dist((two.start.x, two.start.y), (two.end.x, two.end.y))
+    if one.layer != two.layer or not chord or not other or one.length > chord * 1.001 or two.length > other * 1.001:
+        return None
+    dx, dy = (bx - ax) / chord, (by - ay) / chord
+    along, across = zip(*(
+        ((point.x - ax) * dx + (point.y - ay) * dy, (point.y - ay) * dx - (point.x - ax) * dy) for point in (two.start, two.end)
+    ))
+    length = min(chord, max(along)) - max(0.0, min(along))
+    gap = abs(sum(across)) / 2 - (one.width + two.width) / 2
+    return (gap, length) if abs(across[0] - across[1]) < 0.01 * other and length > 0.01 and gap > 0 else None
+
+
+def _pairs_of(tracks: Dict[str, List[PCBTrack]], nets: Iterable[str]) -> List[Dict[str, Any]]:
+    """Return how far apart the two tracks of each differential pair really are.  The net class only says how far they should be."""
+    found = []
+    for plus in nets:
+        gaps: Dict[str, Counter] = {}
+        for one in tracks.get(plus, ()):
+            if near := [beside for two in tracks.get(_partner(plus), ()) if (beside := _beside(one, two))]:
+                least = min(near)[0]
+                for gap, length in near:
+                    if gap <= 2 * least:  # what is farther is another part of the way
+                        gaps.setdefault(one.layer, Counter())[round(gap, 3)] += length
+        for layer, lengths in gaps.items():
+            (gap, length), *others = lengths.most_common()
+            found.append({"nets": [plus, _partner(plus)], "layer": layer, "gap_mm": gap, "side_by_side_mm": _mm(length)})
+            if others:
+                found[-1]["elsewhere_gap_mm"] = sorted(other for other, _ in others)[:_ON_THE_NET]
+    return found
+
+
 def tracks_of(board: PCBBoard, net: str = "") -> Dict[str, Any]:
     """Return how long and wide the tracks of each net are, the longest first, and the pieces when it is only one.
+
+    With two nets of a differential pair among them, the gap between the two as well.
 
     Args:
         net: A name, or a pattern such as ``/USB_*``.  Empty for all.
@@ -222,6 +266,8 @@ def tracks_of(board: PCBBoard, net: str = "") -> Dict[str, Any]:
     answer: Dict[str, Any] = {"nets": rows[:_SHOWN]}
     if len(rows) > _SHOWN:
         answer["not_shown"] = f"{len(rows) - _SHOWN} more nets. Give a name or a pattern such as /USB_*."
+    if pairs := _pairs_of(tracks, [row["net"] for row in rows[:_SHOWN]]):
+        answer["pairs"] = pairs
     if len(names) == 1:
         [pieces] = tracks.values()
         answer["tracks"] = [

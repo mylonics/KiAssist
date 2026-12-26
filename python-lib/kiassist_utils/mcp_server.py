@@ -1428,7 +1428,8 @@ def pcb_list_tracks(path: str, net: str = "") -> Dict[str, Any]:
 
     Returns:
         ``nets``, the longest first: ``length_mm`` of all tracks together, ``vias``, and by layer the number of tracks,
-        their length and widths in mm.  For a single net also ``tracks`` with start, end, layer, width and ``id``.
+        their length and widths in mm.  For a pair such as D+ and D- also ``pairs`` with the gap that the two really
+        have.  For a single net also ``tracks`` with start, end, layer, width and ``id``.
     """
     board = _load_board(path)
     if isinstance(board, dict):

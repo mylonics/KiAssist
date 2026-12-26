@@ -263,7 +263,8 @@ def read_state(project: Path) -> State:
     }
     file = project.with_suffix(".kicad_pcb")
     if b"(footprint" in files[file.name]:
-        with windowless(file) as kicad:
+        # Without its libraries KiCad has a warning for each part, unless it checked a schematic with the same ones before.
+        with windowless(file, libraries="footprint") as kicad:
             board = kicad.get_board()
             state.board = {item.reference_field.text.value: _placed(item) for item in board.get_footprints()}
             state.board_issues = run_checks(board, take_snapshot(board))

@@ -18,6 +18,7 @@ from kiassist_utils.importer.pin_pads import footprint_pad_numbers
 from kiassist_utils.kicad.drafts import drafts
 from kiassist_utils.kicad.legibility import check_legibility
 from kiassist_utils.kicad.schematic_edits import pin_nets
+from kiassist_utils.kicad.values import parse_value
 
 from .kicad_drawings import empty_schematic, libraries, opened, write_settings
 
@@ -263,7 +264,7 @@ class TestBuiltIn:
         ("led-indicator", {"color": "red", "current": "10mA"}, {"IN": "+5V"}, {"r": "330"}),
         ("led-indicator", {"forward": "2.8V", "current": "1mA"}, {"IN": "+3V3"}, {"r": "560"}),
         ("i2c-pull-ups", {"capacitance": "200pF"}, {}, {"r1": "1.2k", "r2": "1.2k"}),
-        ("resistor-divider", {"vin": "10V", "vout": "1V"}, {}, {"r1": "90.9k", "r2": "10k"}),
+        ("resistor-divider", {"vin": "10V", "vout": "1V"}, {}, {"r1": "93.1k", "r2": "10k"}),
         ("rc-low-pass", {"cutoff": "10kHz", "resistance": "1k"}, {}, {"r": "1.1k", "c": "15nF"}),
         ("crystal", {"load": "18pF"}, {}, {"c1": "27pF", "c2": "27pF"}),
     ])
@@ -286,6 +287,14 @@ class TestBuiltIn:
     def test_limits(self, name, parameters, message):
         with pytest.raises(BlockError, match=message):
             blocks.expand(name, parameters)
+
+    @pytest.mark.parametrize("vin", [5, 12, 48])
+    @pytest.mark.parametrize("vout", [0.6, 1.1, 1.8, 3.3])
+    def test_divider_stays_below_what_an_adc_takes(self, vin, vout):
+        [change], notes = blocks.expand("resistor-divider", {"vin": f"{vin}V", "vout": f"{vout}V"})
+        r1, r2 = (parse_value(part["value"]) for part in change["parts"])
+        assert 0.95 * vout < vin * r2 / (r1 + r2) < vin * r2 * 1.01 / (r1 * 0.99 + r2 * 1.01) <= vout
+        assert "highest output voltage with resistors of 1 %" in " ".join(notes)
 
     def test_zener_only_where_the_gate_needs_it(self):
         def parts(**ports: str) -> List[str]:
