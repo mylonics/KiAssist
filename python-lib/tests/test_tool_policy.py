@@ -38,6 +38,16 @@ def test_names_that_sound_like_changes_are_not_reads():
         ("schematic_open", {"path": "/p/a.kicad_sch"}, Access.READ, False, "schematic_open"),
         ("symbol_lib_create_symbol", {"path": "/p/a.kicad_sym", "name": "LM358"},
          Access.WRITE, False, "Create the symbol LM358"),
+        ("symbol_lib_create_symbol", {"path": "/p/a.kicad_sym", "name": "LM358", "replace": True},
+         Access.DELETE, True, "Create the symbol LM358 in place of the one that is there"),
+        ("symbol_lib_modify_symbol", {
+            "path": "/p/a.kicad_sym", "name": "LM358", "pins": [{"number": "1", "type": "input"}, {"number": "4-6"}],
+            "add_pins": [{"number": "9"}], "properties": {"MPN": "x"},
+        }, Access.WRITE, False, "Change the symbol LM358: pins 1, 4-6 changed, 9 added, MPN"),
+        ("symbol_lib_modify_symbol", {"path": "/p/a.kicad_sym", "name": "*", "properties": {"MPN": "x"}},
+         Access.WRITE, False, "Change every symbol: MPN"),
+        ("footprint_modify", {"path": "/p/a.kicad_mod", "pads": [{"numbers": "1-10", "outside": 0.4}], "remove_pads": ["3"]},
+         Access.DELETE, True, "Change the footprint: pads 3 removed, 1-10 changed"),
         ("symbol_lib_delete_symbol", {"path": "/p/a.kicad_sym", "name": "LM358"},
          Access.DELETE, True, "Delete the symbol LM358"),
         ("part_import", {"lcsc": "C8734", "target_sym_lib": "/p/a.kicad_sym", "overwrite": True},
@@ -69,7 +79,11 @@ def test_what_is_read_outside_the_project(tmp_path):
     (project / "src").mkdir(parents=True)
     firmware.mkdir()
     (firmware / "main.c").write_text("")
-    read = lambda value: outside_read("design_firmware_pins", {"firmware": str(value)}, project)  # noqa: E731
+    design = str(project / "a.kicad_pro")
+    read = lambda value: outside_read("design_firmware_pins", {"path": design, "firmware": str(value)}, project)  # noqa: E731
+    assert read("") is None and read("src") is None and read("../firmware") == firmware.resolve()
+    # Without a folder it is the one of the design, which may be another project.
+    assert outside_read("design_firmware_pins", {"path": str(firmware / "b.kicad_sch")}, project) == firmware.resolve()
     assert read(project / "src") is None and read(tmp_path / "missing") is None
     assert read(firmware) == firmware.resolve() and read(firmware / "main.c") == (firmware / "main.c").resolve()
     (project / "link").symlink_to(firmware)

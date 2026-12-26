@@ -21,7 +21,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequ
 from .circuit import Circuit, Part, Pin, reference_key
 from .session import KiCadError
 
-__all__ = ["Use", "compare_firmware", "find_uses", "firmware_check", "is_firmware"]
+__all__ = ["Use", "compare_firmware", "find_firmware", "find_uses", "firmware_check", "firmware_path", "is_firmware"]
 
 _MAX_FILES, _MAX_BYTES, _SHOWN = 4_000, 2_000_000, 60
 #: Folders with code of others, or with what was built.
@@ -265,7 +265,7 @@ def _gpio_of_value(name: str, value: str) -> str:
         return f"P{match[1]}.{int(match[2]):02d}"
     if match := re.fullmatch(r"\(?\s*P([A-K])_?(\d{1,2})\s*\)?", value):
         return f"P{match[1]}{int(match[2])}"
-    if re.fullmatch(r"A\d", value) and _ABOUT_A_PIN.search(_words_of(name)):
+    if re.fullmatch(r"A\d{1,2}", value) and _ABOUT_A_PIN.search(_words_of(name)):
         return f"#{value}"
     match = re.fullmatch(_VALUE, value)
     if match is None:
@@ -296,17 +296,37 @@ def _read_sdkconfig(text: str) -> Iterable[Use]:
 
 # -------------------------------------------------------------- comparing
 
-#: The pins of an Arduino Uno or Nano, which its code only has numbers for.
-_UNO = {
-    **{f"#{n}": f"PD{n}" for n in range(8)}, **{f"#{n}": f"PB{n - 8}" for n in range(8, 14)},
-    **{f"#A{n}": f"PC{n}" for n in range(6)}, **{f"#{n}": f"PC{n - 14}" for n in range(14, 20)},
-}
+def _arduino(digital: str, analog: str) -> Dict[str, str]:
+    """Return the names of the pins that an Arduino has numbers for, from lists such as ``D0 D1 B0``."""
+    return {
+        **{f"#{n}": f"P{pin}" for n, pin in enumerate(digital.split())}, **{f"#A{n}": f"P{pin}" for n, pin in enumerate(analog.split())},
+    }
+
+
+#: What the numbers of an Arduino sketch mean, by the controller and the board that has it.  An ATtiny84 is not here,
+#: because its cores count in two directions.
+_ARDUINOS: Tuple[Tuple[str, str, Dict[str, str]], ...] = (
+    (r"MEGA(48|88|168|328)", "an Arduino Uno or Nano", _arduino(
+        "D0 D1 D2 D3 D4 D5 D6 D7 B0 B1 B2 B3 B4 B5 C0 C1 C2 C3 C4 C5", "C0 C1 C2 C3 C4 C5")),
+    (r"TINY[248]5", "an ATtiny85 with one of the usual cores", _arduino("B0 B1 B2 B3 B4 B5", "B5 B2 B4 B3")),
+    (r"MEGA32U4", "an Arduino Leonardo or Micro", _arduino(
+        "D2 D3 D1 D0 D4 C6 D7 E6 B4 B5 B6 B7 D6 C7 B3 B1 B2 B0", "F7 F6 F5 F4 F1 F0")),
+    (r"MEGA(1280|2560)", "an Arduino Mega", _arduino(
+        "E0 E1 E4 E5 G5 E3 H3 H4 H5 H6 B4 B5 B6 B7 J1 J0 H1 H0 D3 D2 D1 D0 A0 A1 A2 A3 A4 A5 A6 A7 C7 C6 C5 C4 C3 C2 C1 C0 "
+        "D7 G2 G1 G0 L7 L6 L5 L4 L3 L2 L1 L0 B3 B2 B1 B0", "F0 F1 F2 F3 F4 F5 F6 F7 K0 K1 K2 K3 K4 K5 K6 K7")),
+)
+
+
+def _numbers_of(part: Part) -> Tuple[str, Dict[str, str]]:
+    """Return the Arduino that has this controller, and what its numbers mean."""
+    name = f"{part.value} {part.lib_id}".upper()
+    return next(((board, pins) for chip, board, pins in _ARDUINOS if re.search(chip, name)), ("", {}))
 
 
 def _with_real_names(uses: Iterable[Use], part: Part, gpios: Dict[str, Pin]) -> Tuple[List[Use], List[Use]]:
     """Give bare numbers the names of this controller.  Returns those that mean nothing here as well."""
     numbered = any(gpio.startswith("GPIO") for gpio in gpios)
-    uno = "328" in f"{part.value} {part.lib_id}"
+    arduino = _numbers_of(part)[1]
     known, unknown = [], []
     for use in uses:
         gpio = use.gpio
@@ -314,7 +334,7 @@ def _with_real_names(uses: Iterable[Use], part: Part, gpios: Dict[str, Pin]) -> 
             port, pin = map(int, gpio[1:].split("."))
             gpio = f"GPIO{32 * port + pin}" if numbered else f"P{port}.{pin:02d}"
         elif gpio.startswith("#"):
-            gpio = f"GPIO{gpio[1:]}" if numbered and gpio[1:].isdigit() else _UNO.get(gpio, "") if uno else ""
+            gpio = f"GPIO{gpio[1:]}" if numbered and gpio[1:].isdigit() else arduino.get(gpio, "")
         (known if gpio else unknown).append(replace(use, gpio=gpio or use.gpio))
     return known, unknown
 
@@ -397,13 +417,21 @@ def compare_firmware(part: Part, circuit: Circuit, uses: Sequence[Use], gpios: D
         {"gpio": gpio, "pin": pin.number, "net": pin.net} for gpio, pin in sorted(gpios.items(), key=lambda item: _order(item[0]))
         if gpio not in by_gpio and any(other.part != part.reference for other in circuit.nets.get(pin.net, ()))
     ]
-    return {
-        "controller": part.reference, "result": "differs" if wrong else "unclear" if unclear or apart else "matches",
+    result = (
+        "differs" if wrong else "unclear" if unclear or apart else "nothing was compared" if not same
+        else "only a part was compared" if unknown else "matches"
+    )
+    answer = {
+        "controller": part.reference, "result": result,
         "wrong": wrong, "unclear": unclear, "same": [line.to_dict() for line in same][:_SHOWN],
         "names_have_nothing_in_common": [line.to_dict() for line in apart][:_SHOWN],
         "connected_but_not_in_the_firmware": unused[:_SHOWN],
         "not_understood": [f"{use.where}: {use.said} = {use.gpio.lstrip('#&')}" for use in unknown][:_SHOWN],
     }
+    board, _ = _numbers_of(part)
+    if board and any(use.gpio.startswith("#") for use in uses) and known:
+        answer["numbers"] = f"Bare numbers were read as the pins of {board}. They mean something else with another core or board."
+    return answer
 
 
 def _order(gpio: str) -> Tuple[str, int]:
@@ -448,6 +476,30 @@ def _judge_one(words: Set[str], gpio: str, nets: Dict[str, Set[str]], gpios: Dic
 def _where_else(words: Set[str], nets: Dict[str, Set[str]], gpios: Dict[str, Pin], gpio: str) -> str:
     found = [other for other, there in nets.items() if other != gpio and words <= there]
     return f". {gpios[found[0]].net} is on {found[0]} (pin {gpios[found[0]].number})" if found else ""
+
+
+def firmware_path(design: str | os.PathLike, firmware: str = "") -> Path:
+    """Return the folder or file that *firmware* means, seen from the folder of *design*; that folder when it is empty.
+
+    The question whether a tool may read there looks here as well, so both always mean the same place.
+    """
+    path = Path(design).expanduser()
+    return ((path if path.is_dir() else path.parent) / Path(firmware).expanduser()).resolve()
+
+
+def find_firmware(design: str | os.PathLike, firmware: str = "") -> Path:
+    """Return the same when it is there.
+
+    Raises:
+        KiCadError: It is not; the text names what has code in the folder of the design.
+    """
+    path = firmware_path(design, firmware)
+    if path.exists():
+        return path
+    folder = firmware_path(design)
+    having = sorted({file.relative_to(folder).parts[0] for file in _files(folder)})
+    hint = f" In the folder of the project these have code: {', '.join(having[:10])}." if having else ""
+    raise KiCadError(f"There is no firmware at {path}.{hint}")
 
 
 def firmware_check(circuit: Circuit, firmware: str | os.PathLike, reference: str = "") -> Dict[str, Any]:

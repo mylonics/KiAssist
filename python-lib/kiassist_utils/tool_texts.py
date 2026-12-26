@@ -151,6 +151,8 @@ def _firmware(data: Mapping[str, Any]) -> str:
     if wrong:
         return f"{count(len(wrong), 'pin')} {'differ' if len(wrong) != 1 else 'differs'}"
     unclear = len(data["unclear"]) + len(data["names_have_nothing_in_common"])
+    if not data["same"] and not unclear:
+        return "Nothing could be compared"
     same = f"{count(len(data['same']), 'pin')} {'match' if len(data['same']) != 1 else 'matches'}"
     return f"{same}, {unclear} unclear" if unclear else same
 
@@ -206,6 +208,10 @@ _DONE: Dict[str, Callable[[Any], str]] = {
     "web_read": lambda d: d["title"] or d["address"],
     "part_search": lambda d: f"{len(d['in_design']) + len(d['in_libraries']) + len(d['found'])} found",
     "part_draw": lambda d: f"{d['part']}, {count(d['pins'], 'pin')}" + (f", {count(len(d['problems']), 'problem')}" if d["problems"] else ""),
+    "symbol_lib_create_symbol": lambda d: f"{d['symbol']}, {count(d['pins'], 'pin')}",
+    "symbol_lib_modify_symbol": lambda d: count(len(d["changed"]), "change"),
+    "footprint_create": lambda d: f"{d['footprint']}, {count(d['pad_count'], 'pad')}",
+    "footprint_modify": lambda d: count(len(d["changed"]), "change"),
     "project_requirement": lambda d: count(len(d["requirements"]), "requirement"),
 }
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 import subprocess
@@ -14,9 +15,11 @@ from typing import Any, List
 import pytest
 
 from kiassist_utils.kicad import kept as kept_module, server, session
+from kiassist_utils.kicad.circuit import read_circuit
 from kiassist_utils.kicad.drafts import DraftStore
 from kiassist_utils.kicad.kept import KeptKiCads, library_state
 from kiassist_utils.kicad.session import KiCadError, windowless
+from kiassist_utils.mcp_server import in_process_call
 
 from .kicad_drawings import empty_schematic, libraries
 
@@ -287,6 +290,39 @@ class TestWithKiCad:
         assert not [text for text in problems(f"Resistor_SMD:{name}") if "footprint" in text.lower()]
         assert any("Other" in text for text in problems("Other:R"))
         assert keeper._waiting[True][0].uses == 2
+
+    def test_a_part_of_the_project_that_was_changed_is_read_again(self, tmp_path, keeper):
+        """The tools for symbols and footprints write into the libraries that a kept KiCad had open."""
+        root = empty_schematic(tmp_path / "design")
+        symbols, footprint = root.parent / "Mine.kicad_sym", root.parent / "Mine.pretty" / "X.kicad_mod"
+        for table, kind, uri in (("sym", "sym", symbols.name), ("fp", "fp", footprint.parent.name)):
+            (root.parent / f"{table}-lib-table").write_text(
+                f'({kind}_lib_table (version 7) (lib (name "Mine") (type "KiCad") (uri "${{KIPRJMOD}}/{uri}") (options "") (descr "")))',
+                encoding="utf-8",
+            )
+
+        def call(tool: str, **arguments: Any) -> None:
+            answer = asyncio.run(in_process_call(tool, arguments))
+            assert answer["status"] == "ok", answer
+
+        def pins() -> List[str]:
+            part = {"action": "add_symbol", "lib_id": "Mine:X", "name": "new", "x": 100, "y": 100, "footprint": "Mine:X"}
+            store = DraftStore()
+            draft = store.make(str(root), [part])
+            assert not [issue.message for issue in draft.new_issues if "footprint" in issue.message.lower()]
+            store.place(draft.id)
+            found = sorted(f"{pin.number} {pin.name}" for pin in read_circuit(root).parts["U1"].pins)
+            store.undo(draft.id)
+            return found
+
+        call("symbol_lib_create_symbol", path=str(symbols), name="X", pins=[{"number": "1", "name": "A", "type": "input"}])
+        call("footprint_create", path=str(footprint), name="X", pads=[{"numbers": "1", "x": 0, "y": 0, "width": 1, "height": 1}], body=[2, 2])
+        assert pins() == ["1 A"]
+        [one] = keeper._waiting[True]
+        more = [{"number": "2", "name": "Y", "type": "output"}]
+        call("symbol_lib_modify_symbol", path=str(symbols), name="X", pins=[{"number": "1", "name": "B"}], add_pins=more)
+        assert pins() == ["1 B", "2 Y"]
+        assert keeper._waiting[True] == [one]  # it is still the same KiCad
 
     def test_it_says_why_a_design_does_not_open(self, tmp_path, keeper):
         with windowless():

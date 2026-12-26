@@ -111,8 +111,8 @@ the others with `load_tools`, by group. Skills are read with `load_skill`; see
 | `blocks` | `block_save` |
 | `schematic_details` | `design_power_tree` `design_pinout` `schematic_find_pins` `schematic_lint` |
 | `board_details` | `pcb_get_layer_stackup` `pcb_list_nets` `pcb_list_footprints` `pcb_list_tracks` `pcb_list_vias` `pcb_get_rules` `pcb_score_placement` `board_fit_print` `router_install` |
-| `symbol_library` | `symbol_lib_…`: list, open, get, create, modify, add pin, bulk update, delete |
-| `footprint_library` | `footprint_…`: list, open, get, create, modify, add, remove and renumber pads |
+| `symbol_library` | `symbol_lib_…`: list, open, get, create, modify, delete |
+| `footprint_library` | `footprint_…`: list, get, create, modify |
 | `part_import` | `part_search` `part_lookup` `part_import` |
 | `order` | `design_bom` `order_check` `order_files` `design_compare` |
 | `cross_checks` | `part_check_pins` `design_firmware_pins` `design_bench_plan` |

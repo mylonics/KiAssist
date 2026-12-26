@@ -53,7 +53,7 @@ from .kicad.design import Design, current_board, current_file, find_design
 from .kicad.drafts import drafts
 from .kicad.fabrication import PackageOptions, make_package
 from .kicad.findings import Dismissals
-from .kicad.firmware_pins import firmware_check
+from .kicad.firmware_pins import find_firmware, firmware_check
 from .kicad.fit_print import fit_print
 from .kicad.libraries import check_library
 from .kicad.order_check import check_for_order
@@ -71,13 +71,15 @@ from .kicad.session import KiCadError, running_editors
 from .kicad.simulation import simulate
 from .kicad.stackup import stackup_of
 from .kicad.versions import compare
-from .kicad_parser.footprint import NEW_FOOTPRINT_FORMAT, Footprint
+from .kicad_parser.footprint import Footprint
 from .kicad_parser.library import LibraryDiscovery
 from .kicad_parser.models import Position
 from .kicad_parser.pcb import PCBBoard, PCBFootprint
-from .kicad_parser.symbol_lib import NEW_LIBRARY_FORMAT, Pin, SymbolDef, SymbolLibrary
+from .kicad_parser.symbol_lib import NEW_LIBRARY_FORMAT, SymbolLibrary
 from .context.design_text import board_nets, board_parts
 from .context.memory import ProjectMemory
+from .footprint_making import change_footprint, create_footprint, described
+from .symbol_making import change_symbol, compare_with_footprint, create_symbol, every_symbol
 from .tool_policy import annotations, metadata
 from .web_search import WebSearchError
 from .web_search import web_search as _duckduckgo
@@ -497,82 +499,60 @@ def symbol_lib_get_symbol(path: str, name: str) -> Dict[str, Any]:
 
 @_tool
 def symbol_lib_create_symbol(
-    path: str,
-    name: str,
-    properties: Optional[Dict[str, str]] = None,
-    pins: Optional[List[Dict[str, Any]]] = None,
+    path: str, name: str, pins: List[Dict[str, str]], prefix: str = "U", properties: Optional[Dict[str, str]] = None,
+    replace: bool = False,
 ) -> Dict[str, Any]:
-    """Create a new symbol in a library.
+    """Draw a new symbol into a library, with a body and all pins in place.
+
+    Say what each pin is, not where it goes: supplies are on top, grounds at
+    the bottom, inputs on the left, outputs on the right, in the order of the
+    list.  The answer compares it with the pads of its footprint.  When only a
+    few pins of a symbol are wrong, use ``symbol_lib_modify_symbol``.
 
     Args:
-        path:       Path to a ``.kicad_sym`` file (modified in-place).
-        name:       Unique symbol name.
-        properties: Optional dict of property key→value pairs.
-        pins:       Optional list of pin dicts, each with ``number``,
-                    ``name``, ``type``, ``x``, ``y``, and optionally
-                    ``length`` and ``angle``.
-
-    Returns:
-        ``{"created": true, "name": "<name>"}`` on success.
+        path:       Path of the ``.kicad_sym`` file.  A missing one is made.
+        name:       Name of the symbol.
+        pins:       ``{"number": "1", "name": "VIN", "type": "power_in"}`` for each row of the pin table.  Several pins of
+                    one row are ``"4, 7-9"``.  An inverted name is ``~{RESET}``.  ``type`` is one of input, output,
+                    bidirectional, tri_state, passive, free, unspecified, power_in, power_out, open_collector,
+                    open_emitter, no_connect.  ``side`` (left, right, top, bottom) only where the usual one is wrong.
+        prefix:     Of the reference: ``U`` for a chip, ``J`` for a connector, ``Q`` for a transistor.
+        properties: Fields such as ``{"Footprint": "parts:XY", "Datasheet": "...", "Description": "...", "MPN": "..."}``.
+        replace:    Draw a symbol of this name anew.  It keeps the fields that are not given.
     """
     if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sym"})):
         return _err(err)
     try:
         lib = SymbolLibrary.load(path)
     except FileNotFoundError:
-        # Create a new empty library if the file does not exist
         lib = SymbolLibrary(version=NEW_LIBRARY_FORMAT, generator="kiassist")
     except Exception as exc:  # noqa: BLE001
         return _err(str(exc))
-
-    if lib.find_by_name(name) is not None:
-        return _err(f"Symbol '{name}' already exists in the library")
-
-    sym = SymbolDef(name=name)
-
-    for key, value in {"Reference": "U", "Value": name, "Footprint": "", "Datasheet": "", **(properties or {})}.items():
-        sym.set_property(key, value)
-
-    if pins:
-        for p_dict in pins:
-            pin = Pin(
-                electrical_type=p_dict.get("type", "input"),
-                graphic_style=p_dict.get("style", "line"),
-                position=Position(
-                    float(p_dict.get("x", 0.0)),
-                    float(p_dict.get("y", 0.0)),
-                    float(p_dict.get("angle", 0.0)),
-                ),
-                length=float(p_dict.get("length", 2.54)),
-                name=p_dict.get("name", "~"),
-                number=str(p_dict.get("number", "1")),
-            )
-            sym.add_pin(pin)
-
-    lib.add_symbol(sym)
     try:
+        made = create_symbol(lib, name, pins, prefix, properties, replace)
         _safe_save(lib, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save library: {exc}")
-
-    return _ok({"created": True, "name": name})
+        return _ok({**made, **compare_with_footprint(lib.find_by_name(made["symbol"]), path)})
+    except (KiCadError, OSError, ValueError) as exc:
+        return _err(str(exc))
 
 
 @_tool
 def symbol_lib_modify_symbol(
-    path: str,
-    name: str,
-    properties: Optional[Dict[str, str]] = None,
+    path: str, name: str, pins: Optional[List[Dict[str, Any]]] = None, add_pins: Optional[List[Dict[str, Any]]] = None,
+    remove_pins: Optional[List[str]] = None, properties: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Modify an existing symbol's properties.
+    """Change pins and fields of a symbol, all in one call.  What is not named stays as it is drawn.
 
     Args:
-        path:       Path to a ``.kicad_sym`` file (modified in-place).
-        name:       Name of the symbol to modify.
-        properties: Property key→value pairs to update.
-
-    Returns:
-        ``{"modified": true}`` on success.
+        path:        Path of the ``.kicad_sym`` file.
+        name:        Name of the symbol, or ``*`` to set properties on every symbol of the library.
+        pins:        Pins to change, each with its number, or several as ``"4, 7-9"``, and what is new:
+                     ``{"number": "4", "type": "output"}``.  It can have name, type, style (line, inverted, clock, ...),
+                     new_number, x, y, angle and length.
+        add_pins:    ``{"number": "9", "name": "INT", "type": "output", "side": "right"}``.  It goes to the next free
+                     place on its side, and the body grows when there is none.  ``unit`` says which one of several.
+        remove_pins: Numbers of pins to remove.
+        properties:  Fields to set, such as ``{"Footprint": "parts:XY"}``.
     """
     if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sym"})):
         return _err(err)
@@ -580,22 +560,16 @@ def symbol_lib_modify_symbol(
         lib = SymbolLibrary.load(path)
     except Exception as exc:  # noqa: BLE001
         return _err(str(exc))
-
-    if properties is None:
-        properties = {}
-
-    sym = lib.find_by_name(name)
-    if sym is None:
-        return _err(f"Symbol '{name}' not found")
-    for key, value in properties.items():
-        sym.set_property(key, value)
-
     try:
+        if name == "*" and not (pins or add_pins or remove_pins):
+            made = every_symbol(lib, properties or {})
+        else:
+            made = change_symbol(lib, name, pins or (), add_pins or (), remove_pins or (), properties)
+            made.update(compare_with_footprint(lib.find_by_name(name), path))
         _safe_save(lib, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save library: {exc}")
-
-    return _ok({"modified": True})
+    except (KiCadError, OSError, ValueError) as exc:
+        return _err(str(exc))
+    return _ok(made)
 
 
 @_tool
@@ -629,96 +603,6 @@ def symbol_lib_delete_symbol(path: str, name: str) -> Dict[str, Any]:
 
 
 @_tool
-def symbol_lib_add_pin(
-    path: str,
-    symbol_name: str,
-    pin_number: str,
-    pin_name: str,
-    electrical_type: str = "input",
-    x: float = 0.0,
-    y: float = 0.0,
-    angle: float = 0.0,
-    length: float = 2.54,
-) -> Dict[str, Any]:
-    """Add a pin to an existing symbol.
-
-    Args:
-        path:             Path to a ``.kicad_sym`` file (modified in-place).
-        symbol_name:      Target symbol name.
-        pin_number:       Pin number string (e.g. ``"3"``).
-        pin_name:         Pin name (e.g. ``"CLK"``).
-        electrical_type:  KiCad pin type (``"input"``, ``"output"``, ``"bidirectional"``,
-                          ``"power_in"``, ``"power_out"``, etc.).
-        x, y:             Pin position in mm (relative to symbol origin).
-        angle:            Pin angle in degrees.
-        length:           Pin length in mm.
-
-    Returns:
-        ``{"added": true}`` on success.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sym"})):
-        return _err(err)
-    try:
-        lib = SymbolLibrary.load(path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    sym = lib.find_by_name(symbol_name)
-    if sym is None:
-        return _err(f"Symbol '{symbol_name}' not found")
-
-    new_pin = Pin(
-        electrical_type=electrical_type,
-        graphic_style="line",
-        position=Position(x, y, angle),
-        length=length,
-        name=pin_name,
-        number=pin_number,
-    )
-    sym.add_pin(new_pin)
-
-    try:
-        _safe_save(lib, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save library: {exc}")
-
-    return _ok({"added": True})
-
-
-@_tool
-def symbol_lib_bulk_update(
-    path: str,
-    properties: Dict[str, str],
-) -> Dict[str, Any]:
-    """Apply a property update to every symbol in a library.
-
-    Args:
-        path:       Path to a ``.kicad_sym`` file (modified in-place).
-        properties: Property key→value pairs to set on all symbols.
-
-    Returns:
-        ``{"updated_count": N}`` on success.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_sym"})):
-        return _err(err)
-    try:
-        lib = SymbolLibrary.load(path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    for sym in lib.symbols:
-        for key, value in properties.items():
-            sym.set_property(key, value)
-
-    try:
-        _safe_save(lib, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save library: {exc}")
-
-    return _ok({"updated_count": len(lib.symbols)})
-
-
-@_tool
 def symbol_lib_list_libraries(
     project_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -747,38 +631,6 @@ def symbol_lib_list_libraries(
 
 
 @_tool
-def footprint_open(path: str) -> Dict[str, Any]:
-    """Open a footprint file and return a summary.
-
-    Args:
-        path: Path to a ``.kicad_mod`` file.
-
-    Returns:
-        Summary with ``name``, ``description``, ``tags``, ``layer``,
-        and ``pad_count``.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_mod"})):
-        return _err(err)
-    try:
-        fp = Footprint.load(path)
-    except FileNotFoundError:
-        return _err(f"File not found: {path}")
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    return _ok(
-        {
-            "path": str(path),
-            "name": fp.name,
-            "description": fp.description,
-            "tags": fp.tags,
-            "layer": fp.layer,
-            "pad_count": len(fp.pads),
-        }
-    )
-
-
-@_tool
 def footprint_get_details(path: str) -> Dict[str, Any]:
     """Get the full definition of a footprint.
 
@@ -786,7 +638,7 @@ def footprint_get_details(path: str) -> Dict[str, Any]:
         path: Path to a ``.kicad_mod`` file.
 
     Returns:
-        Full footprint dict with ``pads`` list and ``graphics`` count.
+        Its ``pads``, how far they reach, the ``body`` and the ``courtyard`` in mm from the middle, and ``problems``.
     """
     if err := _validate_path(path, allowed_extensions=frozenset({".kicad_mod"})):
         return _err(err)
@@ -817,79 +669,70 @@ def footprint_get_details(path: str) -> Dict[str, Any]:
             "layer": fp.layer,
             "pad_count": len(pads),
             "pads": pads,
-            "graphic_count": len(fp.graphics),
+            **{key: value for key, value in described(fp).items() if key != "pad_count"},
         }
     )
 
 
 @_tool
 def footprint_create(
-    path: str,
-    name: str,
-    description: str = "",
-    tags: str = "",
-    layer: str = "F.Cu",
-    pads: Optional[List[Dict[str, Any]]] = None,
+    path: str, name: str, pads: List[Dict[str, Any]], body: Optional[List[float]] = None, description: str = "",
+    tags: str = "", courtyard: float = 0.25, replace: bool = False,
 ) -> Dict[str, Any]:
-    """Create a new footprint file.
+    """Make a footprint from its rows of pads.  Outline, silkscreen, mark at pin 1 and courtyard are drawn around them.
+
+    All lengths are mm from the middle of the part, seen from above, and y points down.
 
     Args:
-        path:        Destination ``.kicad_mod`` file path.
-        name:        Footprint name.
-        description: Human-readable description.
-        tags:        Space-separated tag keywords.
-        layer:       Primary copper layer (default ``"F.Cu"``).
-        pads:        Optional list of pad dicts.  Each dict may contain
-                     ``number``, ``type``, ``shape``, ``x``, ``y``,
-                     ``width``, ``height``, ``drill``, and ``layers``.
-
-    Returns:
-        ``{"created": true, "name": "<name>"}`` on success.
+        path:        Path of the new ``.kicad_mod`` file, in the folder of a ``.pretty`` library.  A missing one is made.
+        name:        Name of the footprint, the same as the file.
+        pads:        One entry for each row, or for a single pad: ``numbers`` (``"1-5"``, ``"10-6"``, ``"A1-A8"`` or
+                     ``"11"``), ``x`` and ``y`` of the middle of its first pad, ``pitch_x`` or ``pitch_y`` to the next one
+                     (negative for up or left), ``width`` in x and ``height`` in y.  Two rows of an 8-pin chip:
+                     ``[{"numbers": "1-4", "x": -2.7, "y": -1.905, "pitch_y": 1.27, "width": 1.5, "height": 0.6},
+                     {"numbers": "5-8", "x": 2.7, "y": 1.905, "pitch_y": -1.27, "width": 1.5, "height": 0.6}]``.
+                     With ``drill`` it is a through-hole pad.  ``shape`` (roundrect, rect, circle, oval), ``type``
+                     (np_thru_hole for a hole without copper) and ``layers`` only when the usual ones are wrong.
+        body:        ``[width, height]`` of the package, or ``[left, top, right, bottom]`` when it is not in the middle.
+        description: What it is, and which page of which datasheet the sizes are from.
+        tags:        Words to find it by.
+        courtyard:   Free room around pads and body.  Connectors get 0.5.
+        replace:     Make a footprint that is there anew.
     """
     if err := _validate_path(path, allowed_extensions=frozenset({".kicad_mod"})):
         return _err(err)
-    fp = Footprint(
-        name=name, description=description, tags=tags, layer=layer,
-        version=NEW_FOOTPRINT_FORMAT, generator="kiassist",
-    )
-
-    if pads:
-        for p_dict in pads:
-            fp.add_pad(
-                number=str(p_dict.get("number", "1")),
-                pad_type=p_dict.get("type", "smd"),
-                shape=p_dict.get("shape", "rect"),
-                x=float(p_dict.get("x", 0.0)),
-                y=float(p_dict.get("y", 0.0)),
-                width=float(p_dict.get("width", 1.0)),
-                height=float(p_dict.get("height", 1.0)),
-                layers=p_dict.get("layers"),
-                drill=float(p_dict.get("drill") or 0.0),
-            )
-
+    if Path(path).exists() and not replace:
+        return _err(f"{Path(path).name} is there already. Change it with footprint_modify, or set replace to make it anew.")
     try:
+        fp, made = create_footprint(name, pads, body, courtyard, description, tags)
+        folder = Path(path).parent
+        if folder.suffix == ".pretty" and folder.parent.is_dir():
+            folder.mkdir(exist_ok=True)  # a new library
         _safe_save(fp, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save footprint: {exc}")
-
-    return _ok({"created": True, "name": name})
+    except (KiCadError, OSError, ValueError) as exc:
+        return _err(str(exc))
+    return _ok({"footprint": fp.name, **made})
 
 
 @_tool
 def footprint_modify(
-    path: str,
-    description: Optional[str] = None,
+    path: str, pads: Optional[List[Dict[str, Any]]] = None, add_pads: Optional[List[Dict[str, Any]]] = None,
+    remove_pads: Optional[List[str]] = None, body: Optional[List[float]] = None, description: Optional[str] = None,
     tags: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Modify footprint top-level properties.
+    """Change a footprint, all pads in one call.  Its courtyard follows, and the silkscreen is taken off the pads.
 
     Args:
-        path:        Path to a ``.kicad_mod`` file (modified in-place).
-        description: New description (optional).
-        tags:        New tags string (optional).
-
-    Returns:
-        ``{"modified": true}`` on success.
+        path:        Path of the ``.kicad_mod`` file.
+        pads:        Pads to change: ``numbers`` (``"1-10"``, ``"1, 3"`` or ``"all"``) and what is new.  ``outside`` makes
+                     each that much longer on the end away from the middle, ``inside`` on the other end; both can be
+                     negative.  Also x, y, move_x, move_y, width, height, shape, drill, layers, and new_numbers with as
+                     many numbers.
+        add_pads:    Rows of pads as for ``footprint_create``.
+        remove_pads: Numbers of pads to remove.
+        body:        ``[width, height]`` of the package, to draw outline, silkscreen, mark at pin 1 and courtyard anew.
+        description: New description.
+        tags:        New tags.
     """
     if err := _validate_path(path, allowed_extensions=frozenset({".kicad_mod"})):
         return _err(err)
@@ -897,131 +740,12 @@ def footprint_modify(
         fp = Footprint.load(path)
     except Exception as exc:  # noqa: BLE001
         return _err(str(exc))
-
-    if description is not None:
-        fp.description = description
-    if tags is not None:
-        fp.tags = tags
-
     try:
+        made = change_footprint(fp, pads or (), add_pads or (), remove_pads or (), body, description, tags)
         _safe_save(fp, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save footprint: {exc}")
-
-    return _ok({"modified": True})
-
-
-@_tool
-def footprint_add_pad(
-    path: str,
-    number: str,
-    pad_type: str,
-    shape: str,
-    x: float,
-    y: float,
-    width: float,
-    height: float,
-    layers: Optional[List[str]] = None,
-    drill: Optional[float] = None,
-) -> Dict[str, Any]:
-    """Add a pad to an existing footprint.
-
-    Args:
-        path:     Path to a ``.kicad_mod`` file (modified in-place).
-        number:   Pad number string (e.g. ``"1"``).
-        pad_type: Pad type: ``"smd"``, ``"thru_hole"``, ``"connect"``, or
-                  ``"np_thru_hole"``.
-        shape:    Pad shape: ``"rect"``, ``"circle"``, ``"oval"``, etc.
-        x, y:     Center position in mm.
-        width:    Pad width in mm.
-        height:   Pad height in mm.
-        layers:   Layer list (the usual layers for the pad type by default).
-        drill:    Drill diameter in mm for through-hole pads (optional).
-
-    Returns:
-        ``{"added": true}`` on success.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_mod"})):
-        return _err(err)
-    try:
-        fp = Footprint.load(path)
-    except Exception as exc:  # noqa: BLE001
+    except (KiCadError, OSError, ValueError) as exc:
         return _err(str(exc))
-
-    fp.add_pad(
-        number=number,
-        pad_type=pad_type,
-        shape=shape,
-        x=x,
-        y=y,
-        width=width,
-        height=height,
-        layers=layers,
-        drill=drill or 0.0,
-    )
-    try:
-        _safe_save(fp, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save footprint: {exc}")
-
-    return _ok({"added": True})
-
-
-@_tool
-def footprint_remove_pad(path: str, number: str) -> Dict[str, Any]:
-    """Remove a pad from a footprint by pad number.
-
-    Args:
-        path:   Path to a ``.kicad_mod`` file (modified in-place).
-        number: Pad number to remove.
-
-    Returns:
-        ``{"removed": true}`` on success.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_mod"})):
-        return _err(err)
-    try:
-        fp = Footprint.load(path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    removed = fp.remove_pad(number)
-    if not removed:
-        return _err(f"Pad '{number}' not found")
-
-    try:
-        _safe_save(fp, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save footprint: {exc}")
-
-    return _ok({"removed": True})
-
-
-@_tool
-def footprint_renumber_pads(path: str, start: int = 1) -> Dict[str, Any]:
-    """Renumber all pads sequentially starting from *start*.
-
-    Args:
-        path:  Path to a ``.kicad_mod`` file (modified in-place).
-        start: First pad number (default ``1``).
-
-    Returns:
-        ``{"renumbered": N}`` where *N* is the total pad count.
-    """
-    if err := _validate_path(path, allowed_extensions=frozenset({".kicad_mod"})):
-        return _err(err)
-    try:
-        fp = Footprint.load(path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(str(exc))
-
-    fp.renumber_pads(start)
-    try:
-        _safe_save(fp, path)
-    except Exception as exc:  # noqa: BLE001
-        return _err(f"Failed to save footprint: {exc}")
-
-    return _ok({"renumbered": len(fp.pads)})
+    return _ok(made)
 
 
 @_tool
@@ -1123,6 +847,13 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
     * move_footprint: reference, near or x and y, [rotation, side (front, back)].  ``near`` is a pad (``"U3.7"``), a part
       or a point ``"x,y"``: it goes to the closest free place, turned so that its pad on the net of that pad is closest.
       Parts placed one after the other in a draft keep clear of each other.  Tracks do not follow.
+    * arrange: [references, edges, spacing].  Finds places for many parts at once: short connections with few crossings,
+      connectors at the edge, each supply capacitor at the pin of its chip, and room between them.  Without references
+      it takes the parts that are not placed yet; ``"all"`` for every one.  ``edges`` where it matters:
+      ``{"J1": "left", "J2": "any", "J3": "inside"}``.  ``spacing`` in mm, else what there is room for.  It needs an
+      outline, also one from the same draft.  What a user wants at a certain place goes into a move_footprint before it.
+    * place_references: [references].  Moves the printed references off pads and other texts, of all parts without
+      references.  ``arrange`` does it for the parts that it places.
     * add_track: points (each [x, y] or a pad), [layer, net, width]
     * set_track_width: width, nets or ids.  For tracks that are there.
     * add_via: net, x, y, [diameter, drill]
@@ -2006,7 +1737,8 @@ def part_draw(
     """Draw the symbol of a part from the pin table of its datasheet.
 
     Only for a part that has no symbol: look with ``library_search`` and
-    ``part_lookup`` or ``part_import`` first.  Read the table with
+    ``part_lookup`` or ``part_import`` first.  When the user says which library
+    it belongs to, use ``symbol_lib_create_symbol`` instead, which saves it.  Read the table with
     ``datasheet_read`` and copy every row for the package that is used, also
     the exposed pad and the pins that are not connected.  Each row is looked
     for on the pages.  When the result names a problem, read again and draw it
@@ -2434,7 +2166,7 @@ def simulate_circuit(
                       ``{"VBAT": 3.7}``.  Supplies such as +5V are added by name.
         time:         Length of a transient simulation, for example ``5ms``.
         from_hz:      First frequency of ``ac``.
-        to_hz:        Last frequency of ``ac``.
+        to_hz:        Last frequency of ``ac``.  The same as from_hz gives the level at this one frequency.
         leave_out:    Parts to simulate without.
         ideal_opamps: Op-amps to put an ideal one in for.
     """
@@ -2457,24 +2189,24 @@ def simulate_circuit(
 
 
 @_tool
-def design_firmware_pins(path: str, firmware: str, reference: str = "") -> Dict[str, Any]:
+def design_firmware_pins(path: str, firmware: str = "", reference: str = "") -> Dict[str, Any]:
     """Compare the pins a firmware uses with what the schematic connects to them.
 
     Reads .ioc files of STM32CubeMX, devicetrees, sdkconfig, and pin constants in C, C++, Arduino and MicroPython
     code.  ``wrong`` needs a change in one of the two: ask the user which one is right.  Look at ``unclear`` yourself.
-    ``not_understood`` and ``connected_but_not_in_the_firmware`` were not compared, so say that too.
+    ``not_understood`` and ``connected_but_not_in_the_firmware`` were not compared, so say that too.  ``numbers`` says
+    what the bare numbers of an Arduino sketch were taken for.
 
     Args:
         path:      Absolute path of the project, schematic or board.
-        firmware:  Absolute path of the folder with the firmware, or of one of its files.
+        firmware:  Folder with the firmware, or one of its files, absolute or from the folder of the project.  Without
+                   it, all code in the folder of the project.
         reference: The controller, if there are several, for example ``U1``.
     """
-    if err := _validate_path(path, allowed_extensions=_DESIGN) or _validate_path(firmware):
+    if err := _validate_path(path, allowed_extensions=_DESIGN):
         return _err(err)
-    if not Path(firmware).expanduser().is_absolute():
-        return _err("Give the absolute path of the firmware.")
     try:
-        return _ok(firmware_check(read_circuit(path), firmware, reference))
+        return _ok(firmware_check(read_circuit(path), find_firmware(path, firmware), reference))
     except KiCadError as exc:
         return _err(str(exc))
 

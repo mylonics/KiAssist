@@ -68,7 +68,7 @@ def add_outline(
     """Draw a board edge: a rectangle, or a polygon with *points*.
 
     Args:
-        x, y:    Top left corner of a rectangle.  Without them it goes around the middle of the parts.
+        x, y:    Top left corner of a rectangle.  Without them it goes around the middle of the parts, if that is on the page.
         replace: Remove the outline that is there, with its cutouts.
         points:  Corners, each ``[x, y]``.
     """
@@ -165,12 +165,13 @@ def _part_boxes(board: Any) -> List[Tuple[str, Box]]:
 
 def _middle_of_parts(board: Any, wide: int, high: int) -> Tuple[int, int]:
     """Return where the middle of a board of this size belongs, so that its corner is at whole millimetres."""
-    parts = _part_boxes(board)
+    parts, usual = _part_boxes(board), (50 * MM + wide // 2, 50 * MM + high // 2)
     if not parts:
-        return 50 * MM + wide // 2, 50 * MM + high // 2
+        return usual
     left = round((_middle([(box.left, box.right) for _, box in parts], wide) - wide / 2) / MM) * MM
     top = round((_middle([(box.top, box.bottom) for _, box in parts], high) - high / 2) / MM) * MM
-    return left + wide // 2, top + high // 2
+    # Parts that just came from the schematic lie at the corner of the page, and the board would not be on it.
+    return (left + wide // 2, top + high // 2) if min(left, top) >= 0 else usual
 
 
 def parts_outside(board: Any) -> str:

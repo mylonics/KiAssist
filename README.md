@@ -107,7 +107,7 @@ cd python-lib
 npm run typecheck                        # frontend (from the repository root)
 ```
 
-How well the assistant works with a model is measured with 32 small tasks: `python -m evals run` in `python-lib/`. This uses a real model and its tokens; see [evals/README.md](python-lib/evals/README.md).
+How well the assistant works with a model is measured with 44 small tasks: `python -m evals run` in `python-lib/`. This uses a real model and its tokens; see [evals/README.md](python-lib/evals/README.md).
 
 Tests never touch your real settings: `tests/conftest.py` points `KIASSIST_HOME` at a temporary directory. Tests that run the real KiCad 11 are skipped when it is not installed; `-m "not kicad"` leaves them out.
 

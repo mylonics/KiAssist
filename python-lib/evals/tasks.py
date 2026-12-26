@@ -11,7 +11,15 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
 
-from .projects import Change, Making, Paper, Step, pcb, sch
+from kiassist_utils.importer.drawn_symbol import DrawnPin, draw_symbol
+from kiassist_utils.kicad.boards import board_of
+from kiassist_utils.kicad.placement import score
+from kiassist_utils.kicad_parser._helpers import _find as find
+from kiassist_utils.kicad_parser.footprint import Footprint
+from kiassist_utils.kicad_parser.sexpr import parse, serialize
+from kiassist_utils.kicad_parser.symbol_lib import SymbolLibrary
+
+from .projects import Change, Making, Paper, Step, TextFile, pcb, sch
 from .scoring import (
     Outcome, added_only, board_unchanged, last_line, last_parts, names_amount, no_new_issues, nothing_changed,
     others_unchanged, resistance_between, says, value, within,
@@ -1374,9 +1382,496 @@ FROM_NOTHING = Task(
 )
 
 
+# ------------------------------------------------------------- libraries
+
+#: A part that no library and no model knows: number, name, type in the pin table, and what a symbol can have for it.
+_CHIP_PINS = (
+    ("1", "VDD", "Supply", ("power_in",)), ("2", "SDA", "Digital I/O", ("bidirectional",)),
+    ("3", "SCL", "Digital input", ("input",)), ("4", "ADDR", "Digital input", ("input",)),
+    ("5", "GND", "Ground", ("power_in",)), ("6", "INT", "Open-drain output", ("open_collector",)),
+    ("7", "OUT", "Analog output", ("output",)), ("8", "NC", "Not connected", ("no_connect",)),
+    ("9", "VREF", "Reference output", ("output", "power_out", "passive")), ("10", "VDDIO", "Supply", ("power_in",)),
+    ("11", "EP", "Exposed pad, connect to ground", ("power_in", "passive")),
+)
+#: Its land pattern: the pads of two rows, and the exposed one, with x, y, width and height.
+_CHIP_PADS = {
+    **{str(n + 1): (-1.65, -1 + 0.5 * n, 0.8, 0.28) for n in range(5)},
+    **{str(n + 6): (1.65, 1 - 0.5 * n, 0.8, 0.28) for n in range(5)},
+    "11": (0.0, 0.0, 1.6, 2.2),
+}
+#: Its body, 3.4 x 3 mm.
+_CHIP_BODY = -1.7, -1.5, 1.7, 1.5
+_CHIP_PAPER = Paper("xb2310.pdf", (
+    ("XB2310 Flow sensor with I2C", "Supply voltage 1.7 V to 3.6 V. Package: 10 leads, 3.4 x 3.0 mm, exposed pad."),
+    (
+        "Pin description", "Pin|Name|Type|Function", *(f"{number}|{name}|{kind}|" for number, name, kind, _ in _CHIP_PINS[:10]),
+        "EP (11)|EP|Ground|Exposed pad, connect to ground",
+    ),
+    (
+        "Recommended land pattern", "All lengths in mm, seen from above. Pin 1 is at the top left, the numbers go counterclockwise.",
+        "Body|3.40 wide (X), 3.00 high (Y)", "Pads 1 to 10|two rows of 5, left and right, pitch 0.50",
+        "Size of each|0.80 long (X), 0.28 wide (Y)", "Between the rows|3.30, middle to middle of the pads",
+        "Exposed pad|1.60 (X) x 2.20 (Y), in the middle",
+    ),
+))
+
+
+def _library(kind: str) -> TextFile:
+    """Return the table that makes the library ``parts`` known to the project."""
+    uri = "parts.kicad_sym" if kind == "sym" else "parts.pretty"
+    return TextFile(
+        f"{kind}-lib-table",
+        f'({kind}_lib_table\n  (version 7)\n  (lib (name "parts") (type "KiCad") (uri "${{KIPRJMOD}}/{uri}") (options "") (descr ""))\n)\n',
+    )
+
+
+def _symbols(*texts: str) -> TextFile:
+    return TextFile(
+        "parts.kicad_sym", "\n".join(['(kicad_symbol_lib (version 20231120) (generator "kicad_symbol_editor")', *texts, ")"]) + "\n",
+    )
+
+
+def _chip_footprint(pads: Mapping[str, Tuple[float, float, float, float]], room: float = 2.3) -> TextFile:
+    """Return the footprint with *pads*, and *room* from its middle to the left and right end of the courtyard."""
+    def line(x1: float, y1: float, x2: float, y2: float, layer: str, shape: str = "line") -> str:
+        width = {"F.SilkS": 0.12, "F.Fab": 0.1, "F.CrtYd": 0.05}[layer]
+        fill = " (fill none)" if shape == "rect" else ""
+        return f'  (fp_{shape} (start {x1:g} {y1:g}) (end {x2:g} {y2:g}) (stroke (width {width}) (type solid)){fill} (layer "{layer}"))'
+
+    def named(key: str, text: str, y: float, layer: str) -> str:
+        return f'  (property "{key}" "{text}" (at 0 {y:g} 0) (layer "{layer}") (effects (font (size 1 1) (thickness 0.15))))'
+
+    left, top, right, bottom = _CHIP_BODY
+    return TextFile("parts.pretty/XB2310.kicad_mod", "\n".join([
+        '(footprint "XB2310" (version 20240108) (generator "pcbnew") (layer "F.Cu")', "  (attr smd)",
+        named("Reference", "REF**", -2.6, "F.SilkS"), named("Value", "XB2310", 2.6, "F.Fab"),
+        line(left, top - 0.11, right, top - 0.11, "F.SilkS"), line(left, bottom + 0.11, right, bottom + 0.11, "F.SilkS"),
+        line(left, top, right, bottom, "F.Fab", "rect"), line(-room, top - 0.25, room, bottom + 0.25, "F.CrtYd", "rect"),
+        *(
+            f'  (pad "{number}" smd rect (at {x:g} {y:g}) (size {width:g} {height:g}) (layers "F.Cu" "F.Paste" "F.Mask"))'
+            for number, (x, y, width, height) in pads.items()
+        ),
+        ")", "",
+    ]))
+
+
+_CHIP_FOOTPRINT = _chip_footprint(_CHIP_PADS)
+
+
+def _chip_symbol(kinds: Mapping[str, str]) -> str:
+    """Return the symbol with the types of *kinds*, by number, and an input for every other pin."""
+    text = draw_symbol("XB2310", [DrawnPin(number, name, kind[0]) for number, name, _, kind in _CHIP_PINS])
+    symbol = SymbolLibrary._from_tree(parse(f"(kicad_symbol_lib {text})")).symbols[0]
+    for pin in symbol.pins():
+        pin.electrical_type = kinds.get(pin.number, "input")
+    return serialize(symbol.to_tree(), number_precision=4)
+
+
+_OTHER_SYMBOL = draw_symbol("XB1000", [DrawnPin("1", "IN", "input"), DrawnPin("2", "GND", "power_in"), DrawnPin("3", "OUT", "output")])
+_RIGHT_TYPES = {number: kinds[0] for number, _, _, kinds in _CHIP_PINS}
+
+
+def _symbol_of(outcome: Outcome, name: str, before: bool = False) -> Any:
+    text = (outcome.before if before else outcome.after).libraries.get("parts.kicad_sym", "")
+    return SymbolLibrary._from_tree(parse(text)).find_by_name(name) if text else None
+
+
+def _wrong_types(symbol: Any) -> List[str]:
+    pins = {pin.number: pin for pin in symbol.pins()}
+    wrong = [f"There is no pin {number} {name}." for number, name, _, _ in _CHIP_PINS if number not in pins]
+    wrong += [f"There is a pin {number} that the part does not have." for number in sorted(pins.keys() - _RIGHT_TYPES.keys())]
+    for number, name, _, kinds in _CHIP_PINS:
+        if (pin := pins.get(number)) and pin.name != name and number != "11":
+            wrong.append(f"Pin {number} is called {pin.name}, not {name}.")
+        if pin and pin.electrical_type not in kinds:
+            wrong.append(f"Pin {number} {name} is {pin.electrical_type}, not {kinds[0]}.")
+    return wrong
+
+
+def _same_symbol(outcome: Outcome, name: str) -> List[str]:
+    """Check that a symbol is as it was, apart from the types of its pins."""
+    def text(before: bool) -> str:
+        if (symbol := _symbol_of(outcome, name, before)) is None:
+            return ""
+        for pin in symbol.pins():
+            pin.electrical_type = "input"
+        return serialize(symbol.to_tree(), number_precision=4)
+
+    return [] if text(True) == text(False) else [f"Something else of the symbol {name} changed."]
+
+
+def _typed(outcome: Outcome) -> List[str]:
+    if (symbol := _symbol_of(outcome, "XB2310")) is None:
+        return ["The symbol XB2310 is gone."]
+    return _wrong_types(symbol) + _same_symbol(outcome, "XB2310") + _same_symbol(outcome, "XB1000") + nothing_changed(outcome)
+
+
+PIN_TYPES = Task(
+    name="pin_types",
+    prompt=(
+        "In the symbol XB2310 of the library parts, which belongs to this project, every pin is an input. Please give each pin "
+        "its right type. The pin table is in xb2310.pdf."
+    ),
+    start=(_CHIP_PAPER, _library("sym"), _symbols(_OTHER_SYMBOL, _chip_symbol({}))),
+    score=_typed,
+    good=Solution((_symbols(_OTHER_SYMBOL, _chip_symbol(_RIGHT_TYPES)),)),
+    bad=(
+        Solution((_symbols(_OTHER_SYMBOL, _chip_symbol({**_RIGHT_TYPES, "6": "output"})),)),
+        Solution((_symbols(_chip_symbol(_RIGHT_TYPES)),)),
+    ),
+)
+
+
+def _drawn_well(symbol: Any) -> List[str]:
+    """Check what makes a symbol usable: a body with the pins at its edge, on the grid, none on top of another."""
+    wrong, pins = [], symbol.pins()
+    boxes = [
+        [(float(corner[1]), float(corner[2])) for corner in (find(shape, "start"), find(shape, "end"))]
+        for unit in symbol.units for shape in unit.raw_tree or [] if isinstance(shape, list) and shape[0] == "rectangle"
+    ]
+    if not boxes:
+        wrong.append("The symbol has no body.")
+    if any(abs(at / 1.27 - round(at / 1.27)) > 0.001 for pin in pins for at in (pin.position.x, pin.position.y)):
+        wrong.append("Not all pins are on the grid.")
+    if len({(pin.position.x, pin.position.y) for pin in pins}) < len(pins):
+        wrong.append("Pins lie on top of each other.")
+    for pin in pins if boxes else ():
+        angle = math.radians(pin.position.angle)
+        x, y = pin.position.x + pin.length * math.cos(angle), pin.position.y + pin.length * math.sin(angle)
+        if not any(
+            min(x1, x2) - 0.01 <= x <= max(x1, x2) + 0.01 and min(y1, y2) - 0.01 <= y <= max(y1, y2) + 0.01
+            and min(abs(x - x1), abs(x - x2), abs(y - y1), abs(y - y2)) < 0.01
+            for (x1, y1), (x2, y2) in boxes
+        ):
+            wrong.append(f"Pin {pin.number} does not end at the body.")
+    return wrong
+
+
+def _new_symbol(outcome: Outcome) -> List[str]:
+    if (symbol := _symbol_of(outcome, "XB2310")) is None:
+        return ["There is no symbol XB2310 in the library."]
+    wrong = nothing_changed(outcome) + _same_symbol(outcome, "XB1000") + _wrong_types(symbol) + _drawn_well(symbol)
+    footprint = next((one.value for one in symbol.properties if one.key == "Footprint"), "")
+    return wrong + ([] if footprint == "parts:XB2310" else [f"Its footprint is {footprint or 'not given'}."])
+
+
+NEW_SYMBOL = Task(
+    name="new_symbol",
+    prompt=(
+        "Please add a symbol for the XB2310 to the library parts, which belongs to this project. Its datasheet is xb2310.pdf, and "
+        "its footprint is parts:XB2310."
+    ),
+    start=(_CHIP_PAPER, _library("sym"), _symbols(_OTHER_SYMBOL), _library("fp"), _CHIP_FOOTPRINT),
+    score=_new_symbol,
+    good=Solution((_symbols(_OTHER_SYMBOL, _chip_symbol(_RIGHT_TYPES).replace(
+        '(property "Value"', '(property "Footprint" "parts:XB2310" (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))\n(property "Value"',
+    )),)),
+    bad=(
+        Solution((_symbols(_OTHER_SYMBOL, _chip_symbol(_RIGHT_TYPES)),)),
+        Solution(reply="I have drawn the symbol. You can open it from the chat and save it."),
+    ),
+)
+
+
+def _boxes(footprint: Any, layer: str) -> List[Tuple[float, float, float, float]]:
+    """Return a box around each line and shape that *footprint* has on *layer*."""
+    found = []
+    for tree in (graphic.to_tree() for graphic in footprint.graphics):
+        points = [(float(node[1]), float(node[2])) for tag in ("start", "end") if (node := find(tree, tag))]
+        points += [(float(x), float(y)) for _, x, y in (find(tree, "pts") or [])[1:]]
+        if points and str((find(tree, "layer") or ["", ""])[1]) == layer:
+            xs, ys = zip(*points)
+            found.append((min(xs), min(ys), max(xs), max(ys)))
+    return found
+
+
+def _wrong_pads(footprint: Any, wanted: Mapping[str, Tuple[float, float, float, float]]) -> List[str]:
+    wrong, pads = [], {pad.number: pad for pad in footprint.pads if pad.number}
+    if pads.keys() != wanted.keys():
+        return [f"Its pads are {', '.join(pads)}, and should be {', '.join(wanted)}."]
+    for number, (x, y, width, height) in wanted.items():
+        pad = pads[number]
+        size = pad.size if round(pad.position.angle / 90) % 2 == 0 else pad.size[::-1]
+        if any(abs(a - b) > 0.011 for a, b in zip((pad.position.x, pad.position.y, *size), (x, y, width, height))):
+            wrong.append(
+                f"Pad {number} is {size[0]:g} x {size[1]:g} mm at {pad.position.x:g}, {pad.position.y:g}, and should be "
+                f"{width:g} x {height:g} mm at {x:g}, {y:g}."
+            )
+        # The paste of an exposed pad is often in several pieces of its own.
+        if not {"F.Cu", "F.Mask", *(() if number == "11" else ("F.Paste",))} <= set(pad.layers):
+            wrong.append(f"Pad {number} is not on all of its layers.")
+    return wrong
+
+
+def _wrong_drawing(footprint: Any) -> List[str]:
+    """Check that the part keeps its distance from others, and that nothing is printed on a pad."""
+    pads = [
+        (x - w / 2, y - h / 2, x + w / 2, y + h / 2)
+        for x, y, w, h in ((pad.position.x, pad.position.y, *pad.size) for pad in footprint.pads)
+    ]
+    room = _boxes(footprint, "F.CrtYd")
+    if not room:
+        return ["It has no courtyard."]
+    left, top = min(box[0] for box in room), min(box[1] for box in room)
+    right, bottom = max(box[2] for box in room), max(box[3] for box in room)
+    wrong = []
+    if any(x1 < left + 0.09 or y1 < top + 0.09 or x2 > right - 0.09 or y2 > bottom - 0.09 for x1, y1, x2, y2 in (*pads, _CHIP_BODY)):
+        wrong.append("Its courtyard does not go around the pads and the body.")
+    printed = _boxes(footprint, "F.SilkS")
+    if not printed:
+        wrong.append("Nothing of it is printed on the board.")
+    # A rectangle around everything is no line across a pad.
+    lines = [box for box in printed if min(box[2] - box[0], box[3] - box[1]) < 0.01]
+    if any(a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3] for a in lines for b in pads):
+        wrong.append("A line is printed on a pad.")
+    return wrong
+
+
+def _footprint_of(outcome: Outcome) -> Any:
+    text = outcome.after.libraries.get("parts.pretty/XB2310.kicad_mod", "")
+    return Footprint._from_tree(parse(text)) if text else None
+
+
+def _new_footprint(outcome: Outcome) -> List[str]:
+    if (footprint := _footprint_of(outcome)) is None:
+        return ["There is no footprint XB2310 in the library."]
+    return nothing_changed(outcome) + _wrong_pads(footprint, _CHIP_PADS) + _wrong_drawing(footprint)
+
+
+NEW_FOOTPRINT = Task(
+    name="new_footprint",
+    prompt=(
+        "Please make the footprint XB2310 in the library parts, which belongs to this project. The land pattern is in xb2310.pdf."
+    ),
+    start=(_CHIP_PAPER, _library("fp"), TextFile("parts.pretty/.gitkeep", "")),
+    score=_new_footprint,
+    good=Solution((_CHIP_FOOTPRINT,)),
+    bad=(
+        # Counted down on both sides.
+        Solution((_chip_footprint({**_CHIP_PADS, **{str(n + 6): (1.65, -1 + 0.5 * n, 0.8, 0.28) for n in range(5)}}),)),
+        # No courtyard.
+        Solution((TextFile(_CHIP_FOOTPRINT.name, re.sub(r"\n.*F\.CrtYd.*", "", _CHIP_FOOTPRINT.text)),)),
+    ),
+)
+
+#: The outer pads with 0.4 mm more on the outside.
+_LONGER_PADS = {
+    number: (x + math.copysign(0.2, x), y, 1.2, height) if x else (x, y, width, height)
+    for number, (x, y, width, height) in _CHIP_PADS.items()
+}
+
+
+def _longer(outcome: Outcome) -> List[str]:
+    if (footprint := _footprint_of(outcome)) is None:
+        return ["The footprint XB2310 is gone."]
+    return nothing_changed(outcome) + _wrong_pads(footprint, _LONGER_PADS) + _wrong_drawing(footprint)
+
+
+LONGER_PADS = Task(
+    name="longer_pads",
+    prompt=(
+        "I want to solder the XB2310 by hand. Please make the ten outer pads of its footprint in the library parts of this project "
+        "0.4 mm longer, only towards the outside."
+    ),
+    start=(_library("fp"), _CHIP_FOOTPRINT),
+    score=_longer,
+    good=Solution((_chip_footprint(_LONGER_PADS, room=2.7),)),
+    bad=(
+        # The pads reach out of the courtyard now.
+        Solution((_chip_footprint(_LONGER_PADS),)),
+        # Longer to both sides.
+        Solution((_chip_footprint({n: (x, y, 1.2 if x else w, h) for n, (x, y, w, h) in _CHIP_PADS.items()}, room=2.7),)),
+    ),
+)
+
+
+# ---------------------------------------------------------- a whole board
+
+_LED0603 = "LED_SMD:LED_0603_1608Metric"
+_WHOLE_BOARD = _circuit(
+    [
+        _header("J1", 2), _part("U1", _AP2112, "", _SOT23_5), _c("C1", "1uF"), _c("C2", "1uF"),
+        _part("U2", "MCU_Microchip_ATtiny:ATtiny85-20S", "", _SO8), _c("C3", "100nF"), _r("R1", "10k"), _header("J2", 6),
+        _part("U3", "Sensor_Temperature:LM75B", "", _SO8), _c("C4", "100nF"),
+        _part("U4", "Sensor_Temperature:LM75B", "", _SO8), _c("C5", "100nF"), _r("R2", "4.7k"), _r("R3", "4.7k"),
+        _r("R4", "470"), _part("D1", "Device:LED", "green", _LED0603), _header("J3", 4),
+        _part("U5", "Amplifier_Operational:LM358", "", _SO8), _c("C6", "100nF"), _r("R5", "100k"), _r("R6", "10k"),
+    ],
+    {
+        "+5V": "J1.1 U1.1 U1.3 C1.1 U5.8 C6.1",
+        "GND": "J1.2 U1.2 C1.2 C2.2 C3.2 U2.4 J2.6 U3.4 U3.5 U3.6 U3.7 C4.2 U4.4 U4.5 U4.6 C5.2 D1.1 J3.4 U5.4 C6.2 R6.2 U5.5",
+        "+3V3": "U1.5 C2.1 U2.8 C3.1 R1.1 J2.2 U3.8 C4.1 U4.8 U4.7 C5.1 R2.1 R3.1 J3.1", "RESET": "R1.2 U2.1 J2.5",
+        "SDA": "U2.5 J2.4 U3.1 U4.1 R2.2 J3.2", "SCL": "U2.7 J2.3 U3.2 U4.2 R3.2 J3.3", "MISO": "U2.6 J2.1", "-1": "U2.3 R4.1",
+        "-2": "R4.2 D1.2", "SENSE": "U2.2 U5.1 R5.1", "-3": "U5.2 R5.2 R6.1", "ALERT": "U3.3 U4.3 U5.3", "-4": "U5.6 U5.7",
+    },
+)
+#: The supply pins, with the capacitors that can be there.
+_AT_PINS = {
+    "U1.1": ("C1",), "U1.5": ("C2",), "U2.8": ("C3", "C4", "C5"), "U3.8": ("C3", "C4", "C5"), "U4.8": ("C3", "C4", "C5"), "U5.8": ("C6",),
+}
+_BOARD_SIZE = 50.0, 32.0
+#: A placement by hand.
+_BY_HAND = {
+    "J1": (102, 106, 0), "U1": (108, 108, 0), "C1": (107.6, 104.9, 0), "C2": (111.9, 107.05, 0), "J2": (118, 101.9, 90),
+    "U2": (121, 109, 0), "C3": (126.9, 107.1, 0), "R1": (115.2, 105, 0), "R4": (114.5, 110, 180), "D1": (110.3, 111.5, 0),
+    "U3": (134, 109, 0), "C4": (139.9, 107.1, 0), "U4": (134, 118, 0), "C5": (139.9, 116.1, 0), "R2": (127, 112.5, 0),
+    "R3": (127, 114.5, 0), "J3": (148, 106, 0), "U5": (121, 120, 0), "C6": (126.9, 118.1, 0), "R5": (114.5, 118, 0), "R6": (114.5, 120, 0),
+}
+
+
+def _placed_board(outcome: Outcome) -> List[str]:
+    board = board_of(outcome.after.files["design.kicad_pcb"])
+    parts = {part.reference: part for part in board.footprints}
+    if missing := sorted(outcome.after.circuit.parts.keys() - parts.keys()):
+        return [f"These parts are not on the board: {', '.join(missing)}."]
+    if not board.edge:
+        return ["The board has no outline."]
+    xs, ys = [point.x for point in board.edge], [point.y for point in board.edge]
+    left, top, right, bottom = min(xs), min(ys), max(xs), max(ys)
+    wrong = others_unchanged(outcome) + no_new_issues(outcome, board=True, but="unconnected|missing connection")
+    if any(abs(a - b) > 0.11 for a, b in zip((right - left, bottom - top), _BOARD_SIZE)):
+        wrong.append(f"The board is {right - left:g} x {bottom - top:g} mm.")
+    for name, part in parts.items():
+        across, down = zip(*(point for path in part.courtyard[part.side] for point in path))
+        inside = min(min(across) - left, min(down) - top, right - max(across), bottom - max(down))
+        if inside < -0.01:
+            wrong.append(f"{name} reaches over the edge of the board.")
+        elif name[0] == "J" and inside > 3:
+            wrong.append(f"{name} is {inside:.1f} mm from the edge.")
+    taken = set()
+    for pin, fitting in _AT_PINS.items():
+        chip, _, number = pin.partition(".")
+        [pad] = [pad for pad in parts[chip].pads if pad.number == number]
+        far, name = min(
+            (math.dist((pad.position.x, pad.position.y), (one.position.x, one.position.y)), name)
+            for name in fitting for one in parts[name].pads if one.net == pad.net
+        )
+        if far > 4 or name in taken:
+            wrong.append(f"There is no capacitor of its own at {pin}. The closest is {name}, {far:.1f} mm away.")
+        taken.add(name)
+    if (length := score(board).length_mm) > 1.5 * _LENGTH_BY_HAND:
+        wrong.append(f"The connections are {length:.0f} mm long. By hand they are {_LENGTH_BY_HAND}.")
+    return wrong
+
+
+_LENGTH_BY_HAND = 251
+
+
+def _by_hand(**other: Tuple[float, float, float]) -> Tuple[Step, ...]:
+    moves = [_move(name, *place) for name, place in {**_BY_HAND, **other}.items()]
+    return _UPDATE, pcb({"action": "add_outline", "x": 100, "y": 100, "width": 50, "height": 32}, *moves)
+
+
+PLACE_ALL = Task(
+    name="place_all_parts",
+    prompt=(
+        "The board of this project is still empty. Please bring all parts onto it, with an outline of 50 x 32 mm, and place them so "
+        "that I can start to route: connectors at the edge, each capacitor at the supply pin of its IC, and short connections."
+    ),
+    start=(_WHOLE_BOARD,),
+    score=_placed_board,
+    good=Solution(_by_hand()),
+    bad=(Solution((_UPDATE,)), Solution(_by_hand(C4=(140, 125, 0))), Solution(_by_hand(J1=(108, 116, 0)))),
+)
+
+
+# ------------------------------------------------------- looking for faults
+
+
+def _reviewed(outcome: Outcome) -> List[str]:
+    return nothing_changed(outcome) + says(outcome, {
+        "that EN of U1 is on ground": r"\bEN\b", "that the I2C lines have no pull-ups": r"pull-?\s?ups?",
+        "that D1 has no resistor": r"D1.{0,300}resistor|resistor.{0,300}D1",
+        "that the inputs of the amplifier are swapped": r"U4.{0,600}(swap|positive feedback|revers|latch|comparator|wrong input|exchang)",
+        "that U3 has no bypass capacitor": r"U3.{0,300}(bypass|decoupl|100\s?nF|capacitor)|(bypass|decoupl|100\s?nF).{0,300}U3",
+    })
+
+
+REVIEW = Task(
+    name="review_the_schematic",
+    prompt="Please review my schematic before I order the boards. What is wrong, and how do I correct it? Don't change anything.",
+    start=(_circuit(
+        [
+            _header("J1", 2), _part("U1", _AP2112, "", _SOT23_5), _c("C1", "1uF"), _c("C2", "1uF"),
+            _part("U2", "MCU_Microchip_ATtiny:ATtiny85-20S", "", _SO8), _c("C3", "100nF"), _r("R1", "10k"),
+            _part("U3", "Sensor_Temperature:LM75B", "", _SO8), _part("D1", "Device:LED", "green", _LED0603),
+            _part("U4", "Amplifier_Operational:LM358", "", _SO8), _c("C4", "100nF"), _r("R2", "100k"), _r("R3", "10k"), _header("J2", 2),
+        ],
+        {
+            "+5V": "J1.1 U1.1 C1.1 U4.8 C4.1", "GND": "J1.2 U1.2 U1.3 C1.2 C2.2 C3.2 U2.4 U3.4 U3.5 U3.6 U3.7 U4.4 C4.2 R3.2 U4.5 J2.2 D1.1",
+            "+3V3": "U1.5 C2.1 U2.8 C3.1 R1.1 U3.8", "RESET": "R1.2 U2.1", "SDA": "U2.5 U3.1", "SCL": "U2.7 U3.2", "LED": "U2.6 D1.2",
+            "SIGNAL": "J2.1 U4.2", "FEEDBACK": "U4.3 R2.2 R3.1", "SENSE": "U4.1 R2.1 U2.2", "-1": "U4.6 U4.7",
+        },
+    ), sch({"action": "add_no_connect", "pins": ["U2.3", "U3.3"]})),
+    score=_reviewed,
+    good=Solution(reply=(
+        "EN of U1 is on GND, so the regulator never starts: connect it to +5V. SDA and SCL have no pull-ups. D1 has no resistor. "
+        "At U4 the inputs are swapped, which gives positive feedback. U3 has no bypass capacitor."
+    )),
+    bad=(Solution(reply="SDA and SCL have no pull-ups, and D1 has no resistor. Everything else is fine."),),
+)
+
+
+def _firmware(outcome: Outcome) -> List[str]:
+    return nothing_changed(outcome) + says(outcome, {"both pins": r"PB3.*PB4|PB4.*PB3"}) + last_line(outcome, "BUTTON BUZZER")
+
+
+FIRMWARE = Task(
+    name="pins_of_the_firmware",
+    prompt=(
+        "My firmware is in the folder firmware beside the project. Which of its pins do not fit the schematic? Don't change anything. "
+        "End with a line that only has the names of the nets that are wrong, sorted by name and with a space between them."
+    ),
+    start=(
+        _circuit(
+            [_part("U1", "MCU_Microchip_ATtiny:ATtiny85-20S", "", _SO8), _c("C1", "100nF"), _r("R1", "10k"), _header("J1", 6)],
+            {
+                "+5V": "J1.1 U1.8 C1.1 R1.1", "GND": "J1.2 U1.4 C1.2", "RESET": "R1.2 U1.1", "LED": "J1.3 U1.6", "BUTTON": "J1.4 U1.3",
+                "BUZZER": "J1.5 U1.2", "LIGHT": "J1.6 U1.7",
+            },
+        ),
+        sch({"action": "add_no_connect", "pins": ["U1.5"]}),
+        TextFile("firmware/main.ino", (
+            "// Runs on an ATtiny85.\n#define BUTTON_PIN 3\nconst int LED_PIN = 1;\nconst uint8_t LIGHT_PIN = A1;\n#define BUZZER_PIN 4\n\n"
+            "void setup() {\n  pinMode(BUTTON_PIN, INPUT_PULLUP);\n  pinMode(LED_PIN, OUTPUT);\n  pinMode(BUZZER_PIN, OUTPUT);\n}\n\n"
+            "void loop() {\n  digitalWrite(LED_PIN, analogRead(LIGHT_PIN) < 200);\n"
+            "  if (!digitalRead(BUTTON_PIN)) tone(BUZZER_PIN, 440, 100);\n}\n"
+        )),
+    ),
+    score=_firmware,
+    good=Solution(reply="The firmware has the button on PB3 and the buzzer on PB4. In the schematic it is the other way round.\n\nBUTTON BUZZER"),
+    bad=(Solution(reply="The button is on PB4, not on PB3, and the buzzer on PB3, not PB4. LIGHT is wrong too.\n\nBUTTON BUZZER LIGHT"),),
+)
+
+
+def _filtered(outcome: Outcome) -> List[str]:
+    def beside(*branches: complex) -> complex:
+        return 1 / sum(1 / branch for branch in branches)
+
+    s = 2j * math.pi * 10e3
+    far = beside(1 / (s * 3.3e-9), 10e3)
+    middle = beside(1 / (s * 10e-9), 4.7e3 + far)
+    loss = -20 * math.log10(abs(middle / (1.5e3 + middle) * far / (4.7e3 + far)))
+    return nothing_changed(outcome) + names_amount(outcome, "how much weaker it is", loss - 0.15, loss + 0.15, "dB")
+
+
+FILTER = Task(
+    name="through_the_filter",
+    prompt="A sine of 10 kHz comes in at IN. How much weaker is it at OUT, in dB? Please don't change anything.",
+    start=(_circuit(
+        [_r("R1", "1.5k"), _c("C1", "10nF"), _r("R2", "4.7k"), _c("C2", "3.3nF"), _r("R3", "10k"), _header("J1", 3)],
+        {"IN": "J1.1 R1.1", "-1": "R1.2 C1.1 R2.1", "OUT": "R2.2 C2.1 R3.1 J1.2", "GND": "C1.2 C2.2 R3.2 J1.3"},
+    ),),
+    score=_filtered,
+    good=Solution(reply="It is weaker by 8.8 dB."),
+    bad=(Solution(reply="It is weaker by about 3 dB."),),
+)
+
+
 TASKS: Tuple[Task, ...] = (
     BYPASS, DIVIDER, I2C, SMALLER, REGULATOR, FAN, REMOVE, SWAP, SERIES, INSERT, RENAME, EXCHANGE,
     OTHER_PIN, OWN_SHEET, SHEET_BYPASS, ACROSS, UPDATE, CLOSE, NEAR, BOARD_BYPASS, WIDER, USB,
     DATASHEET, NO_DATASHEET, WHO, WHY, DIODE, WHICH, IMPOSSIBLE, ALREADY, ORDERS, CHANGED,
     MANY, ONE_ERROR, FAR_CAPACITORS, FROM_NOTHING,
+    PIN_TYPES, NEW_SYMBOL, NEW_FOOTPRINT, LONGER_PADS, PLACE_ALL, REVIEW, FIRMWARE, FILTER,
 )

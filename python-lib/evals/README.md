@@ -1,6 +1,6 @@
 # Tasks for the assistant
 
-36 small tasks that show how well the assistant works with a model. Each has a prompt as a user would write it, a
+44 small tasks that show how well the assistant works with a model. Each has a prompt as a user would write it, a
 small project, and a scorer in code: right nets, right values, no new errors in ERC or DRC, and nothing else changed.
 For questions it looks for the facts in the answer. In some tasks the right thing is to ask, to refuse, or to change
 nothing.

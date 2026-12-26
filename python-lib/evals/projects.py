@@ -119,8 +119,16 @@ class Paper:
     pages: Tuple[Tuple[str, ...], ...]
 
 
+@dataclass(frozen=True)
+class TextFile:
+    """A file in the folder of the project, such as a library or a piece of firmware."""
+
+    name: str
+    text: str
+
+
 #: What makes a project: drafts, and files beside them.
-Making = Union[Step, Paper]
+Making = Union[Step, Paper, TextFile]
 
 
 def _write_paper(file: Path, pages: Sequence[Sequence[str]]) -> None:
@@ -155,6 +163,11 @@ def carry_out(project: Path, steps: Sequence[Making]) -> None:
     for step in steps:
         if isinstance(step, Paper):
             _write_paper(project.parent / step.name, step.pages)
+            continue
+        if isinstance(step, TextFile):
+            file = project.parent / step.name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(step.text, encoding="utf-8")
             continue
         changes = [change for entry in step.changes for change in (entry(project) if callable(entry) else [entry])]
         drafts.place(drafts.make(str(project.with_suffix(step.suffix)), changes).id)
@@ -217,6 +230,8 @@ class State:
     tracks: List[Tuple[str, float, float]] = field(default_factory=list)
     #: Contents of the design files, to see that nothing happened at all.
     files: Dict[str, bytes] = field(default_factory=dict, repr=False)
+    #: Contents of the project's own symbol libraries and footprints, by their path in its folder.
+    libraries: Dict[str, str] = field(default_factory=dict, repr=False)
 
 
 def read_state(project: Path) -> State:
@@ -228,6 +243,10 @@ def read_state(project: Path) -> State:
     with windowless(project.with_suffix(".kicad_sch")) as kicad:
         schematic = kicad.get_schematic()
         state = State(circuit_of(schematic), run_checks(schematic, take_snapshot(schematic)), files=files)
+    state.libraries = {
+        file.relative_to(project.parent).as_posix(): file.read_text(encoding="utf-8")
+        for file in sorted(project.parent.rglob("*.kicad_*")) if file.suffix in (".kicad_sym", ".kicad_mod")
+    }
     file = project.with_suffix(".kicad_pcb")
     if b"(footprint" in files[file.name]:
         with windowless(file) as kicad:

@@ -113,8 +113,15 @@ def test_firmware_pins(tmp_path, monkeypatch):
     main.write_text("#define PIN_SDA 21\n#define PIN_SCL 22\n")
     answer = call("design_firmware_pins", path=path, firmware=str(main), reference="U1")
     assert outcome("design_firmware_pins", json.dumps(answer), False) == "2 pins match"
-    assert "absolute path" in call("design_firmware_pins", path=path, firmware="main.cpp")["message"]
-    assert "no firmware at" in call("design_firmware_pins", path=path, firmware=str(tmp_path / "gone"), reference="U1")["message"]
+    # From the folder of the project, or all that is in there.
+    for firmware in ("main.cpp", ""):
+        assert call("design_firmware_pins", path=path, firmware=firmware, reference="U1")["data"]["result"] == "matches"
+    gone = call("design_firmware_pins", path=path, firmware="../gone", reference="U1")["message"]
+    assert "no firmware at" in gone and "have code: main.cpp" in gone
+    main.write_text("#define PIN_SDA A7\n")
+    answer = call("design_firmware_pins", path=path, reference="U1")
+    assert answer["data"]["result"] == "nothing was compared"
+    assert outcome("design_firmware_pins", json.dumps(answer), False) == "Nothing could be compared"
 
 
 class TestPartCheck:

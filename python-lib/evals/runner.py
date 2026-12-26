@@ -17,7 +17,7 @@ import types
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 from kiassist_utils.ai.agents import AGENTS
 from kiassist_utils.api_key import ApiKeyStore
@@ -77,6 +77,8 @@ class Result:
     steps: int = 0
     tool_calls: int = 0
     failed_calls: int = 0
+    #: How often the user had to agree to a change or a plan.
+    approvals: int = 0
     tokens: Dict[str, int] = field(default_factory=dict)
     cost: Optional[float] = None
     seconds: float = 0.0
@@ -240,9 +242,10 @@ def _measure(app: Any) -> Dict[str, int]:
 # ------------------------------------------------------------- running
 
 
-def _answer(app: Any, run: Any, task: Task, asked: List[str]) -> None:
+def _answer(app: Any, run: Any, task: Task, asked: List[str], agreed: Set[str]) -> None:
     """Agree to changes and plans, and answer questions as the task says."""
     if approval := run.approval:
+        agreed.add(approval["id"])
         app.respond_to_approval(run.stream_id, approval["id"], "allow")
     elif question := run.question:
         if question["kind"] == "question":
@@ -254,10 +257,13 @@ def _answer(app: Any, run: Any, task: Task, asked: List[str]) -> None:
             ]}
         else:  # a plan is fine, but going on past the usual number of steps is not
             answer = {"decision": "allow" if question["kind"] == "plan" else "deny"}
+            agreed.add(question["id"])
         app.answer_question(run.stream_id, question["id"], answer)
 
 
-def _converse(app: Any, task: Task, prompt: str, asked: List[str], limit_s: float) -> Tuple[Any, bool]:
+def _converse(
+    app: Any, task: Task, prompt: str, asked: List[str], agreed: Set[str], limit_s: float,
+) -> Tuple[Any, bool]:
     """Send *prompt* and wait for the reply; also says if it took too long."""
     started = time.monotonic()
     answer = app.start_stream_message(prompt)
@@ -268,7 +274,7 @@ def _converse(app: Any, task: Task, prompt: str, asked: List[str], limit_s: floa
         if not late and time.monotonic() - started > limit_s:
             late = True
             app.cancel_stream(run.stream_id)
-        _answer(app, run, task, asked)
+        _answer(app, run, task, asked, agreed)
         time.sleep(_POLL_S)
     if run.error and not run.tool_history and not run.text:
         # It will be the same with the next task.
@@ -287,16 +293,17 @@ def run_task(app: Any, task: Task, starts: Starts, tally: Dict[str, int], limit_
 
     tally.clear()
     asked: List[str] = []
+    agreed: Set[str] = set()
     history: List[Dict[str, Any]] = []
     seconds = 0.0
     if task.earlier:
         started = time.monotonic()
-        history += _converse(app, task, task.earlier, asked, limit_s)[0].tool_history
+        history += _converse(app, task, task.earlier, asked, agreed, limit_s)[0].tool_history
         seconds = time.monotonic() - started
         edit_meanwhile(project, task.meanwhile, starts.new_folder())
         before = read_state(project)
     started = time.monotonic()
-    run, late = _converse(app, task, task.prompt, asked, limit_s)
+    run, late = _converse(app, task, task.prompt, asked, agreed, limit_s)
     history += run.tool_history
     seconds += time.monotonic() - started
 
@@ -308,7 +315,7 @@ def run_task(app: Any, task: Task, starts: Starts, tally: Dict[str, int], limit_
     return Result(
         task=task.name, passed=not reasons, reasons=reasons, steps=counted.pop("steps", 0),
         tool_calls=len(history), failed_calls=sum(step["is_error"] for step in history),
-        tokens=counted, seconds=round(seconds, 1), reply=run.text, questions=asked,
+        approvals=len(agreed), tokens=counted, seconds=round(seconds, 1), reply=run.text, questions=asked,
         calls=[
             {name: step[name] for name in ("name", "arguments", "is_error", "result", "content_summary", "duration_ms")}
             for step in history
