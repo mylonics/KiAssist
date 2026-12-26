@@ -151,7 +151,7 @@ class TestAddBlock:
         ({"parts": [part("r", "Device:R"), part("r", "Device:C")]}, "Two parts have the name 'r'"),
         ({"parts": [part("r", "Device:Nothing")]}, "'Device:Nothing' was not found"),
         ({"connections": []}, "connections must be a list"),
-        ({"connections": [net("u.VI", "x.1")]}, "no part 'x' in this block"),
+        ({"connections": [net("u.VI", "x.1")]}, "no part 'x' in this block or in the design"),
         ({"connections": [net("u.9", name="GND")]}, "u has no pin '9'"),
         ({"connections": [net("u.VI", name="+5V"), net("u.VI", name="VIN")]},
          r"\+5V and VIN are connected to the same"),

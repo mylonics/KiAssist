@@ -7,6 +7,7 @@ likes.  Here each goes to a free place at its part: above, below or beside it.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Collection, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
 from ..kicad_parser.pcb import PCBBoard, PCBFootprint
@@ -21,6 +22,8 @@ _GAP_MM, _FREE_MM = 0.15, 0.12
 #: What it costs to be on top of something.  A part covers a text, but a pad or another text ruins it.
 _ON_PAD, _ON_TEXT, _ON_LINE, _ON_PART, _OFF_BOARD = 30.0, 20.0, 10.0, 8.0, 40.0
 _STEP_MM = 0.5
+#: Up to this size a drawing on the board is kept free as a whole.
+_SMALL_MM = 10.0
 _ROUNDS = 3
 
 
@@ -32,12 +35,15 @@ class _Place(NamedTuple):
     box: _Box
 
 
-def place_references(document: Any, board: PCBBoard, ids: Optional[Collection[str]] = None) -> Tuple[int, List[str]]:
+def place_references(
+    document: Any, board: PCBBoard, ids: Optional[Collection[str]] = None, along_parts: bool = False,
+) -> Tuple[int, List[str]]:
     """Move the visible references of the parts *ids*, or of all parts.
 
     Args:
-        document: The board that is open in KiCad.
-        board:    The same as it was read, with every part where it is now.
+        document:    The board that is open in KiCad.
+        board:       The same as it was read, with every part where it is now.
+        along_parts: Only as each part lies.  KiCad 11.0 knows no other angle for a text in a board that is open.
 
     Returns:
         How many were moved, and the references that still lie on top of something.
@@ -73,6 +79,12 @@ def place_references(document: Any, board: PCBBoard, ids: Optional[Collection[st
         for shape in footprint.definition.shapes:
             if (side := layers.get(shape.layer, "")) and (area := item_box(shape)):
                 drawn[side].append((area.left / MM, area.top / MM, area.right / MM, area.bottom / MM))
+        for text in footprint.definition.texts:
+            if (side := layers.get(getattr(text, "layer", None), "")) and type(text).__name__ == "BoardText" and text.value:
+                texts[side][text.id.value] = _box_of(text)
+    for shape in document.get_shapes():
+        if side := layers.get(shape.layer, ""):
+            drawn[side] += _drawn_line(shape)
     for text in document.get_text():
         if side := layers.get(getattr(text, "layer", None), ""):
             if hasattr(text, "attributes") and text.value:
@@ -91,7 +103,10 @@ def place_references(document: Any, board: PCBBoard, ids: Optional[Collection[st
         size = text.attributes.size
         width, height = text_width(text.value, size.x or MM) / MM, (size.y or MM) / MM * 1.15
         found = []
+        lies = footprint.orientation.degrees % 180
         for cost, x, y, upright in _around_part(body, width, height):
+            if along_parts and upright != (45 < lies < 135):
+                continue
             w, h = (height, width) if upright else (width, height)
             box = x - w / 2, y - h / 2, x + w / 2, y + h / 2
             free = _grown(box, _FREE_MM)
@@ -118,7 +133,7 @@ def place_references(document: Any, board: PCBBoard, ids: Optional[Collection[st
         text = field.text
         text.position = Vector2.from_xy(round(place.x * MM), round(place.y * MM))
         attributes = text.attributes
-        attributes.angle = 90.0 if place.upright else 0.0
+        attributes.angle = footprint.orientation.degrees if along_parts else 90.0 if place.upright else 0.0
         attributes.horizontal_alignment, attributes.vertical_alignment = 2, 2  # both in the middle
         text.attributes = attributes
         field.text = text
@@ -172,6 +187,30 @@ def _steps(most: float) -> Iterator[float]:
 
 
 # --------------------------------------------------------------- geometry
+
+
+def _drawn_line(shape: Any) -> Iterator[_Box]:
+    """Return the areas that a line or frame on the silkscreen covers.  What is inside of a frame is free."""
+    from kipy.geometry import Vector2
+
+    kind = type(shape).__name__
+    if kind == "BoardSegment":
+        lines = [(shape.start, shape.end)]
+    elif kind == "BoardRectangle" and not shape.attributes.fill.filled:
+        (left, top), (right, bottom) = (shape.top_left.x, shape.top_left.y), (shape.bottom_right.x, shape.bottom_right.y)
+        corners = [Vector2.from_xy(*corner) for corner in ((left, top), (right, top), (right, bottom), (left, bottom))]
+        lines = list(zip(corners, [*corners[1:], corners[0]]))
+    else:
+        area = item_box(shape)
+        if area and max(area.right - area.left, area.bottom - area.top) <= _SMALL_MM * MM:
+            yield area.left / MM, area.top / MM, area.right / MM, area.bottom / MM
+        return
+    for start, end in lines:
+        dx, dy = end.x - start.x, end.y - start.y
+        # A slanting line in short pieces, since the box around all of it is mostly empty.
+        pieces = 1 if not dx or not dy else max(1, round(math.hypot(dx, dy) / MM))
+        points = [((start.x + dx * n / pieces) / MM, (start.y + dy * n / pieces) / MM) for n in range(pieces + 1)]
+        yield from (_around(pair) for pair in zip(points, points[1:]))
 
 
 def _box_of(text: Any) -> _Box:

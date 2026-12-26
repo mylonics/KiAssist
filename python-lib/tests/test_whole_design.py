@@ -108,6 +108,15 @@ def test_search(project):
     assert found(query="4k7 0603") == []
 
 
+def test_a_search_that_finds_many_leaves_out_their_fields(project, monkeypatch):
+    few = call("schematic_search", path=str(project), query="4k7")
+    assert "fields" in few["data"][0] and "left out" not in few.get("note", "")
+    monkeypatch.setattr("kiassist_utils.mcp_server._WHOLE_PARTS", 1)
+    many = call("schematic_search", path=str(project), query="4k7")
+    assert [set(part) for part in many["data"]] == [{"reference", "value", "footprint", "sheet"}] * 2
+    assert many["note"].endswith("2 parts match, so their fields are left out. More words, or a sheet, find fewer.")
+
+
 def test_nets_without_kicad_say_what_is_missing(project):
     answer = call("schematic_get_nets", path=str(project))
     assert answer["data"] == {
@@ -189,7 +198,7 @@ def test_every_part_without_a_number_counts(tmp_path):
 
 @pytest.mark.kicad
 def test_a_part_that_is_added_to_a_sheet_that_is_used_twice(project, tmp_path, monkeypatch):
-    """KiCad gives both the same reference, and it is still clear which symbol is meant."""
+    """KiCad gives both the same reference, so the one that nobody asked for gets the next free one."""
     home = tmp_path / "settings"
     home.mkdir()
     monkeypatch.setenv("KICAD_CONFIG_HOME", str(write_settings(home, ("Device", "power"), ())))
@@ -198,11 +207,9 @@ def test_a_part_that_is_added_to_a_sheet_that_is_used_twice(project, tmp_path, m
         {"action": "connect", "pins": ["c.1"], "net": "SUPPLY"},
     ]
     draft = drafts.make(str(project), changes)
-    assert "appears there too" in draft.notes[0] and draft.nets == {("C1", "1"): ("", "SUPPLY")}
+    assert draft.nets == {("C1", "1"): ("", "SUPPLY"), ("C2", "1"): ("", "SUPPLY")}
+    assert "and with it C2 on /Right/, which is the same drawing" in draft.sentences[0]
     drafts.place(draft.id)
-    # It is there twice at once, not only after the files are read again.
-    assert read_circuit(project).parts["C1"].shared_by == 2
-    drafts.place(drafts.make(str(project), [{"action": "renumber", "by": "missing"}], []).id)
     parts = read_circuit(project).parts
     assert {name: part.sheet for name, part in parts.items() if part.value == "1uF"} == {"C1": "/Left/", "C2": "/Right/"}
 

@@ -17,6 +17,7 @@ from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from ..progress import say
@@ -26,7 +27,9 @@ from .board_rules import RULE_EDITS, RuleSet, apply_rules, merged_project, read_
 from .changeset import (
     ChangeSet, Item, Snapshot, compare, is_schematic, read_items, sheet_key, still_the_same, take_snapshot,
 )
-from .checks import UNCONNECTED, Issue, item_names, new_and_fixed, new_and_fixed_on_board, run_checks
+from .checks import (
+    UNCONNECTED, Issue, item_names, new_and_fixed_in_schematic, new_and_fixed_on_board, run_checks, split_usual, undriven,
+)
 from .circuit import Circuit, circuit_of, known_circuit, reference_key, remember_circuit, short_net_name
 from .design_setup import SETUP_EDITS, DesignSetup, apply_all, read_setup, title_areas
 from .design import (
@@ -42,6 +45,7 @@ from .rewire import is_named
 from .rules import check_circuit, new_findings
 from .schematic_edits import EditError, PinNets, SchematicEditor, joined_nets, pin_nets
 from .session import KiCadError, connect, in_plain_words, libraries_ready, open_document, windowless
+from .text_angles import about_open_board, keep_angles
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +114,10 @@ class Draft:
     about: List[str] = field(default_factory=list)
     #: Changes of the assistant's draft that the user does not want.
     left_out: List[str] = field(default_factory=list)
+    #: What the user should know, but nothing that another draft would do better.
+    asides: List[str] = field(default_factory=list)
+    #: New findings of a kind that this design has many of anyway.
+    usual_issues: List[Issue] = field(default_factory=list)
     state: str = "draft"  #: then ``"open"`` or ``"files"`` by where it was placed, or ``"undone"``
 
     @property
@@ -162,7 +170,7 @@ class Draft:
         return self.sentences[0] + (f" and {more} more change{'s' if more > 1 else ''}" if more else "")
 
     def warnings(self) -> List[str]:
-        said = list(dict.fromkeys(self.notes))
+        said = list(dict.fromkeys([*self.notes, *self.asides]))
         if new := sum(issue.severity == "error" for issue in self.new_issues):
             said.append(f"{self.check} finds {new} new error{'s' if new > 1 else ''}.")
         return said
@@ -191,6 +199,7 @@ class Draft:
             "changes": self.sentences, "nets": _cut(nets), "warnings": self.warnings(), "check": self.check,
             "new_issues": _cut([self._issue(issue) for issue in self.new_issues]),
             "fixed_issues": _cut([str(issue) for issue in self.fixed_issues]),
+            "usual_issues": [f"{number} x {message}" for message, number in Counter(i.message for i in self.usual_issues).most_common()],
             "issue_count": self.issue_count, "left_out": self.left_out, "only_nets": self.only_nets,
             "about": self.about, "hard_to_read": _cut([str(issue) for issue in self.hard_to_read]),
             "design_issues": _cut([
@@ -260,11 +269,25 @@ def _new_references(changes: ChangeSet) -> Dict[str, str]:
     return {old: new for old, new in pairs if old != new and old and new}
 
 
-def _not_announced(before: PinNets, after: PinNets, nets: Sequence[str]) -> List[str]:
+def _on_the_same_drawing(*snapshots: Snapshot) -> Dict[str, Set[str]]:
+    """Return the other references that a part has where its sheet is used again."""
+    names: Dict[str, Set[str]] = {}
+    for snapshot in snapshots:
+        for item in snapshot.values():
+            if item.kind == "SchematicSymbolInstance":
+                names.setdefault(item.id, set()).add(item.wrapper.reference)
+    return {name: group - {name} for group in names.values() if len(group) > 1 for name in group}
+
+
+def _not_announced(
+    before: PinNets, after: PinNets, nets: Sequence[str], uses: Mapping[str, Set[str]] = MappingProxyType({}),
+) -> List[str]:
     """Return the pins that change their net although it is not one of *nets*.
 
     A new net that KiCad has to name itself is nobody's surprise.  When a net
-    only gets another name, one of the two is enough.
+    only gets another name, one of the two is enough.  For a sheet that is
+    used more than once it is enough to announce the nets of one use: *uses*
+    has the other references of its parts.
     """
     announced = {short_net_name(str(net)) for net in nets}
     pins_of: Dict[str, List[Tuple[str, str]]] = {}
@@ -275,13 +298,20 @@ def _not_announced(before: PinNets, after: PinNets, nets: Sequence[str]) -> List
         was, now = _shown(old) != "not connected", _shown(new) != "not connected"
         named_by_kicad = new.startswith("Net-(") and new not in pins_of
         if was and now and new not in pins_of and all(after.get(pin, new) == new for pin in pins_of[old]):
-            return named_by_kicad or bool({short_net_name(old), short_net_name(new)} & announced)
+            # The name of its sheet comes before that of a net, so that one changes when the net goes to another sheet.
+            only_the_sheet = short_net_name(old) == short_net_name(new)
+            return named_by_kicad or only_the_sheet or bool({short_net_name(old), short_net_name(new)} & announced)
         return (not was or short_net_name(old) in announced) and (not now or named_by_kicad or short_net_name(new) in announced)
+
+    def was_announced(pin: Tuple[str, str]) -> bool:
+        old, new = before.get(pin, ""), after.get(pin, "")
+        return _shown(old) != _shown(new) and is_fine(old, new)
 
     found = []
     for pin in sorted({**before, **after}, key=lambda pin: (*reference_key(pin[0]), reference_key(pin[1]))):
         old, new = before.get(pin, ""), after.get(pin, "")
-        if not pin[0].startswith("#") and _shown(old) != _shown(new) and not is_fine(old, new):
+        if not pin[0].startswith("#") and _shown(old) != _shown(new) \
+                and not any(was_announced((name, pin[1])) for name in (pin[0], *uses.get(pin[0], ()))):
             found.append(f"{pin[0]}.{pin[1]} from {_shown(old)} to {_shown(new)}")
     return found
 
@@ -332,6 +362,15 @@ def _other_footprints(changes: ChangeSet) -> Dict[str, Tuple[str, str]]:
     return {name: (old[name], new[name]) for name in sorted(old, key=reference_key) if name and new.get(name, old[name]) != old[name]}
 
 
+def _from_another_library(changes: ChangeSet) -> List[str]:
+    """Return the parts whose footprint KiCad exchanged for one of the same name from another library."""
+    return _references([
+        after for before, after in changes.updated
+        if after.kind == "FootprintInstance" and before.wrapper.definition.id.name == after.wrapper.definition.id.name
+        and before.wrapper.definition.id.library != after.wrapper.definition.id.library
+    ])
+
+
 def _new_parts(changes: ChangeSet) -> List[Item]:
     """Return the footprints of parts that the board did not have."""
     exchanged = _other_footprints(changes)
@@ -358,11 +397,11 @@ def _what_an_update_shows(changes: ChangeSet, more: bool) -> ChangeSet:
     Parts that only got another value or net look as before, and so do tracks
     and zones unless *more* was done than the update.
     """
-    exchanged = _other_footprints(changes)
+    exchanged = {*_other_footprints(changes), *_from_another_library(changes)}
     seen = tuple(
         (before, after) for before, after in changes.updated
         if (more if after.kind != "FootprintInstance" else _place_of(before) != _place_of(after))
-        or any(name in exchanged for name in _references([after]))
+        or not exchanged.isdisjoint(_references([after]))
     )
     visible = ChangeSet(changes.created, changes.removed, seen)
     return visible if visible else changes
@@ -401,6 +440,13 @@ def _describe_sync(changes: ChangeSet, before: PinNets, after: PinNets) -> List[
     if renamed:
         said.append("Rename " + ", ".join(f"{old} to {new}" for old, new in sorted(renamed.items(), key=lambda pair: reference_key(pair[1]))))
     said += [f"Give {name} the footprint {new} instead of {old}" for name, (old, new) in exchanged.items()]
+    if taken := _from_another_library(changes):
+        one = len(taken) == 1
+        said.append(
+            f"Exchange the footprint{'' if one else 's'} of {_few(taken)} for {'the one' if one else 'those'} of the same name in the "
+            f"{'library' if one else 'libraries'} that the schematic names, with {'its' if one else 'their'} own pads and text positions "
+            "(keep_footprints leaves them)"
+        )
     if connected:
         said.append(f"Change the nets of {', '.join(sorted(connected, key=reference_key))}")
     values = {
@@ -410,7 +456,7 @@ def _describe_sync(changes: ChangeSet, before: PinNets, after: PinNets) -> List[
     }
     revalued = {name: values[name] for name in updated if name in values and values[name][0] != values[name][1]}
     said += [f"Set {name} value to {new} instead of {old}" for name, (old, new) in revalued.items()]
-    if rest := [name for name in updated if name not in connected and name not in revalued and name not in renamed.values()]:
+    if rest := [name for name in updated if name not in connected and name not in revalued and name not in renamed.values() and name not in taken]:
         said.append(f"Refresh the fields of {len(rest)} part{'s' if len(rest) > 1 else ''} from the schematic")
     return said or (["Bring the board in line with the schematic"] if changes else [])
 
@@ -421,34 +467,60 @@ _PROBLEM = re.compile(
     r"|Via connected to unknown net|Found a footprint matching|Net chain assignment|\S+ pad \S+ not found in "
 )
 _NO_PIN = re.compile(r"No net found for component (\S+) pad (\S+) \(no pin")
+_NOT_FOUND = re.compile(r"Cannot (add|update) (\S+) \(footprint '([^']+)' not found\)")
 
 
-def _problems_of_update(answer: Any) -> List[str]:
-    """Return what went wrong when KiCad updated a board, by its report."""
+def _problems_of_update(answer: Any, incomplete: Collection[str] = ()) -> Tuple[List[str], List[str]]:
+    """Return what went wrong when KiCad updated a board, by its report, and what is only good to know.
+
+    *incomplete* are the parts of which not every unit is in the schematic.
+    """
     count = answer.error_count + answer.warning_count
     if not count:
-        return []
+        return [], []
     lines = [line.strip() for line in answer.report.splitlines()]
-    said = [line for line in dict.fromkeys(lines) if _PROBLEM.match(line)]
+    said, asides = [line for line in dict.fromkeys(lines) if _PROBLEM.match(line) and not _NOT_FOUND.match(line)], []
+    missing: Dict[Tuple[str, str], List[str]] = {}
     without_pin: Dict[str, List[str]] = {}
     for line in lines:
-        if found := _NO_PIN.match(line):
+        if found := _NOT_FOUND.match(line):
+            missing.setdefault((found[1], found[3]), []).append(found[2])
+        elif found := _NO_PIN.match(line):
             without_pin.setdefault(found[1], []).append(found[2])
-    for reference, pads in without_pin.items():
-        pads.sort(key=reference_key)
+    for (what, footprint), parts in missing.items():
+        left = "added" if what == "add" else "changed to it"
+        said.append(f"The footprint {footprint} is in no library, so {_few(parts)} {'is' if len(parts) == 1 else 'are'} not {left}.")
+    for reference in sorted(without_pin.keys() & set(incomplete), key=reference_key):
+        pads = without_pin.pop(reference)
         one = len(pads) == 1
         said.append(
-            f"{reference} pad{'' if one else 's'} {', '.join(pads[:12])}{f' and {len(pads) - 12} more' if len(pads) > 12 else ''} "
-            f"ha{'s' if one else 've'} no pin in the schematic. A unit of {reference} may be missing there."
+            f"{reference} pad{'' if one else 's'} {_few(pads)} ha{'s' if one else 've'} no pin in the schematic. "
+            f"A unit of {reference} may be missing there."
+        )
+    if without_pin:
+        # As the pads that only hold a connector, or the one under a chip whose symbol does not show it.
+        asides.append(
+            "These pads have no pin in the schematic and get no net: "
+            + _few([f"{part}.{pad}" for part, pads in without_pin.items() for pad in dict.fromkeys(pads)]) + "."
         )
     # The report is in KiCad's language.
-    return _cut(said) if said else [f"KiCad reports {count} problem{'s' if count > 1 else ''} with the update."]
+    return _cut(said) if said or asides else [f"KiCad reports {count} problem{'s' if count > 1 else ''} with the update."], asides
 
 
-def _sync_notes(answer: Any, board: Any, schematic: Any, settings: Any) -> List[str]:
-    """Say what is left to do after a board was updated from its schematic."""
-    said = _problems_of_update(answer)
-    known = {symbol.reference for symbol in schematic.get_symbols()}
+def _few(names: Collection[str]) -> str:
+    names = sorted(names, key=reference_key)
+    return ", ".join(names[:12]) + (f" and {len(names) - 12} more" if len(names) > 12 else "")
+
+
+def _sync_notes(answer: Any, board: Any, schematic: Any, settings: Any) -> Tuple[List[str], List[str]]:
+    """Say what is left to do after a board was updated from its schematic, and what is only good to know."""
+    placed: Dict[str, Set[int]] = {}
+    units: Dict[str, int] = {}
+    for symbol in schematic.get_symbols():
+        placed.setdefault(symbol.reference, set()).add(symbol.unit)
+        units[symbol.reference] = max(symbol.definition.unit_count, 1)
+    said, asides = _problems_of_update(answer, [name for name, there in placed.items() if len(there) < units[name]])
+    known = placed.keys()
     extra = sorted({
         name for footprint in board.get_footprints()
         if (name := footprint.reference_field.text.value) and name not in known
@@ -456,7 +528,7 @@ def _sync_notes(answer: Any, board: Any, schematic: Any, settings: Any) -> List[
     }, key=reference_key)
     if extra and not settings.delete_extra_footprints:
         said.append(f"On the board but not in the schematic: {', '.join(extra)}. The option delete_extra removes them.")
-    return said
+    return said, asides
 
 
 def _plain_errors(method: Any) -> Any:
@@ -614,6 +686,8 @@ class DraftStore:
                 f"{'is' if one else 'are'} not in this draft: {'it needs' if one else 'they need'} another one after it is placed."
             )
         self._note_format(draft)
+        if design.is_board and not draft.sync and editor_of(design) is not None and (turned := about_open_board(draft.changes)):
+            draft.asides.append(turned)
         draft.notes += _broken_requirements(draft)
         with self._lock:
             # Not a number: chats of earlier sessions name their drafts too.
@@ -694,11 +768,13 @@ class DraftStore:
             old_circuit = None if design.is_board else known_circuit(design, before) or circuit_of(read)
             say(f"Running {'DRC' if design.is_board else 'ERC'} on the design as it is")
             old_issues = run_checks(document, old)
+            was_undriven = {} if design.is_board else undriven(old_issues, old, old_nets)
             has_rules = design.is_board and any(change.get("action") in RULE_EDITS for change in changes)
             old_rules = read_rules(document) if has_rules else None
             old_setup = read_setup(document) if any(change.get("action") in SETUP_EDITS for change in changes) else None
 
             notes: List[str] = []
+            asides: List[str] = []
             own_names: List[str] = []
             renamed: Dict[str, str] = {}
             was = old_nets
@@ -707,15 +783,16 @@ class DraftStore:
                 schematic = kicad.get_schematic()
                 if match_by_reference(document, schematic):
                     sync.match_mode = _BY_REFERENCE
-                notes += _sync_notes(kicad.update_board_from_schematic(sync), document, schematic, sync)
+                said, asides = _sync_notes(kicad.update_board_from_schematic(sync), document, schematic, sync)
+                notes += said
                 updated = take_snapshot(document)
                 sentences = _describe_sync(compare(old, updated), old_nets, _pad_nets(updated))
                 if others := changes[1:]:
-                    editor = BoardEditor(document)
+                    editor = BoardEditor(document)  # only when the board is not open in KiCad
                     sentences += editor.run(others, first=2)
                     notes += editor.notes
             else:
-                editor = BoardEditor(document) if design.is_board else SchematicEditor(
+                editor = BoardEditor(document, editor_of(design) is not None) if design.is_board else SchematicEditor(
                     kicad, document, _sheet_of_file(document, design.sheet_file)
                 )
                 try:
@@ -729,13 +806,23 @@ class DraftStore:
                     ) from None
                 notes += editor.notes
                 if isinstance(editor, SchematicEditor):
+                    asides = editor.asides
+                    was_undriven = {
+                        kind: set(editor.with_new_pins(dict.fromkeys(pins, ""))) for kind, pins in was_undriven.items()
+                    }
                     old_nets = editor.with_parts_apart(old_nets)
                     own_names, was, renamed = editor.own_names, editor.with_new_pins(old_nets), editor.renamed
 
-            if has_fills or any(change.get("action") in ("add_zone", "stitch_vias", "route") for change in changes):
+            has_fills |= any(change.get("action") in ("add_zone", "stitch_vias", "route") for change in changes)
+            if has_fills:
                 document.refill_zones(max_poll_seconds=120, poll_interval_seconds=0.05)
             new = take_snapshot(document)
             changed = compare(old, new)
+            if design.is_board and keep_angles(document, root, new):
+                # Every item reads a little different now, so what has changed is known from before.
+                if has_fills:
+                    document.refill_zones(max_poll_seconds=120, poll_interval_seconds=0.05)
+                new = take_snapshot(document)
             read = document if design.is_board else _ReadOnce(document)
             new_nets = _pad_nets(new) if design.is_board else pin_nets(read)
             net_names: Dict[str, str] = {}
@@ -751,10 +838,12 @@ class DraftStore:
             rules = (old_rules, new_rules) if old_rules and (new_rules := read_rules(document)) != old_rules else None
             setup = (old_setup, new_setup) if old_setup and (new_setup := read_setup(document)) != old_setup else None
             if not changed and not rules and not setup:
-                raise EditError("These changes leave the design as it is.")
+                raise EditError(" ".join(["These changes leave the design as it is.", *dict.fromkeys(notes)]))
             # The nets of an update are those of the schematic, and nobody chose them here.
             known = None if only_nets is None or sync else [*only_nets, *own_names]
-            if known is not None and (surprises := _not_announced(was, new_nets, known)):
+            if known is not None and (
+                surprises := _not_announced(was, new_nets, known, {} if design.is_board else _on_the_same_drawing(old, new))
+            ):
                 raise EditError(
                     "This would also change pins on nets that are not in nets: " + "; ".join(_cut(surprises))
                     + ". Correct the changes, or name those nets as well if that is what you want."
@@ -779,9 +868,18 @@ class DraftStore:
             places = _places(document, new)
             titles = title_areas(document, setup[1].other_sheets(setup[0])) if setup else {}
             added, fixed = (
-                new_and_fixed_on_board(old_issues, old, issues, new, renamed, net_names) if design.is_board
-                else new_and_fixed(old_issues, issues)
+                new_and_fixed_on_board(
+                    old_issues, old, issues, new, renamed, net_names,
+                    None if rules or setup else [*changed.created, *changed.removed, *(item for pair in changed.updated for item in pair)],
+                ) if design.is_board
+                else new_and_fixed_in_schematic(old_issues, issues, new, new_nets, was_undriven, renamed)
             )
+            added, usual = (added, []) if design.is_board else split_usual(added, old_issues)
+            if issues.cut_off:
+                asides.append(
+                    f"This board has more findings than KiCad lists: {', '.join(sorted(set(issues.cut_off.values())))}. "
+                    "New ones of that kind may be missing here."
+                )
             if sync:
                 added, issues = _without_parts(added, waiting), _without_parts(issues, waiting)
                 added, unrouted = _to_be_routed(added, _new_parts(changed))
@@ -800,7 +898,7 @@ class DraftStore:
             "", design, sentences, notes, changed, nets, added, fixed, len(issues), sync, rules=rules, sheets=sheets,
             waiting=waiting, places=places, hard_to_read=marks, circuits=circuits,
             only_nets=None if only_nets is None else [str(net) for net in only_nets],
-            setup=setup, titles=titles, renamed=renamed,
+            setup=setup, titles=titles, renamed=renamed, asides=asides, usual_issues=usual,
         )
 
     @staticmethod
@@ -821,7 +919,7 @@ class DraftStore:
             if name in draft.before and format_version(draft.before[name]) < format_version(content)
         ]
         if older:
-            draft.notes.append(
+            draft.asides.append(
                 f"Placing this saves {', '.join(older)} in the file format of KiCad 11. Older versions cannot open it."
             )
 
@@ -895,6 +993,8 @@ class DraftStore:
                 f"It is in the open design as {'one step' if steps < 2 else f'{steps} steps'}, not saved yet. "
                 f"{'Ctrl+Z' if steps < 2 else f'{steps} times Ctrl+Z'} in KiCad or kicad_undo takes it back.",
             )
+            if draft.design.is_board and not draft.sync and (turned := about_open_board(draft.changes)):
+                result["note"] += f" {turned}"
             lost = 0 if draft.sync else len(draft.changes.created) + len(draft.changes.updated) - len(draft.placed)
             if lost:
                 result["warnings"] = [f"KiCad did not keep {lost} of the items."]

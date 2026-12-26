@@ -15,7 +15,9 @@ from typing import Any, Collection, Dict, Iterable, List, Mapping, NamedTuple, O
 
 from .changeset import SheetKey, sheet_key
 from .circuit import reference_key
-from .geometry import MM, Box, Pin, Point, definition_pins, drawing_box, item_box, mm, snap, symbol_box, symbol_pins, turned
+from .geometry import (
+    GRID, MM, Box, Pin, Point, definition_pins, drawing_box, item_box, mm, snap, symbol_box, symbol_pins, turned,
+)
 from .symbol_items import (
     SHAPES, EditError, PinKey, PinNets, pick_pin, power_types, quarter_turns, set_fields, set_mirror, set_text, shift,
     turned_box,
@@ -108,13 +110,17 @@ def joined_nets(before: PinNets, after: PinNets) -> List[Tuple[str, ...]]:
 def read_nets(schematic: Any) -> Nets:
     names = _net_names(schematic)
     labels: Dict[Tuple[SheetKey, str], LabelLook] = {}
+    ranks: Dict[Tuple[SheetKey, str], Tuple[bool, bool]] = {}
     for sheet in schematic.iter_sheets():
         key = sheet_key(sheet)
         for label in schematic.for_sheet(sheet).get_labels():
             kind, name = _LABELS.get(type(label).__name__), names.get((key, label.id.value))
-            # A net may have several names.  The one KiCad uses for it comes first.
-            if kind and name and ((key, name) not in labels or label.text.value == short(name)):
-                labels[key, name] = (label.text.value, kind, getattr(label, "shape", 0))
+            if not kind or not name:
+                continue
+            # A net may have several names.  One that leads out of the sheet comes first, then the one KiCad uses for it.
+            rank = kind != "local", label.text.value == short(name)
+            if (key, name) not in labels or rank > ranks[key, name]:
+                labels[key, name], ranks[key, name] = (label.text.value, kind, getattr(label, "shape", 0)), rank
     return Nets(_pin_nets(schematic, names), labels)
 
 
@@ -217,8 +223,16 @@ class Rewiring:
     _sheets: Dict[str, Any]
     symbols: List[Any]
     notes: List[str]
+    asides: List[str]
+    _from_symbols: Any
     #: Names that KiAssist gave to nets which had none.
     own_names: List[str]
+    #: What was connected before the first edit, where one of them names a net.
+    _first: Optional[Nets]
+    _taken_off: Set[PinKey]
+    _elsewhere: Dict[Tuple[str, str], str]
+    _added: List[Tuple[str, str]]
+    _turned: Set[str]
     #: The old references of parts that were exchanged or renamed, with the old pin by the new one that took its place.
     _exchanged: List[Tuple[Set[str], Dict[PinKey, PinKey]]]
 
@@ -236,10 +250,10 @@ class Rewiring:
 
     def _places(self) -> Dict[PinKey, Tuple[str, Pin]]:
         """Return the sheet and the place of every pin."""
-        return {
+        return self._from_symbols("places", lambda: {
             (symbol.reference, pin.number): (self._sheet_of(symbol), pin)
             for symbol in self.symbols for pin in symbol_pins(symbol) if pin.active
-        }
+        })
 
     def _wiring(self, sheet: str, kept: Iterable[Anchor] = ()) -> Wiring:
         view, power = self._view(sheet), power_types()
@@ -299,6 +313,8 @@ class Rewiring:
             wiring = self._wiring(sheet)
             here = wiring.at(pin.position)
             own = symbol.id.value if hasattr(symbol, "reference") else pin.id
+            # Off already, with the same pin where the sheet is used again.
+            gone = (getattr(symbol, "reference", ""), pin.number) in self._taken_off | self._with_uses(off)
             if others := [a.name for a in here if a.kind == "pin" and a.id != own]:
                 raise EditError(
                     f"{self._shown(name)} touches {', '.join(others)} without a wire between them. "
@@ -309,7 +325,8 @@ class Rewiring:
                 off |= {(symbol.reference, p.number) for p in same}
                 along += [f"{symbol.reference}.{p.number}" for p in same if p.number != pin.number]
             if not wiring.has_wire(pin.position) and not any(a.kind in ("label", "power") for a in here):
-                loose.append(self._shown(name))
+                if not gone:
+                    loose.append(self._shown(name))
                 continue
             wiring.take_off(pin.position)
             self._make(sheet, wiring)
@@ -317,7 +334,9 @@ class Rewiring:
             self.notes.append(f"{', '.join(along)} came off too, being at the same place.")
         if loose:
             self.notes.append(f"{', '.join(loose)} had no connection.")
+        off = self._with_uses(off)
         self._hold_together(before, off)
+        self._taken_off |= off
         after = self._nets().pins
         for pin in off:
             if left := [p for p, net in after.items() if net == after.get(pin) and p not in off]:
@@ -330,18 +349,16 @@ class Rewiring:
 
     def _hold_together(self, before: Nets, off: Collection[PinKey]) -> None:
         """Connect again what was only connected through the pins in *off*, and give nets their names back."""
-        now = self._nets().pins
+        now = pin_nets(self._schematic)
         for net in sorted({before.pins[pin] for pin in off if pin in before.pins}):
             rest: Dict[str, List[PinKey]] = defaultdict(list)
             for pin, name in before.pins.items():
                 if name == net and pin not in off and pin in now:
                     rest[now[pin]].append(pin)
             groups = sorted(rest.values(), key=len, reverse=True)
-            # An unnamed net goes on with its largest part, a named one with every part that has the name.
-            if is_named(net):
-                whole = [pin for name, pins in rest.items() if is_named(name) for pin in pins]
-            else:
-                whole = groups[0] if groups else []
+            # The net goes on with the part that has its name.  An unnamed one, or one that lost it, does with its largest part.
+            named = [pins for name, pins in rest.items() if is_named(name)] if is_named(net) else []
+            whole = rest.get(net) or max(named or groups, key=len, default=[])
             places = self._places()
             spots = [places[pin][1].position for pin in off if pin in places and before.pins.get(pin) == net]
             for pins in groups:
@@ -350,6 +367,8 @@ class Rewiring:
                     near = min(loose, key=lambda pin: min((_far(places[pin][1], spot) for spot in spots), default=0))
                     self._attach(near, net, whole, before)
                     whole = [*whole, *pins]
+                    # A sheet that is used twice is mended in both places at once.
+                    now = pin_nets(self._schematic)
 
     def _no_other_change(self, before: Nets, moved: Optional[Mapping[PinKey, PinKey]] = None, off: Collection[PinKey] = ()) -> None:
         if said := changed_connections(before.pins, self._nets().pins, moved or {}, off):
@@ -382,12 +401,12 @@ class Rewiring:
         self._name_both(sheet, net, place, places[near[0]][1])
 
     def _name_both(self, sheet: str, net: str, a: Pin, b: Pin) -> None:
-        """Connect two pins on *net*, which has no name, by a label at each."""
+        """Connect two pins on *net*, which has no name here, by a label at each."""
         name = self._own_name(net)
         for end in (a, b):
             self._label_pin(sheet, name, end)
         self.own_names.append(name)
-        self.notes.append(f"No simple wire was free, so the net of {'.'.join(self._pin_key(a))} now has the label {name}.")
+        self.asides.append(f"No simple wire was free, so the net of {'.'.join(self._pin_key(a))} now has the label {name}.")
 
     def _wire_or_name(self, sheet: str, a: Pin, b: Pin) -> None:
         """Connect two pins on a sheet by a wire, or by the name of their net where one would run through a part."""
@@ -410,12 +429,14 @@ class Rewiring:
             self._name_both(sheet, next(iter(nets.values()), f"Net-({first[0]}-Pad{first[1]})"), a, b)
 
     def _own_name(self, net: str) -> str:
-        found = re.fullmatch(r"Net-\((.+)\)", net)
-        wanted = re.sub(r"-Pad(?=\w+$)", "_", found[1] if found else net)
+        found = re.fullmatch(r"(?:Net|unconnected)-\((.+)\)", net)
+        # The name of a pin says more than its number.
+        wanted = re.sub(r"(?<=\w)-Pad\w+$", "", found[1]) if found and re.search(r"-.+-Pad\w+$", found[1]) else found[1] if found else short(net)
+        wanted = re.sub(r"-Pad(?=\w+$)", "_", wanted)
         # The inputs of an amplifier have no better names.
         wanted = re.sub(r"-([+-])$", lambda sign: "_P" if sign[1] == "+" else "_N", wanted)
         wanted = re.sub(r"[^\w+]+", "_", wanted).strip("_")
-        taken = {short(name) for name in self._nets().pins.values()}
+        taken = {short(name) for name in self._nets().pins.values() if name != net}
         name, number = wanted, 2
         while name in taken:
             name, number = f"{wanted}_{number}", number + 1
@@ -434,6 +455,112 @@ class Rewiring:
             kind = "local"
         shapes = {number: name for name, number in SHAPES.items()}
         self._label_pin(sheet, text, pin, kind, shapes.get(shape, "passive"))
+
+    # ------------------------------------------------------ joining a net
+
+    def _label_here(self, sheet: str, net: str) -> Tuple[str, Optional[Nets]]:
+        """Return the whole name of *net*, and the nets as they are or were when a label on *sheet* leads to it in them.
+
+        A net goes by the name it has on the uppermost sheet, and may have
+        another one here.  An edit before this one may have removed the label.
+        """
+        here, now = sheet_key(self._sheets[sheet]), self._nets()
+        names = net, f"{sheet}{short(net)}"
+        for nets in filter(None, (now, self._first)):
+            close = [name for (where, name) in nets.labels if where == here and short(name) == short(net)]
+            for name in (*names, *(close if len(close) == 1 else ())):
+                if (here, name) in nets.labels:
+                    return name, nets
+        there = {*now.pins.values(), *(name for _, name in now.labels)}
+        return next((name for name in names if name in there), ""), None
+
+    def _join_net(self, sheet: str, pin: Pin, net: str) -> None:
+        """Connect *pin* to *net*, by whatever leads to that net on this sheet."""
+        if self._power_symbol(net):
+            self._name_net(sheet, pin, net)
+            return
+        if not is_named(net):
+            others = [other for other in self._unnamed(sheet, net) if other.id != pin.id or other.position != pin.position]
+            if others:
+                self._lead_to(sheet, pin, others, net)
+            return
+        name, nets = self._label_here(sheet, net)
+        if nets:
+            self._name_here(sheet, pin, name, nets)
+        elif not name or self._label_kind(short(net)) == "global" or self._missing_label(sheet, short(net)):
+            self._name_net(sheet, pin, net)
+        elif others := self._ends_here(sheet, name):
+            self._lead_to(sheet, pin, others, name)
+        elif net.startswith("/"):
+            raise EditError(
+                f"The net {name} does not lead to the sheet {sheet}, and a label there would make another net of that name. "
+                f"Lead it in first: a hierarchical label on {sheet}, then add_sheet_pins."
+            )
+        else:
+            self._name_net(sheet, pin, net)
+
+    def _ends_here(self, sheet: str, net: str) -> List[Pin]:
+        """Return the pins of parts and of sheets on *sheet* that are on *net*."""
+        places, names = self._places(), _net_names(self._schematic)
+        here = sheet_key(self._sheets[sheet])
+        found = [places[pin][1] for pin, name in self._nets().pins.items() if name == net and pin in places and places[pin][0] == sheet]
+        return found + [pin for pin in self._pins_of_sheets(sheet) if names.get((here, pin.id)) == net]
+
+    def _unnamed(self, sheet: str, net: str) -> List[Pin]:
+        """Return the pins on *sheet* of a net that KiCad gave its name, also when an edit before this one took it that name."""
+        now, places = self._nets().pins, self._places()
+        pins = [pin for pin, name in now.items() if name == net]
+        if not pins and self._first:
+            left: Dict[str, List[PinKey]] = defaultdict(list)
+            for pin, name in self._first.pins.items():
+                if name == net and pin in now and pin not in self._taken_off:
+                    left[now[pin]].append(pin)
+            pins = max(left.values(), key=len, default=[])
+        if not pins:
+            raise EditError(
+                f"There is no net {net!r}. KiCad gives a net without a label such a name after one of its pins, and it changes with them. "
+                "Connect to a pin of the net instead, with two pins and no net."
+            )
+        here = [places[pin][1] for pin in _in_order(pins) if pin in places and places[pin][0] == sheet]
+        if not here:
+            other = next((places[pin][0] for pin in pins if pin in places), "another sheet")
+            raise EditError(f"The net {net} is on {other} and has no name that leads to {sheet}. Give it one there first, with rename_net.")
+        for pin in here if net.startswith("unconnected-") else ():
+            self._unmark(sheet, pin)
+        return here
+
+    def _lead_to(self, sheet: str, pin: Pin, others: Sequence[Pin], net: str) -> None:
+        """Connect *pin* to *net*, which *others* on this sheet are on without a label, by a wire or by a name for both."""
+        near = sorted(others, key=lambda other: _far(other, pin.position))
+        now = self._nets().pins
+        on = now.get(self._pin_key(near[0])) or net
+        for other in near[:3]:
+            try:
+                self._wire_pins(sheet, pin, other, clean=True, net=on)
+                return
+            except EditError:
+                continue
+        self._name_both(sheet, net, near[0], pin)
+
+    def _name_for_new_parts(self, sheet: str, net: str) -> str:
+        """Return the name by which new parts on *sheet* reach *net*.  Where it has none there, it gets one."""
+        if self._power_symbol(net):
+            return net
+        if is_named(net):
+            name, nets = self._label_here(sheet, net)
+            if nets:
+                return nets.labels[sheet_key(self._sheets[sheet]), name][0]
+            if not name or self._label_kind(short(net)) == "global" or not (others := self._ends_here(sheet, name)):
+                return short(net)
+        else:
+            others = self._unnamed(sheet, net)
+            now = self._nets().pins.get(self._pin_key(others[0]), "")
+            if is_named(now):  # by an edit before this one
+                return self._name_for_new_parts(sheet, now)
+        name = self._own_name(net)
+        self._label_pin(sheet, name, others[0])
+        self.own_names.append(name)
+        return name
 
     # --------------------------------------------------------- whole parts
 
@@ -477,11 +604,11 @@ class Rewiring:
         """
         moved = {old: new for new, (old, _) in links.items()}
         done: List[PinKey] = []
+        now = pin_nets(self._schematic)
         for pin in _in_order(links):
             _, link = links[pin]
             others = [p for p, net in before.pins.items() if net == link.net and p not in moved]
             others += [p for p in done if links[p][1].net == link.net]
-            now = self._nets().pins
             others = [p for p in others if p in now]
             done.append(pin)
             if link.marked:
@@ -490,6 +617,10 @@ class Rewiring:
                 continue
             elif others or is_named(link.net):
                 self._attach(pin, link.net, others, before, {moved.get(p, p) for p in link.wired})
+                # What hung together with the pin is on the net too.  To ask KiCad after each pin takes long on a large sheet.
+                was, name = now.get(pin), now[others[0]] if others else link.net
+                now.update({p: name for p, net in now.items() if net == was} if was else {})
+                now[pin] = name
 
     def _mark(self, pin: PinKey) -> None:
         sheet, place = self._places()[pin]
@@ -533,6 +664,8 @@ class Rewiring:
             if fits:
                 kept |= {takes[number] for number, spot in _spots(unit, own, way).items() if wanted.get(number) == spot}
             plan.append((unit, way, sheet, None if fits else area))
+        elsewhere = {self._sheet_of(use): use.reference for unit in units for use in self._uses().get(unit.id.value, ())}
+        self._elsewhere.update({(reference, where): name for where, name in elsewhere.items()})
         self._pull_out(units, kept=kept)
         for unit, (turns, mirror), sheet, area in plan:
             position = _xy(unit.position) if area is None else self._free_place(sheet, unit, area)
@@ -547,8 +680,11 @@ class Rewiring:
         back = {(reference, new): ((reference, old), links[old]) for new, old in takes.items() if old in links}
         self._put_back(back, before)
         moved = {old: new for new, (old, _) in back.items()}
-        self._exchanged.append(({reference}, {new: old for new, (old, _) in back.items()}))
         off = {(reference, pin.number) for pin in old_pins} - set(moved)
+        for other in {*elsewhere.values()} - {reference}:
+            moved.update({(other, old): (other, new) for (part, old), (_, new) in list(moved.items()) if part == reference})
+            off |= {(other, number) for part, number in off if part == reference}
+        self._exchanged.append(({reference, *(part for part, _ in moved)}, {new: old for old, new in moved.items()}))
         self._hold_together(before, off)
         self._no_other_change(before, moved, off)
         if not footprint:
@@ -614,13 +750,42 @@ class Rewiring:
             symbol.transform = transform
         if mirror is not None:
             set_mirror(symbol, mirror)
+        wanted = _xy(symbol.position)
+        if symbol.definition.type not in power_types():
+            self._step_aside(sheet, symbol)
         self._update(sheet, [symbol])
+        self._added.append((sheet, symbol.id.value))
+        if rotation is not None or mirror is not None:
+            self._turned.add(symbol.id.value)
         self._join_wires(sheet, [pin.position for pin in symbol_pins(symbol) if pin.active])
         if links:
-            self._put_back({(symbol.reference, n): ((symbol.reference, n), link) for n, link in links.items()}, before)
+            back = {(symbol.reference, n): ((symbol.reference, n), link) for n, link in links.items()}
+            self._put_back(back, before)
+            self._hold_together(before, back)  # a name can have been drawn where the part was
         if symbol.definition.type not in power_types():
             self._no_other_change(before)
-        return f"Move {reference} to {mm(symbol.position.x)}, {mm(symbol.position.y)}"
+        aside = f", as its pins would touch something at {mm(wanted[0])}, {mm(wanted[1])}" if wanted != _xy(symbol.position) else ""
+        return f"Move {reference} to {mm(symbol.position.x)}, {mm(symbol.position.y)}{aside}"
+
+    def _step_aside(self, sheet: str, symbol: Any) -> None:
+        """Move *symbol* on to the closest place where no pin of it lies on a wire, a label or a pin of others."""
+        from kipy.geometry import Vector2
+
+        pins = [pin.position for pin in symbol_pins(symbol) if pin.active]
+        if self._is_free(sheet, pins, symbol.id.value):
+            return
+        body, page = symbol_box(symbol), self._page(sheet)
+        others = [symbol_box(other) for other in self.symbols if other.id.value != symbol.id.value and self._sheet_of(other) == sheet]
+        steps = sorted(
+            ((dx * GRID, dy * GRID) for dx in range(-12, 13) for dy in range(-12, 13) if dx or dy), key=lambda s: (s[0] ** 2 + s[1] ** 2, s),
+        )
+        for dx, dy in steps:
+            area = body.moved(dx, dy)
+            if page.contains(area) and not any(area.overlaps(box) for box in others) \
+                    and self._is_free(sheet, [(x + dx, y + dy) for x, y in pins], symbol.id.value):
+                shift(symbol, dx, dy)
+                symbol.position = Vector2.from_xy(symbol.position.x + dx, symbol.position.y + dy)
+                return
 
     def _move_to_sheet(self, references: Sequence[str], sheet: str) -> str:
         if isinstance(references, str) or not references:
@@ -633,6 +798,10 @@ class Rewiring:
                 + ("They are there already." if target in sources else "Move them sheet by sheet.")
             )
         source = sources.pop()
+        if self._uses() and any(name in self._uses() for name in parts):
+            raise EditError(
+                f"The sheet {source} is used more than once, so these parts would be gone from its other uses. The user can move them in KiCad."
+            )
         before, wiring = self._nets(), self._wiring(source)
         pins = {(symbol.reference, pin.number): pin for symbol in parts.values() for pin in symbol_pins(symbol) if pin.active}
         names = {net for pin, net in before.pins.items() if pin in pins}
@@ -793,7 +962,7 @@ class Rewiring:
                 if supply and supply != f"{symbol.definition.id.library}:{symbol.definition.id.name}":
                     transform, spot, reference = symbol.transform, _xy(symbol.position), symbol.reference
                     view.remove_items(symbol)
-                    self._place(sheet, supply, spot, max(transform.orientation - 1, 0), 1, reference)
+                    self._place_power(sheet, to, spot, max(transform.orientation - 1, 0), reference)
                 else:
                     set_text(symbol, "value_field", to)
                     self._update(sheet, [symbol])
@@ -805,9 +974,27 @@ class Rewiring:
             pin for pin, now in before.pins.items()
             if now == name and short(after.get(pin, to)) != to and not pin[0].startswith("#")
         ]:
-            raise EditError(f"{_said(left)} would still be on {after[left[0]]}, which has another name as well.")
-        self._no_other_change(before)
+            raise EditError(self._bus_with(old) or f"{_said(left)} would still be on {after[left[0]]}, which has another name as well.")
+        try:
+            self._no_other_change(before)
+        except EditError as exc:
+            raise EditError(self._bus_with(old) or str(exc)) from None
         return f"Rename the net {old} to {to}"
+
+    def _bus_with(self, net: str) -> str:
+        """Say that *net* is one of the nets of a bus, ``""`` when it is not."""
+        for sheet in self._sheets:
+            for label in self._view(sheet).get_labels():
+                text = getattr(getattr(label, "text", None), "value", "") if type(label).__name__ in _LABELS else ""
+                prefix, opening, members = re.fullmatch(r"([^\[{]*)([\[{]?)(.*)", text).groups()
+                if opening and (net.startswith(f"{prefix}.") if prefix and opening == "{" else net in members[:-1].split() or prefix and re.fullmatch(
+                    re.escape(prefix) + r"\d+", net,
+                )):
+                    return (
+                        f"The net {net} leads from sheet to sheet in the bus {text}, which has fixed names for its nets. "
+                        "The user can change the names of the bus in KiCad."
+                    )
+        return ""
 
     def _power_name(self, symbol: Any) -> str:
         """Return the net a power symbol stands for, ``""`` for other parts and flags."""

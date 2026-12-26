@@ -275,11 +275,14 @@ class TestWholeParts:
         assert not _new_problems(draft)
         assert _connections(after) == _connections(before)
 
-    def test_no_place_where_it_touches_something(self, design):
-        design.draw(SENSOR, {"action": "add_symbol", "lib_id": "Device:R", "x": 200, "y": 150}, {"action": "connect", "pins": ["R3.1"], "net": "A"})
-        with pytest.raises(EditError, match=r"R3\.1 would be joined with|would be joined with R3\.1"):
-            place = next(s for s in _symbols(design.path) if s.reference == "R1").position
-            design.change({"action": "move_symbol", "reference": "R3", "x": place.x / 1e6, "y": place.y / 1e6})
+    def test_it_goes_beside_a_place_where_it_touches_something(self, design):
+        before = design.draw(SENSOR, {"action": "add_symbol", "lib_id": "Device:R", "x": 200, "y": 150}, {"action": "connect", "pins": ["R3.1"], "net": "A"})
+        place = next(s for s in _symbols(design.path) if s.reference == "R1").position
+        draft, after = design.change({"action": "move_symbol", "reference": "R3", "x": place.x / 1e6, "y": place.y / 1e6}, nets=[])
+        assert "as its pins would touch something at" in draft.sentences[0]
+        assert _connections(after) == _connections(before)
+        now = next(s for s in _symbols(design.path) if s.reference == "R3").position
+        assert 0 < abs(now.x - place.x) + abs(now.y - place.y) < 40e6
 
     def test_another_regulator(self, design):
         before = design.draw(SUPPLY)

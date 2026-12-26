@@ -132,6 +132,8 @@ export interface DraftSummary {
   check: 'ERC' | 'DRC';
   /** The last entry may be text such as "3 more". */
   new_issues: (DraftIssue | string)[];
+  /** New findings of a kind that the design is full of already, such as "3 x Symbol pin or wire end off connection grid". */
+  usual_issues?: string[];
   /** What KiAssist's own rules find that was not there before, such as an LED without a resistor. */
   design_issues?: DesignIssue[];
   /** How the changes came about: what was assumed or calculated, and from which source. */
