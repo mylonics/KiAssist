@@ -14,6 +14,8 @@ import logging
 import os
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -57,6 +59,8 @@ _AMOUNT = re.compile(r"(\d+(?:\.\d+)?\s?[pnuµμmkMG]?)(Ω|F|H)(?![A-Za-z])")
 KNOWN_PART = "C1525"
 _MAX_AGE = timedelta(days=1)
 _SUGGESTIONS = 3
+#: How many answers to wait for at the same time.
+_SIDE_BY_SIDE = 4
 
 
 @dataclass(frozen=True)
@@ -197,9 +201,15 @@ class Bom:
         total = sum(cost for cost in costs if cost is not None)
         unknown = [reference for line, cost in zip(self.lines, costs) if cost is None for reference in line.references]
         times = [line.offer.checked for line in self.lines if line.offer]
+        # Else whoever reads this adds up the lines again to say what can really be bought there.
+        short = [(line, cost) for line, cost in zip(self.lines, costs) if cost and not line.enough_stock(self.boards)]
+        lacking = {"not_enough_stock": {
+            "references": [reference for line, _ in short for reference in line.references],
+            "cost": round(sum(cost for _, cost in short), 2), "note": "JLCPCB has too few of them. Their cost is in the total.",
+        }} if short else {}
         return {
             "currency": "USD", "total": round(total, 2), "per_board": round(total / self.boards, 4),
-            "complete": not unknown, "without_price": unknown,
+            "complete": not unknown, "without_price": unknown, **lacking,
             "not_basic": sum(1 for line in self.lines if line.offer and not line.offer.basic),
             "checked": min(times, default=""),
             "note": "Parts only. Shipping, assembly and JLCPCB's fee for each kind of part that is not basic "
@@ -218,6 +228,35 @@ class Bom:
         if self.has_offers:
             found["cost"] = self.cost()
         return found
+
+    def brief(self) -> Dict[str, Any]:
+        """The same as :meth:`to_dict` for a model: without what is empty and what the other fields say already.
+
+        The list of a design with 84 lines and prices is half as long, and is read in one go more often.
+        """
+        found = self.to_dict()
+        for line in found["lines"]:
+            offer = line.get("offer", {})
+            for one in (offer, *line.get("suggestions", ())):
+                for name in ("prices", "checked", "url", "package"):
+                    one.pop(name, None)
+            for name in ("lcsc", "mpn", "manufacturer"):
+                if offer.get(name) == line[name]:
+                    del line[name]
+            if line["status"] == "found":
+                del line["status"]
+            if offer.get("enough_stock"):
+                del offer["enough_stock"]  # the lines with too few have a note
+            if offer.get("min_quantity", 0) <= line["needed"]:
+                offer.pop("min_quantity", None)
+        # That nothing is missing is worth saying.
+        return {**_without_empty(found), "missing": found["missing"]}
+
+
+def _without_empty(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {name: _without_empty(inner) for name, inner in value.items() if inner not in ("", [], None)}
+    return [_without_empty(inner) for inner in value] if isinstance(value, list) else value
 
 
 def listed(references: Sequence[str], most: int = 12) -> str:
@@ -350,6 +389,8 @@ class _Answers:
         self._file = (project_dir / ".kiassist" if project_dir else kiassist_home()) / "offers.json"
         self._known = self._read()
         self._reachable = True
+        #: Several searches run side by side.
+        self._changing = threading.Lock()
 
     def _read(self) -> Dict[str, Any]:
         try:
@@ -391,13 +432,31 @@ class _Answers:
             rows = jlcpcb_parts(search, limit)
             if not rows:  # also when the request failed
                 self.stop_if_asked()
-                self._reachable = bool(jlcpcb_parts(KNOWN_PART, 1))
+                with self._changing:
+                    self._reachable = self._reachable and bool(jlcpcb_parts(KNOWN_PART, 1))
                 if not self._reachable:
                     return None
-            self._known[key] = {"checked": datetime.now(timezone.utc).isoformat(timespec="seconds"), "parts": rows}
-            self._write()
+            with self._changing:
+                self._known[key] = {"checked": datetime.now(timezone.utc).isoformat(timespec="seconds"), "parts": rows}
+                self._write()
         answer = self._known[key]
         return [offer_of(row, answer["checked"]) for row in answer["parts"]]
+
+    def ask_all(self, searches: Sequence[Tuple[str, int]], progress: Optional[Callable[[str], None]] = None) -> None:
+        """Ask for several searches, each with its limit, at the same time.  :meth:`ask` then has their answers."""
+        left = [(search, limit) for search, limit in dict.fromkeys(searches) if not self.has(search)]
+        if progress and left:
+            progress(f"Asking JLCPCB for {'stock and prices' if len(left) > 1 else left[0][0]}")
+        pool = ThreadPoolExecutor(_SIDE_BY_SIDE, thread_name_prefix="jlcpcb")
+        try:
+            asked = [pool.submit(copy_context().run, self.ask, search, limit) for search, limit in left]
+            for number, answer in enumerate(as_completed(asked), start=1):
+                answer.result()
+                if progress and number < len(left):
+                    progress(f"Asking JLCPCB for stock and prices, {number} of {len(left)} parts done")
+                self.stop_if_asked()
+        finally:  # whoever stops it does not wait for the answers that are on their way
+            pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _fresh(checked: str) -> bool:
@@ -437,9 +496,8 @@ def add_offers(
     _check_boards(boards)
     bom.boards, answers = boards, _Answers(bom.project_dir, cancel)
     searches = [(line, search) for line in bom.lines if (search := _search_of(line, suggest))]
-    for number, (line, search) in enumerate(searches, start=1):
-        if progress and not answers.has(search):
-            progress(f"Asking JLCPCB for {search} ({number} of {len(searches)})")
+    answers.ask_all([(search, 10 if line.has_part_number else 20) for line, search in searches], progress)
+    for line, search in searches:
         if line.has_part_number:
             _find_offer(line, boards, answers.ask(search))
         elif found := answers.ask(search, 20):

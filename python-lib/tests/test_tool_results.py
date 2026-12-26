@@ -54,6 +54,10 @@ def test_list_keeps_whole_records_and_counts(limit):
     page = shown["_pages"][0]
     assert page["path"] == "data.symbols"
     assert (page["offset"], page["returned"], page["total"]) == (0, len(records), 300)
+    # A model gave a list without its last lines although the numbers said so.
+    assert page["note"].startswith(f"{300 - len(records)} more are not shown. Get them with tool_result_page")
+    last = pager.page(page["result_id"], page["path"], 299)["_pages"][0]
+    assert last["next_offset"] is None and "note" not in last
     assert _collect(pager, text) == _symbols(300)["data"]["symbols"]
 
 

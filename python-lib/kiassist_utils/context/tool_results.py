@@ -43,7 +43,7 @@ PAGE_TOOL_SCHEMA: Dict[str, Any] = {
 }
 
 #: Room kept for the ``_pages`` entry itself.
-_PAGE_NOTE_CHARS = 220
+_PAGE_NOTE_CHARS = 330
 
 _Path = Tuple[Any, ...]
 
@@ -266,6 +266,9 @@ def _window(node: Any, path: str, offset: int, room: int) -> Tuple[Any, Dict[str
     }
     if note:
         page["note"] = note
+    elif left := len(items) - end:
+        # The numbers alone were not enough: a parts list was given without its last lines.
+        page["note"] = f"{left} more {'is' if left == 1 else 'are'} not shown. Get them with {PAGE_TOOL_NAME} if the user asked for all, or about one of them."
     return _join(node, taken), page
 
 
