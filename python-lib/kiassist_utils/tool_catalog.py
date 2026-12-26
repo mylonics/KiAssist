@@ -99,14 +99,11 @@ GROUPS: Dict[str, ToolGroup] = {
     "symbol_library": ToolGroup(
         "read, create and change symbols in .kicad_sym libraries",
         ("symbol_lib_list_libraries", "symbol_lib_open", "symbol_lib_get_symbol",
-         "symbol_lib_create_symbol", "symbol_lib_modify_symbol", "symbol_lib_add_pin",
-         "symbol_lib_bulk_update", "symbol_lib_delete_symbol"),
+         "symbol_lib_create_symbol", "symbol_lib_modify_symbol", "symbol_lib_delete_symbol"),
     ),
     "footprint_library": ToolGroup(
         "read, create and change footprints (.kicad_mod)",
-        ("footprint_list_libraries", "footprint_open", "footprint_get_details",
-         "footprint_create", "footprint_modify", "footprint_add_pad", "footprint_remove_pad",
-         "footprint_renumber_pads"),
+        ("footprint_list_libraries", "footprint_get_details", "footprint_create", "footprint_modify"),
     ),
     "part_import": ToolGroup(
         "find a part by what it has to do, with stock and price; look up a part number and import its symbol, "

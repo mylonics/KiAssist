@@ -155,8 +155,25 @@ def test_bare_numbers(tmp_path):
     pins = {"PB5": "/LED", "PC0": "/POT", "PD0": "/A", "PD1": "/B"}
     uno = firmware_check(_circuit("ATmega328P-AU", pins), tmp_path)
     assert [line["gpio"] for line in uno["same"]] == ["PB5", "PC0"] and uno["result"] == "matches"
-    other = firmware_check(_circuit("ATmega2560", pins), tmp_path)
+    assert "Arduino Uno" in uno["numbers"]
+    # The cores of this one count in two directions.
+    other = firmware_check(_circuit("ATtiny84A", pins), tmp_path)
     assert other["not_understood"] == ["a.ino:1: ledPin = 13", "a.ino:2: POT_PIN = A0"] and not other["same"]
+    assert other["result"] == "nothing was compared" and "numbers" not in other
+    (tmp_path / "a.ino").write_text("#define LED_PIN 1\n#define FAN_PIN PB0\n#define KEY_PIN 77\n", encoding="utf-8")
+    pins = {"PB1": "/LED", "PB0": "/FAN", "PB3": "/A", "PB4": "/B"}
+    some = firmware_check(_circuit("ATtiny85-20S", pins), tmp_path)
+    assert len(some["same"]) == 2 and some["result"] == "only a part was compared"
+
+
+@pytest.mark.parametrize(("controller", "number", "gpio"), [
+    ("ATtiny85-20S", "A1", "PB2"), ("ATmega32U4-AU", "13", "PC7"), ("ATmega32U4-AU", "A5", "PF0"), ("ATmega2560-16AU", "13", "PB7"),
+    ("ATmega2560-16AU", "53", "PB0"), ("ATmega2560-16AU", "A15", "PK7"), ("ATmega328P", "19", "PC5"),
+])
+def test_numbers_of_an_arduino(tmp_path, controller, number, gpio):
+    _files(tmp_path, a_dot_ino=f"#define LED_PIN {number}\n")
+    pins = {"PA0": "/A", "PA1": "/B", "PA2": "/C", gpio: "/LED"}
+    assert [line["gpio"] for line in firmware_check(_circuit(controller, pins), tmp_path)["same"]] == [gpio]
 
 
 def test_which_controller(tmp_path):

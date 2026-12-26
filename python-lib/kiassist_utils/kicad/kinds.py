@@ -244,6 +244,37 @@ def fets(part: Part) -> List[Fet]:
     return [Fet(part, gate, source, drain) for gate, source, drain in ends if gate and source and drain]
 
 
+@dataclass(frozen=True)
+class Amplifier:
+    """One operational amplifier, of the one to four in a part."""
+
+    part: Part
+    output: Pin
+    plus: Pin
+    minus: Pin
+
+
+_OP_AMP = re.compile(r"Amplifier_Operational:|\bop-?\s?amps?\b|operational amp", re.IGNORECASE)
+_AMPLIFIER_PIN = re.compile(r"([A-D1-4]?)(?:IN)?([+-])(?:IN)?([A-D1-4]?)|([A-D1-4]?)OUT([A-D1-4]?)|")
+
+
+def amplifiers(part: Part) -> List[Amplifier]:
+    """Return the operational amplifiers in *part*, whether each has a unit of its own or all are in one box."""
+    if kind_of(part) != "ic" or not _OP_AMP.search(f"{part.lib_id} {described(part)}"):
+        return []
+    found: Dict[Tuple[int, str], Dict[str, List[Pin]]] = {}
+    for pin in part.pins:
+        match = _AMPLIFIER_PIN.fullmatch(pin_name(pin))
+        # An output often has no name.
+        if match and (match[2] or pin.kind == "output"):
+            letter = next(filter(None, (match[1], match[3], match[4], match[5])), "")
+            found.setdefault((pin.unit, letter), {}).setdefault(match[2] or "out", []).append(pin)
+    return [
+        Amplifier(part, pins["out"][0], pins["+"][0], pins["-"][0]) for pins in found.values()
+        if sorted(pins) == ["+", "-", "out"] and all(len(some) == 1 for some in pins.values())
+    ]
+
+
 # ------------------------------------------------------------------ nets
 
 #: Words that make a net a signal, or the inside of a regulator, whatever voltage it names.

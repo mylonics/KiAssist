@@ -54,6 +54,7 @@ class Pin:
     name: str = ""
     kind: str = "passive"  #: one of the values of ``_PIN_KINDS``
     net: str = ""  #: empty when nothing is connected
+    unit: int = 1  #: of the symbol that it is drawn at
 
     @property
     def id(self) -> str:
@@ -220,7 +221,7 @@ def circuit_of(schematic: Any) -> Circuit:
         ),)
         known = {pin.number for pin in part.pins}
         part.pins += [
-            Pin(reference, pin.number, pin.name.strip("~"), _PIN_KINDS.get(pin.electrical_type, "unspecified"), net)
+            Pin(reference, pin.number, pin.name.strip("~"), _PIN_KINDS.get(pin.electrical_type, "unspecified"), net, symbol.unit or 1)
             for pin, net in placed if pin.number not in known
         ]
     for part in parts.values():
@@ -334,7 +335,7 @@ def rough_circuit(design: Design) -> Circuit:
             part.places += (Place(name, at.x, at.y, round(at.angle), symbol.unit),)
             known = {pin.number for pin in part.pins}
             part.pins += [
-                Pin(part.reference, pin.number, pin.name.strip("~"), pin.type, net_of.get(f"{part.reference}:{pin.number}", ""))
+                Pin(part.reference, pin.number, pin.name.strip("~"), pin.type, net_of.get(f"{part.reference}:{pin.number}", ""), symbol.unit)
                 for pin in sheet.pins_of(symbol) if pin.number not in known
             ]
     for part in parts.values():

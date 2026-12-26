@@ -9,6 +9,8 @@ Everything that talks to KiCad itself lives in this package:
   :mod:`~kiassist_utils.kicad.board_edits` make the edits a model asks for,
   the latter with :mod:`~kiassist_utils.kicad.board_making` (outline, holes, zones) and
   :mod:`~kiassist_utils.kicad.repeat_layout`.
+* :mod:`~kiassist_utils.kicad.arrange` finds places for the parts of a board and
+  :mod:`~kiassist_utils.kicad.reference_texts` for the references beside them.
 * :mod:`~kiassist_utils.kicad.layout` chooses where the parts of a new circuit go and
   :mod:`~kiassist_utils.kicad.legibility` finds what is hard to read.
 * :mod:`~kiassist_utils.kicad.circuit` reads the parts of a schematic and its nets,

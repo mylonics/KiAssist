@@ -1055,16 +1055,17 @@ class TestToolDispatch:
     def test_library_from_creation_to_reading(self, api, tmp_path):
         library = str(tmp_path / "mine.kicad_sym")
         for name, more in (
-            ("symbol_lib_create_symbol", {"name": "REG"}),
-            ("symbol_lib_add_pin", {
-                "symbol_name": "REG", "pin_number": "1", "pin_name": "IN", "electrical_type": "power_in",
-                "x": -5.08, "y": 0,
+            ("symbol_lib_create_symbol", {
+                "name": "REG", "pins": [{"number": "1", "name": "IN", "type": "power_in"}],
+            }),
+            ("symbol_lib_modify_symbol", {
+                "name": "REG", "add_pins": [{"number": "2", "name": "OUT", "type": "power_out"}],
             }),
         ):
             result, is_error = self._run(api, name, path=library, **more)
             assert not is_error, result
         result, _ = self._run(api, "symbol_lib_get_symbol", path=library, name="REG")
-        assert [pin["name"] for pin in result["data"]["pins"]] == ["IN"]
+        assert [pin["name"] for pin in result["data"]["pins"]] == ["IN", "OUT"]
 
     def test_error_of_a_tool_reaches_the_model(self, api):
         result, is_error = self._run(api, "schematic_open", path="/nonexistent/a.kicad_sch")

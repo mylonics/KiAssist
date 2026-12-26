@@ -8,17 +8,19 @@ in millimetres from the corner of the page, as KiCad shows them.
 from __future__ import annotations
 
 from collections import Counter
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from ..cancellation import Cancelled, is_cancelled
 from ..kicad_parser.models import Position
-from ..kicad_parser.pcb import PCBBoard
+from ..kicad_parser.pcb import PCBBoard, PCBFootprint
+from .arrange import EDGES, arrange
 from .board_making import add_keepout, add_mounting_holes, add_outline, add_zone, fit_enclosure, parts_outside
 from .board_rules import RULE_EDITS, RuleEditor
 from .board_space import free_space
 from .changeset import sheet_key
 from .circuit import reference_key
 from .geometry import MM, mm
+from .reference_texts import place_references
 from .repeat_layout import repeat_layout
 from .router import route
 from .schematic_edits import EditError, check_edit
@@ -27,6 +29,8 @@ from .session import KiCadError
 #: ``action: (required, optional)`` keys.
 EDITS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
     "move_footprint": (("reference",), ("x", "y", "near", "rotation", "side")),
+    "arrange": ((), ("references", "edges", "spacing")),
+    "place_references": ((), ("references",)),
     "add_footprint": (("lib_id",), ("x", "y", "near", "rotation", "side", "reference")),
     "add_track": (("points",), ("layer", "net", "width")),
     "set_track_width": (("width",), ("nets", "ids")),
@@ -51,6 +55,8 @@ _SIDES = ("front", "back")
 _OUTLINES = ("add_outline", "fit_enclosure")
 #: How much farther from its pin a part may go to keep clear of tracks.
 _DETOUR_MM = 1.0
+#: How many capacitors are named with their pins.
+_SHOWN = 40
 
 
 class BoardEditor:
@@ -60,6 +66,9 @@ class BoardEditor:
         self._board = board
         #: Things the user should know that are not errors.
         self.notes: List[str] = []
+        #: The parts that a change of this draft put somewhere, and if the board had no outline before it.
+        self._moved: Set[str] = set()
+        self._was_empty = False
         self._forget()
         rules = RuleEditor(board, self._net, self.notes)
         self._handlers: Dict[str, Callable[..., str]] = {
@@ -71,6 +80,7 @@ class BoardEditor:
         from kipy.errors import KiCadError as KipyError
 
         done = []
+        outlined = not any(edit.get("action") in _OUTLINES for edit in edits if isinstance(edit, dict)) or bool(self._board_now().outline)
         for number, edit in enumerate(edits, start=1):
             if is_cancelled():
                 raise Cancelled("Stopped by the user.")
@@ -83,6 +93,8 @@ class BoardEditor:
                 raise EditError(f"Change {number} ({action}): {reason}") from None
             if edit["action"] != "move_footprint":
                 self._forget()
+            if edit["action"] in _OUTLINES:
+                self._was_empty |= not outlined
         # Often the parts are moved into a new outline by the changes after it.
         if any(edit["action"] in _OUTLINES for edit in edits) and (outside := parts_outside(self._board)):
             self.notes.append(outside)
@@ -209,12 +221,94 @@ class BoardEditor:
             footprint.orientation = Angle.from_degrees(rotation)
         now = (self._board.update_items(footprint) or [footprint])[0]
         self._follow(now)
+        self._moved.add(now.id.value)
         if attached:
             ends = "1 track end" if attached == 1 else f"{attached} track ends"
             self.notes.append(f"Tracks do not follow {reference}; {ends} stayed where its pads were.")
         turned = f", turned to {now.orientation.degrees:g}°" if rotation is not None else ""
         flipped = f", on the {_side(now)}" if side is not None else ""
         return f"Move {reference} to {mm(now.position.x)}, {mm(now.position.y)}{turned}{flipped}{beside}"
+
+    def _arrange(self, references: Any = (), edges: Any = None, spacing: Optional[float] = None) -> str:
+        from kipy.geometry import Angle, Vector2
+
+        if edges is not None and not isinstance(edges, dict):
+            raise EditError('edges is an object such as {"J1": "left"}.')
+        if spacing is not None and (isinstance(spacing, bool) or not isinstance(spacing, (int, float)) or not 0 <= spacing <= 20):
+            raise EditError("spacing must be a number of millimetres.")
+        if isinstance(references, str) and references not in ("", "all"):
+            references = [references]
+        board = self._board_now()
+        if isinstance(references, (list, tuple)) and references:
+            parts = [self._footprint(str(reference)) for reference in dict.fromkeys(references)]
+            _check_locked(parts)
+        else:
+            chosen = {part.uuid for part in self._to_arrange(board, everything=references == "all" or self._was_empty)}
+            chosen |= {self._footprint(str(reference)).id.value for reference in edges or {}}
+            parts = [part for part in self._footprints() if part.id.value in chosen and not part.locked]
+            if not parts:
+                raise EditError(
+                    'All parts are inside the outline, so it is not clear which ones to move. Give their references, or "all".'
+                )
+        by_name = {_reference(part): part for part in parts}
+        try:
+            found = arrange(board, list(by_name), edges, spacing)
+        except KiCadError as exc:
+            raise EditError(str(exc)) from None
+        ends = sum(self._attached(by_name[place.reference]) for place in found.places)
+        for place in found.places:
+            part = by_name[place.reference]
+            part.position = Vector2.from_xy(round(place.x * MM), round(place.y * MM))
+            part.orientation = Angle.from_degrees(place.rotation)
+            self._moved.add(part.id.value)
+        self._board.update_items([by_name[place.reference] for place in found.places])
+        self._put_references({by_name[place.reference].id.value for place in found.places})
+        if ends:
+            self.notes.append(f"Tracks do not follow the parts; {ends} track ends stayed where their pads were.")
+        if found.missing:
+            self.notes.append(
+                f"There is no room for {', '.join(found.missing)} on their side of the board, so they stay where they are. "
+                "The board can be larger, some parts can go on the back, or spacing can be smaller."
+            )
+        placed = [place.reference for place in found.places]
+        names = ", ".join(placed) if len(placed) <= _SHOWN else f"{len(placed)} parts"
+        said = [f"Arrange {names}, {found.spacing:g} mm apart"]
+        said += [f"{', '.join(found.edges[edge])} at the {edge} edge" for edge in EDGES if edge in found.edges]
+        said += [f"{name} {far:g} mm from {pin}" for name, pin, far in found.capacitors[:_SHOWN]]
+        if len(found.capacitors) > _SHOWN:
+            said.append(f"and {len(found.capacitors) - _SHOWN} more capacitors at their pins")
+        return "; ".join(said)
+
+    def _place_references(self, references: Sequence[str] = ()) -> str:
+        if isinstance(references, str):
+            references = [references] if references and references != "all" else []
+        chosen = {self._footprint(str(reference)).id.value for reference in references} or None
+        if not (count := self._put_references(chosen)):
+            raise EditError("None of these parts shows its reference on the silkscreen.")
+        whose = f"of {', '.join(references)}" if chosen and len(chosen) <= _SHOWN else f"of {count} parts"
+        return f"Move the reference{'s' if count > 1 else ''} {whose} to free places beside the parts"
+
+    def _put_references(self, ids: Optional[Set[str]] = None) -> int:
+        """Move the references of the parts *ids*, or of all, to where they can be read."""
+        self._forget()  # the parts may just have been moved
+        count, covered = place_references(self._board, self._board_now(), ids)
+        if covered:
+            self.notes.append(f"No free place was found for the reference{'s' if len(covered) > 1 else ''} {', '.join(covered[:_SHOWN])}.")
+        return count
+
+    def _to_arrange(self, board: PCBBoard, everything: bool) -> List[PCBFootprint]:
+        """Return the parts that nobody has placed yet, or all but those that this draft placed."""
+        count = Counter(part.reference for part in board.footprints)
+        # A hole or a logo is where it is for a reason, and has no connections that say where else.
+        free = [
+            part for part in board.footprints
+            if part.uuid not in self._moved and part.reference and count[part.reference] == 1 and not part.board_only
+            and any(pad.net for pad in part.pads) and "MountingHole" not in part.name
+        ]
+        if everything or not board.edge:
+            return free
+        xs, ys = [point.x for point in board.edge], [point.y for point in board.edge]
+        return [part for part in free if not (min(xs) < part.middle().x < max(xs) and min(ys) < part.middle().y < max(ys))]
 
     def _free_place(
         self, near: str, part: str, name: str, x: Optional[float], y: Optional[float], rotation: Optional[float],

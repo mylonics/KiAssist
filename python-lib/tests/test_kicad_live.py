@@ -326,18 +326,26 @@ class TestLibraries:
     def test_new_library_is_one_that_kicad_loads(self, tmp_path):
         """Every save is checked by KiCad, so success means that it loads."""
         path = str(tmp_path / "mine.kicad_sym")
-        assert _call("symbol_lib_create_symbol", path=path, name="REG", reference="U", value="REG")["status"] == "ok"
-        pin = {"path": path, "symbol_name": "REG", "pin_number": "1", "pin_name": "IN"}
-        assert _call("symbol_lib_add_pin", **pin, electrical_type="power_in")["status"] == "ok"
+        pins = [{"number": "1", "name": "IN", "type": "power_in"}, {"number": "2-3", "name": "OUT", "type": "power_out"}]
+        assert _call("symbol_lib_create_symbol", path=path, name="REG", pins=pins)["status"] == "ok"
+        more = [{"number": str(n), "name": f"IO{n}", "type": "bidirectional"} for n in range(4, 14)]
+        assert _call("symbol_lib_modify_symbol", path=path, name="REG", add_pins=more, remove_pins=["3"])["status"] == "ok"
+
+    def test_new_footprint_is_one_that_kicad_loads(self, tmp_path):
+        path = str(tmp_path / "mine.pretty" / "SO4.kicad_mod")
+        pads = [
+            {"numbers": "1-2", "x": -2, "y": -0.6, "pitch_y": 1.2, "width": 1, "height": 0.5},
+            {"numbers": "3-4", "x": 2, "y": 0.6, "pitch_y": -1.2, "width": 1.2, "height": 0.8, "drill": 0.4},
+        ]
+        assert _call("footprint_create", path=path, name="SO4", pads=pads, body=[3, 2.4])["status"] == "ok"
+        change = [{"numbers": "1-2", "outside": 0.3, "shape": "rect"}]
+        assert _call("footprint_modify", path=path, pads=change, body=[3.2, 2.6])["status"] == "ok"
 
     def test_change_that_kicad_cannot_load_is_refused(self, tmp_path):
-        path = tmp_path / "mine.kicad_sym"
-        _call("symbol_lib_create_symbol", path=str(path), name="REG", reference="U", value="REG")
+        path = tmp_path / "broken.kicad_mod"
+        path.write_text('(footprint "X" (version 20241229) (generator "x") (layer "F.Cu") (pad "1" magic rect (at 0 0) (size 1 1)))')
         before = path.read_bytes()
-        result = _call(
-            "symbol_lib_add_pin", path=str(path), symbol_name="REG", pin_number="1", pin_name="IN",
-            electrical_type="made_up",
-        )
+        result = _call("footprint_modify", path=str(path), tags="more")
         assert result["status"] == "error" and path.read_bytes() == before
 
     def test_library_with_pin_ids_is_repaired(self, tmp_path):

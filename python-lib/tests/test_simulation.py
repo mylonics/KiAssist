@@ -136,6 +136,10 @@ def test_low_pass(tmp_path):
         assert level == pytest.approx(20 * math.log10(abs(expected)), abs=0.02)
         assert phase == pytest.approx(math.degrees(math.atan(-hertz / cutoff)), abs=0.1)
 
+    at_one = simulate(schematic, "ac", ["OUT"], sources={"IN": "AC 1"}, from_hz="10kHz", to_hz=10e3)
+    assert at_one["summary"] == ["OUT is at -16.07 dB and -81° at 10kHz"] and not at_one["curves"]
+    assert at_one["results"]["OUT"]["db"] == pytest.approx(20 * math.log10(abs(1 / (1 + 1j * 10e3 / cutoff))), abs=0.01)
+
     answer = simulate(schematic, "transient", ["OUT"], sources={"IN": "PULSE(0 1 0 1n 1n 1 2)"}, time="500us")
     for seconds, volts in answer["results"]["OUT"]["points_s_v"]:
         assert volts == pytest.approx(1 - math.exp(-seconds / 1e-4), abs=0.001)
@@ -154,6 +158,7 @@ def test_low_pass(tmp_path):
         ({"sources": None}, "Nothing feeds"),
         ({"sources": {"IN": "1\n.control\nshell ls"}}, "is not understood"),
         ({"sources": {"IN": 1}, "analysis": "ac", "probes": ["OUT"]}, "No source has an AC part"),
+        ({"sources": {"IN": "AC 1"}, "analysis": "ac", "probes": ["OUT"], "from_hz": 2, "to_hz": 1}, "to_hz must be higher"),
         ({"analysis": "transient", "probes": ["OUT"]}, "time must be more than 0"),
         ({"sources": {"IN": "SIN(0 1 10M)"}, "analysis": "transient", "probes": ["OUT"], "time": 1}, "too long"),
         ({"leave_out": ["R9"]}, "no part 'R9'"), ({"leave_out": ["R1", "C1"]}, "no parts that can be simulated"),

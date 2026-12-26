@@ -568,6 +568,8 @@ def _summary(analysis: str, probe: str, found: Any) -> str:
     if analysis == "transient":
         start, end, low, high, mean = (format_value(found[k], unit) for k in ("start", "end", "min", "max", "average"))
         return f"{probe} starts at {start} and ends at {end}. It stays between {low} and {high}, {mean} on average"
+    if "db" in found:
+        return f"{probe} is at {round(found['db'], 2) + 0:g} dB and {round(found['degrees'], 1) + 0:g}° at {format_value(found['hz'], 'Hz')}"
     said = f"{probe} is highest at {format_value(found['max_at_hz'], 'Hz')} with {round(found['max_db'], 1) + 0:g} dB"
     cuts = [f"{format_value(hz, 'Hz')}" for key in ("low_cutoff_hz", "high_cutoff_hz") if (hz := found[key])]
     return said + (f", and 3 dB lower at {' and '.join(cuts)}" if cuts else ", without a 3 dB limit in this range")
@@ -590,6 +592,7 @@ def simulate(
                       ``"PULSE(0 5 0 1n 1n 1m 2m)"``, ``"AC 1"``.  ``M`` is a million and ``m`` a thousandth.
                       Supplies such as ``+5V`` are added by name.
         time:         Length of a transient simulation, for example ``"5ms"``.
+        from_hz:      First frequency of ``"ac"``; with the same as *to_hz* the answer is for this one.
         leave_out:    References of parts to simulate without.
         ideal_opamps: References of op-amps to put a simple model in for.
 
@@ -645,11 +648,11 @@ def simulate(
         command = f"tran {step:g} {length:g} 0 {step:g}"
     else:
         low, high, axis = _quantity(from_hz, "from_hz", "Hz"), _quantity(to_hz, "to_hz", "Hz"), "frequency"
-        if not low < high <= low * 1e12:
-            raise KiCadError("to_hz must be higher than from_hz.")
+        if not low <= high <= low * 1e12:
+            raise KiCadError("to_hz must be higher than from_hz, or the same for one frequency.")
         if not any(re.search(r"\bAC\b", line, re.IGNORECASE) for line in _elements(netlist.lines, "VI")):
             raise KiCadError('No source has an AC part. Give one to the input, for example sources {"/IN": "AC 1"}.')
-        command = f"ac dec 50 {low:g} {high:g}"
+        command = f"ac dec 50 {low:g} {high:g}" if low < high else f"ac lin 1 {low:g} {low:g}"
 
     found, messages = run_ngspice(
         netlist.lines, command, [*vectors.values(), *([axis] if axis else [])], timeout=timeout,
@@ -666,6 +669,11 @@ def simulate(
             results[probe] = _short(values[-1])
         elif analysis == "transient":
             results[probe], curves[probe] = _over_time(found[axis], values), _curve(found[axis], values)
+        elif len(values) == 1:
+            level, degrees = cmath.polar(complex(*values[0]))
+            results[probe] = {
+                "hz": _short(low), "db": round(20 * math.log10(max(level, 1e-20)), 3), "degrees": round(math.degrees(degrees), 2),
+            }
         else:
             results[probe], curves[probe] = _over_frequency([value[0] for value in found[axis]], values)
     loose = sorted({m[1] for text in messages if (m := re.search(r"singular matrix:\s+check node (\S+)", text))})

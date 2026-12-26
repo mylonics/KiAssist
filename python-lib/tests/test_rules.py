@@ -23,6 +23,8 @@ C1 = part("C1", "+3V3", "GND", value="100nF 16V")
 #: Brings in the supplies, so that no rule misses their source.
 J9 = part("J9", "+3V3", "+5V", "+12V", "-12V", "GND", lib_id="Connector:Conn_01x05")
 C5 = part("C5", "+5V", "GND", value="100nF 16V")
+#: So that every chip can have a capacitor of its own.
+MORE = [part(f"C{number}", net, "GND", value="100nF 16V") for number, net in ((97, "+3V3"), (98, "+3V3"), (99, "+1V8"))]
 
 
 def r(reference: str, a: str, b: str, value: str = "10k", **more):
@@ -39,6 +41,15 @@ def regulator(output: str, value: str = "TPS54331", feedback: str = "VSENSE"):
         part("U1", "VIN:power_in=+12V", "GND:power_in=GND", "PH:output=/PH", f"{feedback}:input=/FB", value=value),
         part("L1", "/PH", output, value="10uH"), r("R1", output, "/FB"),
         r("R2", "/FB", "GND", "3.24k"), part("C1", "+12V", "GND", value="10uF 25V"),
+    ]
+
+
+def amplifier(minus: str, plus: str):
+    """An amplifier with a gain of 11, if */FB* is its - input."""
+    return [
+        part("U1", "V+:power_in=+5V", "V-:power_in=GND", "~:output=/OUT", f"-:input={minus}", f"+:input={plus}",
+             lib_id="Amplifier_Operational:MCP6001"),
+        r("R1", "/OUT", "/FB", "100k"), r("R2", "/FB", "GND"), C5, part("J2", "/IN", "/OUT", lib_id="Connector:Conn_01x02"),
     ]
 
 
@@ -93,6 +104,17 @@ CASES = [
       r("R1", "/EN", "+3V3")],
      # Many regulators pull their enable pin up inside.
      [chip("U1", "EN:input=/EN", value="TPS54331"), part("C2", "/EN", "GND", value="10nF")]),
+    ("switched-off", "error",
+     [chip("U1", "EN:input=GND", value="AP2112K-3.3")],
+     [chip("U1", "EN:input=+3V3", value="AP2112K-3.3")],
+     # Of two channels one is not used, and a jumper can switch the other chip on.
+     [chip("U1", "EN1:input=+3V3", "EN2:input=GND"), chip("U2", "EN:input=/EN"), r("R1", "/EN", "GND"),
+      part("JP1", "/EN", "+3V3", lib_id="Jumper:Jumper_2_Open")]),
+    ("positive-feedback", "warning",
+     amplifier("/IN", "/FB"),
+     amplifier("/FB", "/IN"),
+     # The other way round for its current source, over the transistor.
+     [*amplifier("/IN", "/FB"), part("Q1", "B:input=/OUT", "C=+5V", "E=/IN", lib_id="Transistor_BJT:X")]),
     ("feedback-voltage", "error", regulator("+5V"), regulator("+3V3"), regulator("+5V", "XYZ1234", "FB")),
     ("capacitor-voltage", "error",
      [part("C2", "+12V", "GND", value="10uF 6.3V")],
@@ -103,6 +125,11 @@ CASES = [
      [chip("U1", supply="+5V"), C5],
      # The capacitor is behind the ferrite, at the chip.
      [chip("U1", supply="/VDDA"), part("FB1", "+5V", "/VDDA"), part("C5", "/VDDA", "GND", value="100nF")]),
+    ("shared-decoupling", "note",
+     [chip("U1", supply="+5V"), chip("U2", supply="+5V"), C5],
+     [chip("U1", supply="+5V"), chip("U2", supply="+5V"), C5, part("C6", "+5V", "GND", value="10uF 16V")],
+     # A part against ESD draws nothing.
+     [chip("U1", supply="+5V"), chip("U2", supply="+5V", value="USBLC6-2SC6"), C5]),
     ("unfed-supply", "warning",
      [chip("U1", supply="+1V8"), part("C6", "+1V8", "GND", value="100nF 16V")],
      [chip("U1", supply="+1V8"), part("C6", "+1V8", "GND", value="100nF 16V"), C5,
@@ -123,6 +150,10 @@ CASES = [
      [led("Net-(D1-A)", "GND"), r("R1", "+5V", "Net-(D1-A)", "1k")],
      # An LED driver sets the current itself.
      [led("+5V", "/LED1"), chip("U1", "OUT1:output=/LED1", value="TLC5947"), C1]),
+    ("led-current-limit", "error",
+     [led("/LED", "GND"), chip("U1", "PB1:bidirectional=/LED", value="ATtiny85")],
+     [led("Net-(D1-A)", "GND"), r("R1", "/LED", "Net-(D1-A)", "1k"), chip("U1", "PB1:bidirectional=/LED", value="ATtiny85")],
+     [led("/LED", "GND"), chip("U1", "P1:output=/LED", description="LED driver with constant current")]),
     ("led-current", "warning",
      [led("Net-(D1-A)", "GND", value="red"), r("R1", "+12V", "Net-(D1-A)", "100R")],
      [led("Net-(D1-A)", "GND", value="red"), r("R1", "+12V", "Net-(D1-A)", "2.2k")],
@@ -156,7 +187,8 @@ CASES = [
 
 def reviewed(parts):
     known = {one.reference for one in parts}
-    return check_circuit(circuit(*parts, *(one for one in (J9, C1) if one.reference not in known), supplies=("VBUS",)))
+    others = [one for one in (J9, C1, *MORE) if one.reference not in known]
+    return check_circuit(circuit(*parts, *others, supplies=("VBUS",)))
 
 
 @pytest.mark.parametrize("rule, severity, wrong, right, alike", CASES, ids=[case[0] for case in CASES])
@@ -223,6 +255,26 @@ def test_a_rating_with_little_margin_is_a_warning():
 def test_a_supply_with_two_spellings():
     parts = [chip("U1", supply="+3.3V"), part("C6", "+3.3V", "GND", value="100nF 16V")]
     assert "Maybe it is meant to be +3V3" in texts(parts, "unfed-supply")
+
+
+def test_the_level_that_stops_a_chip():
+    held = [chip("U1", "~{RESET}:input=/RESET"), r("R1", "/RESET", "GND")]
+    assert "U1.3 (RESET) is on /RESET, with nothing but a resistor" in texts(held, "switched-off")
+    assert "always high" in texts([chip("U1", "~{EN}:input=+3V3")], "switched-off")
+    # A plain name does not say which level stops it, and something can still release this one.
+    for parts in ([chip("U1", "SHDN:input=GND")], [*held, part("J2", "/RESET", "GND", lib_id="Connector:Conn_01x02")]):
+        assert reviewed(parts).findings == []
+
+
+def test_two_amplifiers_in_one_box():
+    def dual(minus, plus):
+        return [
+            part("U1", "V+:power_in=+5V", "V-:power_in=GND", "OUTA:output=/A", "-INA:input=/A", "+INA:input=/IN",
+                 "OUTB:output=/B", f"-INB:input={minus}", f"+INB:input={plus}", value="TLV9002", description="Dual op amp"),
+            r("R1", "/B", "/FB"), r("R2", "/FB", "GND"), C5, part("J2", "/IN", "/B", lib_id="Connector:Conn_01x02"),
+        ]
+    assert "U1.6 (OUTB) on /B reaches U1.8 (+INB) on /FB through R1" in texts(dual("/IN", "/FB"), "positive-feedback")
+    assert "Feedback of 2 amplifiers goes to the - input" in reviewed(dual("/FB", "/IN")).checked
 
 
 def test_a_crystal_and_its_capacitors():

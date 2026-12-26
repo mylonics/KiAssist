@@ -70,17 +70,7 @@ class TestSafeSave:
     def test_backup_created_on_footprint_mutation(self, tmp_fp: Path):
         bak = Path(str(tmp_fp) + ".bak")
         assert not bak.exists()
-        _call(
-            "footprint_add_pad",
-            path=str(tmp_fp),
-            number="88",
-            pad_type="smd",
-            shape="rect",
-            x=3.0,
-            y=3.0,
-            width=1.0,
-            height=1.0,
-        )
+        _call("footprint_modify", path=str(tmp_fp), add_pads=[{"numbers": "88", "x": 3, "y": 3, "width": 1}])
         assert bak.exists(), ".bak file should be created by _safe_save"
 
     def test_backup_created_on_sym_lib_mutation(self, tmp_sym: Path):
@@ -197,6 +187,7 @@ class TestSymbolLibCreateDeleteSymbol:
             "symbol_lib_create_symbol",
             path=str(tmp_sym),
             name="TEST_NEW_SYM",
+            pins=[{"number": "1", "name": "IN", "type": "input"}],
             properties={"Description": "A test symbol"},
         )
         assert create_result["status"] == "ok"
@@ -215,10 +206,11 @@ class TestSymbolLibCreateDeleteSymbol:
     def test_duplicate_create_error(self, tmp_sym: Path):
         lib_result = _call("symbol_lib_open", path=str(tmp_sym))
         existing_name = lib_result["data"]["symbols"][0]
-        result = _call(
-            "symbol_lib_create_symbol", path=str(tmp_sym), name=existing_name
-        )
-        assert result["status"] == "error"
+        pins = [{"number": "1", "name": "IN", "type": "input"}]
+        result = _call("symbol_lib_create_symbol", path=str(tmp_sym), name=existing_name, pins=pins)
+        assert result["status"] == "error" and "symbol_lib_modify_symbol" in result["message"]
+        result = _call("symbol_lib_create_symbol", path=str(tmp_sym), name=existing_name, pins=pins, replace=True)
+        assert result["data"]["replaced"] is True
 
 
 class TestSymbolLibModifySymbol:
@@ -243,32 +235,11 @@ class TestSymbolLibModifySymbol:
         assert result["status"] == "error"
 
 
-class TestSymbolLibAddPin:
-    def test_add_pin(self, tmp_sym: Path):
-        lib_result = _call("symbol_lib_open", path=str(tmp_sym))
-        name = lib_result["data"]["symbols"][0]
-        result = _call(
-            "symbol_lib_add_pin",
-            path=str(tmp_sym),
-            symbol_name=name,
-            pin_number="99",
-            pin_name="TEST_PIN",
-            electrical_type="input",
-            x=5.0,
-            y=5.0,
-        )
-        assert result["status"] == "ok"
-
-
-class TestSymbolLibBulkUpdate:
-    def test_bulk_update(self, tmp_sym: Path):
-        result = _call(
-            "symbol_lib_bulk_update",
-            path=str(tmp_sym),
-            properties={"Manufacturer": "ACME"},
-        )
-        assert result["status"] == "ok"
-        assert result["data"]["updated_count"] >= 1
+    def test_all_symbols_at_once(self, tmp_sym: Path):
+        result = _call("symbol_lib_modify_symbol", path=str(tmp_sym), name="*", properties={"Manufacturer": "ACME"})
+        assert result["data"]["symbols"] >= 1
+        pins = [{"number": "1", "type": "input"}]
+        assert _call("symbol_lib_modify_symbol", path=str(tmp_sym), name="*", pins=pins)["status"] == "error"
 
 
 class TestSymbolLibListLibraries:
@@ -285,23 +256,15 @@ class TestSymbolLibListLibraries:
 # ===========================================================================
 
 
-class TestFootprintOpen:
-    def test_success(self):
-        result = _call("footprint_open", path=str(FIXTURE_FP))
-        assert result["status"] == "ok"
-        assert "name" in result["data"]
-        assert "pad_count" in result["data"]
-
-    def test_not_found(self):
-        result = _call("footprint_open", path="/no/such/file.kicad_mod")
-        assert result["status"] == "error"
-
-
 class TestFootprintGetDetails:
     def test_pads_present(self):
         result = _call("footprint_get_details", path=str(FIXTURE_FP))
         assert result["status"] == "ok"
         assert isinstance(result["data"]["pads"], list)
+        assert result["data"]["pad_count"] == len(result["data"]["pads"]) and result["data"]["pads_reach"]["right"] > 0
+
+    def test_not_found(self):
+        assert _call("footprint_get_details", path="/no/such/file.kicad_mod")["status"] == "error"
 
 
 class TestFootprintCreate:
@@ -313,16 +276,19 @@ class TestFootprintCreate:
             name="NEW_FP",
             description="A test footprint",
             tags="test smd",
-            pads=[
-                {"number": "1", "type": "smd", "shape": "rect", "x": 0.0, "y": 0.0, "width": 1.5, "height": 1.0},
-                {"number": "2", "type": "smd", "shape": "rect", "x": 2.0, "y": 0.0, "width": 1.5, "height": 1.0},
-            ],
+            pads=[{"numbers": "1-2", "x": -1, "y": 0, "pitch_x": 2, "width": 1.5, "height": 1}],
         )
         assert result["status"] == "ok"
         # Verify the file was created and parses correctly
         verify = _call("footprint_get_details", path=dest)
         assert verify["status"] == "ok"
         assert verify["data"]["pad_count"] == 2
+
+    def test_one_that_is_there_is_kept(self, tmp_fp: Path):
+        before, pads = tmp_fp.read_bytes(), [{"numbers": "1", "x": 0, "y": 0, "width": 1}]
+        result = _call("footprint_create", path=str(tmp_fp), name="fp", pads=pads)
+        assert result["status"] == "error" and "footprint_modify" in result["message"] and tmp_fp.read_bytes() == before
+        assert _call("footprint_create", path=str(tmp_fp), name="fp", pads=pads, replace=True)["data"]["pad_count"] == 1
 
 
 class TestFootprintModify:
@@ -336,51 +302,13 @@ class TestFootprintModify:
         assert result["status"] == "ok"
 
 
-class TestFootprintAddRemovePad:
-    def test_add_pad(self, tmp_fp: Path):
+    def test_pads(self, tmp_fp: Path):
         before = _call("footprint_get_details", path=str(tmp_fp))["data"]["pad_count"]
-        result = _call(
-            "footprint_add_pad",
-            path=str(tmp_fp),
-            number="99",
-            pad_type="smd",
-            shape="rect",
-            x=10.0,
-            y=10.0,
-            width=1.0,
-            height=1.0,
-        )
-        assert result["status"] == "ok"
-        after = _call("footprint_get_details", path=str(tmp_fp))["data"]["pad_count"]
-        assert after == before + 1
-
-    def test_remove_pad(self, tmp_fp: Path):
-        # Add a pad first
-        _call(
-            "footprint_add_pad",
-            path=str(tmp_fp),
-            number="77",
-            pad_type="smd",
-            shape="rect",
-            x=5.0,
-            y=5.0,
-            width=1.0,
-            height=1.0,
-        )
-        result = _call("footprint_remove_pad", path=str(tmp_fp), number="77")
-        assert result["status"] == "ok"
-        assert result["data"]["removed"] is True
-
-    def test_remove_missing(self, tmp_fp: Path):
-        result = _call("footprint_remove_pad", path=str(tmp_fp), number="NOTEXIST")
-        assert result["status"] == "error"
-
-
-class TestFootprintRenumberPads:
-    def test_renumber(self, tmp_fp: Path):
-        result = _call("footprint_renumber_pads", path=str(tmp_fp), start=1)
-        assert result["status"] == "ok"
-        assert result["data"]["renumbered"] >= 1
+        more = [{"numbers": "98-99", "x": 10, "y": 10, "pitch_y": 2, "width": 1}]
+        assert _call("footprint_modify", path=str(tmp_fp), add_pads=more)["data"]["pad_count"] == before + 2
+        assert _call("footprint_modify", path=str(tmp_fp), remove_pads=["98"])["data"]["pad_count"] == before + 1
+        result = _call("footprint_modify", path=str(tmp_fp), remove_pads=["NOTEXIST"])
+        assert result["status"] == "error" and "99" in result["message"]
 
 
 class TestFootprintListLibraries:
@@ -817,7 +745,7 @@ class TestLibrarySearch:
 
 class TestBakRotationRetention:
     def _save(self, path: Path) -> None:
-        assert _call("symbol_lib_bulk_update", path=str(path), properties={"MPN": "X"})["status"] == "ok"
+        assert _call("symbol_lib_modify_symbol", path=str(path), name="*", properties={"MPN": "X"})["status"] == "ok"
 
     def test_creates_canonical_and_rotated_bak(self, tmp_sym: Path):
         self._save(tmp_sym)
@@ -873,7 +801,7 @@ class TestLibraryIsCheckedByKiCad:
 
     def test_refused_change_leaves_the_file(self, tmp_sym: Path, refusing):
         before = tmp_sym.read_bytes()
-        result = _call("symbol_lib_bulk_update", path=str(tmp_sym), properties={"MPN": "X"})
+        result = _call("symbol_lib_modify_symbol", path=str(tmp_sym), name="*", properties={"MPN": "X"})
         assert result["status"] == "error" and "left as it was" in result["message"]
         assert tmp_sym.read_bytes() == before
 
@@ -891,6 +819,7 @@ class TestToolsChangeTheFile:
 
     def test_add_pin(self, tmp_sym: Path):
         count = len(self._symbol(tmp_sym, "R")["pins"])
-        _call("symbol_lib_add_pin", path=str(tmp_sym), symbol_name="R", pin_number="9", pin_name="X", electrical_type="passive")
+        more = [{"number": "9", "name": "X", "type": "passive"}]
+        _call("symbol_lib_modify_symbol", path=str(tmp_sym), name="R", add_pins=more)
         pins = self._symbol(tmp_sym, "R")["pins"]
         assert len(pins) == count + 1 and pins[-1]["number"] == "9"

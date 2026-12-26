@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from pathlib import Path
 
@@ -136,8 +137,9 @@ class TestInstructionsAreUpToDate:
     def test_names_in_code_marks_exist(self, name):
         known = {*RULES, *CHAT_TOOLS, *GROUPS, "lib_id", "new_issues", "fixed_issues", "not_checked", "hard_to_read", "power_in", "power_out",
                  "open_collector", "no_connect", "near", "name", "kind", "footprint", "tracks_of", "references", "between_copper", "coplanar_gap"}
+        arguments = {key for tool in asyncio.run(mcp_server.mcp.list_tools()) for key in tool.inputSchema["properties"]}
         used = set(re.findall(r"`([a-z]+(?:_[a-z]+)+)`", self.TEXTS[name]))
-        assert used <= known | self.ACTIONS | set(HINTS)
+        assert used <= known | self.ACTIONS | set(HINTS) | arguments
 
     def test_names_in_the_hints_for_checks_exist(self):
         used = set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", " ".join(HINTS.values())))

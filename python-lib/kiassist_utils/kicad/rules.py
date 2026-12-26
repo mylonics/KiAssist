@@ -16,7 +16,7 @@ from .bench import measuring_points, programming_access
 from .circuit import Circuit, Part, Pin
 from .findings import Finding, Report
 from .kinds import (
-    Fet, Link, capacitors_on, chip_size, described, devices, fets, is_rail, is_reference, joined, kind_of,
+    Amplifier, Fet, Link, amplifiers, capacitors_on, chip_size, described, devices, fets, is_rail, is_reference, joined, kind_of,
     leaves_board, led_poles, library_name, listed, named_voltage, part_number, pin_name, pin_names, pins_of,
     polarity, poles, protects, rail_behind, rating_of, resistors_on, shown, supply_pins, value_of,
 )
@@ -273,6 +273,126 @@ def _only_passive(circuit: Circuit, pin: Pin) -> bool:
     return True
 
 
+#: Pins that let a chip run at a high level, as the symbol names them, and those that stop it at a low one.
+_RUNS_HIGH = re.compile(r"EN\d?|ENABLE\d?|CHIP_PU|CHIP_EN|CH_PD")
+_STOPS_LOW = re.compile(r"SHDN|SHUTDOWN|SD|RST|RESET|MR|MCLR|XRES|STBY|SLEEP|PWRDN|PDN")
+
+
+def switched_off(circuit: Circuit) -> Report:
+    """Find the chips that can never run, because the pin that lets them is tied to the wrong level."""
+    report, fine = Report(), 0
+    for part in circuit.parts.values():
+        if part.dnp or kind_of(part) != "ic":
+            continue
+        off, on = [], 0
+        for pin in part.pins:
+            # An active-low pin is ~{EN}, nEN, EN_N or EN# in a symbol.  Only the bar is certain.
+            barred = "~{" in pin.name
+            if any(_RUNS_HIGH.fullmatch(name) for name in pin_names(pin)):
+                stops = 1 if barred else 0
+            elif barred and any(_STOPS_LOW.fullmatch(name) for name in pin_names(pin)):
+                stops = 0
+            else:
+                continue
+            level = _tied_to(circuit, pin)
+            if level is None:
+                continue
+            if level == stops:
+                off.append((pin, stops))
+            else:
+                on += 1
+        fine += on
+        # Of a chip with several channels some may be switched off on purpose.
+        if not off or on:
+            continue
+        pin, stops = off[0]
+        report.findings.append(_finding(
+            "switched-off", "error",
+            f"{part.reference} ({part.value}) can never run: {shown(pin)} is always {'high' if stops else 'low'}.",
+            [f"{shown(pin)} is on {pin.net}" + ("" if _supplied(circuit, pin.net) else ", with nothing but a resistor"),
+             f"its symbol says that a {'high' if stops else 'low'} level stops the chip"],
+            [part], [pin.net],
+            f"Connect {shown(pin)} to {'ground' if stops else 'the supply of ' + part.reference}, or to what has to switch it.",
+        ))
+    if fine:
+        report.checked.append(f"Enable and reset pins with a fixed level: {fine} let their chip run")
+    return report
+
+
+def _tied_to(circuit: Circuit, pin: Pin) -> Optional[int]:
+    """Return 0 or 1 when *pin* is on a ground or a supply for good, also through a resistor, else ``None``."""
+    if not pin.net or _supplied(circuit, pin.net):
+        return polarity(circuit, pin.net) if pin.net else None
+    links = resistors_on(circuit, pin.net)
+    pulls = {link.part.reference for link in links}
+    others = [other for other in circuit.nets[pin.net] if other != pin and not circuit.part_of(other).dnp]
+    if not links or any(other.part not in pulls and kind_of(circuit.part_of(other)) != "capacitor" for other in others):
+        return None
+    levels = {polarity(circuit, link.net) for link in links}
+    return levels.pop() if len(levels) == 1 else None
+
+
+# ----------------------------------------------------------- amplifiers
+
+def amplifier_feedback(circuit: Circuit) -> Report:
+    """Find amplifiers with their inputs swapped: what comes back from the output only reaches the + input."""
+    report, fine = Report(), 0
+    every = [amplifier for part in circuit.parts.values() if not part.dnp for amplifier in amplifiers(part)]
+    inputs = {pin.id: amplifier for amplifier in every for pin in (amplifier.plus, amplifier.minus)}
+    for amplifier in every:
+        part, output, plus, minus = amplifier.part, amplifier.output, amplifier.plus, amplifier.minus
+        if not (output.net and plus.net and minus.net) or _supplied(circuit, output.net):
+            continue
+        reached = _reached(circuit, output.net)
+        if minus.net in reached:
+            fine += 1
+            continue
+        if plus.net not in reached or _goes_on(circuit, amplifier, reached, inputs):
+            continue
+        way = [reference for reference in reached[plus.net] if reference]
+        report.findings.append(_finding(
+            "positive-feedback", "warning",
+            f"The output of {part.reference} ({part.value}) goes back to its + input only, so it switches between its "
+            "limits and does not amplify.",
+            [f"{shown(output)} on {output.net} reaches {shown(plus)} on {plus.net}{f' through {listed(way)}' if way else ''}",
+             f"nothing leads from the output to {shown(minus)}, which is on {minus.net}",
+             "right only if it is meant as a comparator with hysteresis"],
+            [part, *(circuit.parts[reference] for reference in way)], [output.net, plus.net, minus.net],
+            f"To amplify, swap the inputs: {plus.net} to {shown(minus)}, and {minus.net} to {shown(plus)}.",
+        ))
+    if fine:
+        report.checked.append(f"Feedback of {_count(fine, 'amplifier')} goes to the - input")
+    return report
+
+
+_PASSIVE = ("resistor", "capacitor", "inductor", "ferrite", "diode", "led", "thermistor", "potentiometer", "fuse", "jumper")
+
+
+def _reached(circuit: Circuit, start: str) -> Dict[str, Tuple[str, ...]]:
+    """Return the signals that passive parts join to *start*, each with the parts on the way."""
+    found: Dict[str, Tuple[str, ...]] = {start: ()}
+    waiting = [start]
+    while waiting:
+        net = waiting.pop(0)
+        for part in circuit.parts_on(net):
+            if kind_of(part) not in _PASSIVE or len(part.pins) > 4:
+                continue
+            for other in part.nets():
+                if other not in found and not _supplied(circuit, other):
+                    found[other] = (*found[net], part.reference)
+                    waiting.append(other)
+    return found
+
+
+def _goes_on(circuit: Circuit, amplifier: Amplifier, nets: Iterable[str], inputs: Dict[str, Amplifier]) -> bool:
+    """Say if the output also drives a transistor or another amplifier, over which it may come back."""
+    pins = [pin for net in nets for pin in circuit.nets[net] if not circuit.part_of(pin).dnp]
+    return any(
+        kind_of(circuit.part_of(pin)) in ("transistor", "transformer") or inputs.get(pin.id, amplifier) is not amplifier
+        for pin in pins
+    )
+
+
 # ------------------------------------------------------------- supplies
 
 def feedback_voltage(circuit: Circuit) -> Report:
@@ -374,11 +494,32 @@ def missing_decoupling(circuit: Circuit) -> Report:
             f"Add a 100nF capacitor from {net} to ground next to "
             f"{'each of ' if len(parts) > 1 else ''}{listed(parts)}.",
         ))
+    for net in sorted(fine):
+        _few_capacitors(circuit, net, report)
     if fine:
         report.checked.append(f"Decoupling: {_count(len(fine), 'supply', 'supplies')} of chips "
                               "with at least one capacitor; "
                               "how close they are to the pins only the board shows")
     return report
+
+
+def _few_capacitors(circuit: Circuit, net: str, report: Report) -> None:
+    """Report a supply with fewer capacitors than chips that take or make it."""
+    chips = [
+        part for part in circuit.parts_on(net) if kind_of(part) in ("ic", "oscillator") and not protects(part)
+        and any(pin.net == net and (pin.kind == "power_out" or pin in supply_pins(part)) for pin in part.pins)
+    ]
+    near = {part.reference: part for other in joined(circuit, net, 10) for part in capacitors_on(circuit, other)}
+    if not is_rail(circuit, net) or len(near) >= len(chips):
+        return
+    report.findings.append(_finding(
+        "shared-decoupling", "note",
+        f"{net} has {_count(len(near), 'capacitor')} for {_count(len(chips), 'chip')}, {listed(part.reference for part in chips)}, "
+        "so not every chip has its own.",
+        [listed(f"{part.reference} ({part.value})" for part in near.values()),
+         "right only where two chips are so close that they can share one"],
+        chips, [net], f"Give each of {listed(part.reference for part in chips)} a capacitor of its own, 100nF if its datasheet says nothing else.",
+    ))
 
 
 def unfed_supplies(circuit: Circuit) -> Report:
@@ -517,6 +658,8 @@ _FORWARD: Tuple[Tuple[str, Tuple[float, float]], ...] = (
 #: LEDs with a resistor inside.
 _LIMITED_LED = re.compile(r"resistor|\d+\s*V\b.*LED|LED.*\b(5|12|24)\s*V\b", re.IGNORECASE)
 _LED_HIGHEST, _LED_LOWEST = 0.03, 50e-6
+#: Chips that set the current of an LED themselves.
+_LED_DRIVER = re.compile(r"LED[\w\s-]*driver|constant.current", re.IGNORECASE)
 
 
 def _far_side(circuit: Circuit, net: str, led: Part) -> Tuple[str, float, Optional[Link], List[Pin]]:
@@ -553,7 +696,9 @@ def led_current(circuit: Circuit) -> Report:
             links = [link for link in (link_a, link_k) if link]
             ohms, drivers = ohms_a + ohms_k, drivers_a + drivers_k
             across = _supplied(circuit, high) and _supplied(circuit, low)
-            if across or not links and _switched_directly(circuit, high, low, drivers):
+            if across or not links and (
+                _switched_directly(circuit, high, low, drivers) or _from_a_port(circuit, high, low, drivers)
+            ):
                 if polarity(circuit, high) == 0 or polarity(circuit, low) == 1 and polarity(circuit, high) != 1:
                     continue  # backwards, which is a rule of its own
                 if not links and not _LIMITED_LED.search(described(part)):
@@ -613,6 +758,14 @@ def _switched_directly(circuit: Circuit, high: str, low: str, drivers: List[Pin]
         return False
     pin = drivers[0]
     return any(fet.drain.net == pin.net and _supplied(circuit, fet.source.net) for fet in fets(circuit.part_of(pin)))
+
+
+def _from_a_port(circuit: Circuit, high: str, low: str, drivers: List[Pin]) -> bool:
+    """Say if one side is a supply, and the other a port of a microcontroller and nothing else."""
+    if len(drivers) != 1 or not (_supplied(circuit, high) or _supplied(circuit, low)):
+        return False
+    chip = circuit.part_of(drivers[0])
+    return kind_of(chip) == "ic" and _is_port(drivers[0]) and not _LED_DRIVER.search(described(chip))
 
 
 def _led_supply(circuit: Circuit, high: str, low: str, known: Dict[str, Voltage],
@@ -994,6 +1147,8 @@ RULES: Tuple[Tuple[str, Rule], ...] = (
     ("I²C pull-ups", i2c_pull_ups),
     ("open-drain outputs", open_drain_pull_ups),
     ("enable, reset and boot pins", floating_control_pins),
+    ("chips that are switched off", switched_off),
+    ("feedback of amplifiers", amplifier_feedback),
     ("output voltage of regulators", feedback_voltage),
     ("voltage rating of capacitors", capacitor_ratings),
     ("decoupling", missing_decoupling),

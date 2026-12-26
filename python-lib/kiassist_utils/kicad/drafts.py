@@ -372,7 +372,7 @@ def _plain_errors(method: Any) -> Any:
 #: kiapi's AMM_REFERENCE: a symbol and its footprint are those with the same reference.
 _BY_REFERENCE = 2
 #: Board edits that put parts somewhere.
-_PLACING = {"move_footprint", "add_footprint", "repeat_layout"}
+_PLACING = {"move_footprint", "add_footprint", "repeat_layout", "arrange"}
 
 
 def _what_it_does_to_the_placement(draft: Draft) -> List[str]:

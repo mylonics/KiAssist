@@ -21,6 +21,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 from .datasheet_sites import address_of, is_known, site_of
 from .datasheets import outside_file
 from .kicad.drafts import Draft, drafts
+from .kicad.firmware_pins import firmware_path
 from .kicad.session import KiCadError
 from .message_api import is_added
 
@@ -67,7 +68,7 @@ RULES: Dict[str, ToolRule] = {
         "schematic_open", "schematic_search", "schematic_get_symbol", "schematic_get_nets",
         "schematic_find_pins", "schematic_lint", "schematic_run_erc",
         "symbol_lib_open", "symbol_lib_get_symbol", "symbol_lib_list_libraries",
-        "footprint_open", "footprint_get_details", "footprint_list_libraries",
+        "footprint_get_details", "footprint_list_libraries",
         "pcb_open", "pcb_get_layer_stackup", "pcb_list_nets", "pcb_list_footprints",
         "pcb_get_footprint", "pcb_list_tracks", "pcb_list_vias", "pcb_run_drc", "pcb_nearby", "pcb_free_space",
         "pcb_check_decoupling",
@@ -83,17 +84,12 @@ RULES: Dict[str, ToolRule] = {
     "kicad_place": _delete("Place the draft {draft_id}", "draft_id"),
     "kicad_undo": _write("Take back the draft {draft_id}", "draft_id"),
     # Symbol libraries
-    "symbol_lib_create_symbol": _write("Create the symbol {name}"),
-    "symbol_lib_modify_symbol": _write("Change the symbol {name}"),
-    "symbol_lib_add_pin": _write("Add pin {pin_number} {pin_name} to the symbol {symbol_name}"),
-    "symbol_lib_bulk_update": _write("Change every symbol in the library"),
+    "symbol_lib_create_symbol": _write("Create the symbol {name}{replaced}"),
+    "symbol_lib_modify_symbol": _write("Change {symbol}{changes}"),
     "symbol_lib_delete_symbol": _delete("Delete the symbol {name}"),
     # Footprints
-    "footprint_create": _write("Create the footprint {name}"),
-    "footprint_modify": _write("Change the footprint"),
-    "footprint_add_pad": _write("Add pad {number} to the footprint"),
-    "footprint_renumber_pads": _write("Renumber all pads of the footprint from {start}"),
-    "footprint_remove_pad": _delete("Remove pad {number} from the footprint"),
+    "footprint_create": _write("Create the footprint {name}{replaced}"),
+    "footprint_modify": _write("Change the footprint{changes}"),
     # Project
     "project_create": ToolRule(
         Access.WRITE, "Create the project {name} in {directory}", ("directory",), new_place=True
@@ -173,14 +169,20 @@ def review(name: str, arguments: Mapping[str, Any]) -> CallReview:
         access = Access.READ  # without a target it only looks the part up
     if name == "project_requirement" and arguments.get("action") == "list":
         access = Access.READ
-    if access is Access.WRITE and arguments.get("overwrite") is True:
-        access = Access.DELETE  # replaces what is there
+    if access is Access.WRITE and (
+        any(arguments.get(key) is True for key in ("overwrite", "replace"))  # what is there
+        or arguments.get("remove_pins") or arguments.get("remove_pads")
+    ):
+        access = Access.DELETE
     # What stands in the way of an order is for the user to accept.
     accepted = arguments.get("accepted") if name == "order_files" else None
 
     shown = dict(arguments)
     if isinstance(shown.get("block"), Mapping):
         shown["block"] = shown["block"].get("name", "")
+    shown["changes"] = _library_changes(arguments)
+    shown["replaced"] = " in place of the one that is there" if arguments.get("replace") is True else ""
+    shown["symbol"] = "every symbol" if arguments.get("name") == "*" else f"the symbol {arguments.get('name', '')}"
     fields = _Blank({key: _short(value) for key, value in shown.items()}, _tool=name)
     summary = " ".join(rule.summary.format_map(fields).replace("()", "").split())
     if isinstance(accepted, dict):
@@ -189,7 +191,7 @@ def review(name: str, arguments: Mapping[str, Any]) -> CallReview:
 
 
 #: The argument with which a tool reads something that need not belong to the project.
-_READS_FROM = {"datasheet_read": "source", "part_check_pins": "datasheet", "part_draw": "datasheet", "design_firmware_pins": "firmware"}
+_READS_FROM = {"datasheet_read": "source", "part_check_pins": "datasheet", "part_draw": "datasheet"}
 
 
 def outside_read(name: str, arguments: Mapping[str, Any], project: Optional[Path]) -> Optional[Path]:
@@ -200,6 +202,8 @@ def outside_read(name: str, arguments: Mapping[str, Any], project: Optional[Path
     is a file that they added to a message.
     """
     source = arguments.get(_READS_FROM.get(name, ""))
+    if name == "design_firmware_pins" and arguments.get("path"):
+        source = firmware_path(str(arguments["path"]), str(arguments.get("firmware") or ""))
     file = outside_file(source, project) if source else None
     return None if file and is_added(file) else file
 
@@ -218,6 +222,22 @@ def _review_draft(name: str, draft_id: str) -> CallReview:
         return CallReview(name, Access.READ, f"Look for the draft {draft_id}", ())
     access = Access.DELETE if draft.removes_parts else Access.WRITE
     return CallReview(name, access, draft.summary, paths, draft=draft)
+
+
+def _library_changes(arguments: Mapping[str, Any]) -> str:
+    """Return ``: pins 3 removed, 1, 4-6 changed``, for the user to decide on a change of a library."""
+    said = []
+    for thing in ("pins", "pads"):
+        for key, what in ((f"remove_{thing}", "removed"), (thing, "changed"), (f"add_{thing}", "added")):
+            rows = arguments.get(key)
+            rows = rows if isinstance(rows, (list, tuple)) else [rows] if rows else []
+            names = [str(row.get("number", row.get("numbers", ""))) if isinstance(row, Mapping) else str(row) for row in rows]
+            if names:
+                said.append(f"{thing if not said else ''} {', '.join(names)} {what}".strip())
+    if isinstance(arguments.get("properties"), Mapping):
+        said += map(str, arguments["properties"])
+    said += [name for name in ("body", "description", "tags") if arguments.get(name) is not None]
+    return f": {', '.join(said)}" if said else ""
 
 
 def _short(value: Any) -> str:
