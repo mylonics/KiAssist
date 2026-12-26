@@ -1604,11 +1604,19 @@ _ONE_AND_MANY = (("net", "nets"), ("reference", "references"), ("pin", "pins"), 
 
 
 def _one_or_many(arguments: Dict[str, Any], allowed: Tuple[str, ...]) -> None:
-    """Take ``net`` for ``nets`` and the other way round, where an action knows only one of the two."""
+    """Take ``net`` for ``nets`` and the other way round, where an action knows only one of the two.
+
+    Small models also give a list to ``reference`` where ``references`` is meant.
+    """
     for one, many in _ONE_AND_MANY:
-        if one in arguments and one not in allowed and many in allowed and many not in arguments:
+        several = isinstance(arguments.get(one), list)
+        if one in arguments and (several or one not in allowed) and many in allowed and many not in arguments:
             value = arguments.pop(one)
-            arguments[many] = value if isinstance(value, list) else [value]
+            arguments[many] = value if several else [value]
+        elif several and one in allowed:
+            if len(arguments[one]) != 1:
+                raise EditError(f"{one} takes one, not a list. Make a change for each.")
+            arguments[one] = arguments[one][0]
         elif many in arguments and many not in allowed and one in allowed and one not in arguments:
             value = arguments[many]
             if isinstance(value, str) or isinstance(value, list) and len(value) == 1:
