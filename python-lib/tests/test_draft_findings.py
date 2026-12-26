@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from kiassist_utils.kicad import circuit as circuits, saved_drafts
-from kiassist_utils.kicad.drafts import DraftStore, drafts
+from kiassist_utils.kicad.changeset import ChangeSet
+from kiassist_utils.kicad.checks import Issue
+from kiassist_utils.kicad.design import Design
+from kiassist_utils.kicad.drafts import Draft, DraftStore, drafts
 from kiassist_utils.kicad.findings import Dismissals, Finding
 from kiassist_utils.kicad.rules import check_circuit, new_findings
 from kiassist_utils.kicad.schematic_edits import EditError, check_edit
@@ -93,3 +98,11 @@ class TestDrafts:
 def test_a_finding_is_saved_and_read():
     finding = Finding("rule", "error", "It is wrong.", ("because",), ("U1",), ("GND",), "Do this.")
     assert Finding.from_dict(finding.to_dict()) == finding
+
+
+@pytest.mark.parametrize("rules, looks", [((), False), ((-1, -2, -6), False), ((-1,) * 4, True), ((-1, -3), True), ((-7,), True)])
+def test_a_few_untidy_texts_are_left_to_the_user(rules, looks):
+    marks = [Issue("warning", "", (), (), 0, 0, key=(rule, frozenset({str(number)}))) for number, rule in enumerate(rules)]
+    design = Design(Path("a.kicad_sch"))
+    draft = Draft("d1", design, ["Add R1"], [], ChangeSet(), {}, [], [], 0, only_nets=["GND"], hard_to_read=marks)
+    assert draft.needs_a_look is looks

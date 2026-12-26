@@ -324,12 +324,17 @@ class TestBeside:
         assert api.ask_side("which?")["code"] == "finished"
 
     def test_which_tools(self, tmp_path):
+        private = tmp_path / "private.pdf"
+        private.write_bytes(b"%PDF")
+        tmp_path = tmp_path / "project"
+        tmp_path.mkdir()
+
         def may(name, allowed=(), **arguments):
             return may_run_beside(AIToolCall("1", name, arguments), allowed, tmp_path)
 
         assert may("design_check") and may("datasheet_read", source="https://www.ti.com/a.pdf")
         assert not may("kicad_place", draft_id="1") and not may("kicad_draft") and not may("kicad_show")
-        assert not may("unheard_of") and not may("datasheet_read", source="/etc/passwd")
+        assert not may("unheard_of") and not may("datasheet_read", source=str(private))
         site = {"source": "https://somewhere.example/a.pdf", "unknown_site": True}
         from kiassist_utils.tool_policy import review
         assert not may("datasheet_read", **site) and may("datasheet_read", (review("datasheet_read", site).summary,), **site)

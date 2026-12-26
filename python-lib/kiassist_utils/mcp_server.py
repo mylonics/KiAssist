@@ -845,7 +845,7 @@ def kicad_draft(path: str, changes: List[Dict[str, Any]], nets: Optional[List[st
     Board actions:
 
     * update_from_schematic: [delete_extra].  Brings in new parts and nets; parts that are there keep their places.
-      Must be the only change of its draft.
+      Has to be the first change of a draft; the others can place the new parts by their references.
     * move_footprint: reference, near or x and y, [rotation, side (front, back)].  ``near`` is a pad (``"U3.7"``), a part
       or a point ``"x,y"``: it goes to the closest free place, turned so that its pad on the net of that pad is closest.
       Parts placed one after the other in a draft keep clear of each other.  Tracks do not follow.
