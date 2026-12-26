@@ -8,7 +8,7 @@ in millimetres from the corner of the page, as KiCad shows them.
 from __future__ import annotations
 
 from collections import Counter
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from ..cancellation import Cancelled, is_cancelled
 from ..kicad_parser.models import Position
@@ -62,8 +62,8 @@ _SYNC_EDIT = {SYNC: ((), ("delete_extra", "keep_footprints"))}
 
 _SIDES = ("front", "back")
 _OUTLINES = ("add_outline", "fit_enclosure")
-#: How much farther from its pin a part may go to keep clear of tracks.
-_DETOUR_MM = 1.0
+#: How much farther from its pin, or from the part it goes near to, a part may go to keep clear of tracks.
+_DETOUR_MM, _DETOUR_AT_PART_MM = 1.0, 3.0
 #: How many capacitors are named with their pins.
 _SHOWN = 40
 
@@ -80,6 +80,8 @@ class BoardEditor:
         #: The parts that a change of this draft put somewhere, and if the board had no outline before it.
         self._moved: Set[str] = set()
         self._was_empty = False
+        #: Those that were placed one by one, whose references are looked at in the end.
+        self._placed: Set[str] = set()
         self._forget()
         rules = RuleEditor(board, self._net, self.notes)
         self._handlers: Dict[str, Callable[..., str]] = {
@@ -90,14 +92,16 @@ class BoardEditor:
         """Make *edits* in order and return a sentence for each.  Errors count them from *first*."""
         from kipy.errors import KiCadError as KipyError
 
-        done = []
+        done: List[str] = []
+        last_placed = 0
         outlined = not any(edit.get("action") in _OUTLINES for edit in edits if isinstance(edit, dict)) or bool(self._board_now().outline)
         for number, edit in enumerate(edits, start=first):
             if is_cancelled():
                 raise Cancelled("Stopped by the user.")
             try:
-                arguments = check_edit(edit, EDITS)
+                arguments, placed = check_edit(edit, EDITS), len(self._placed)
                 done.append(self._handlers[edit["action"]](**arguments))
+                last_placed = len(done) - 1 if len(self._placed) > placed else last_placed
             except (EditError, KipyError) as exc:
                 action = edit.get("action", "?") if isinstance(edit, dict) else "?"
                 reason = getattr(exc, "raw_message", "") or str(exc)
@@ -109,6 +113,20 @@ class BoardEditor:
         # Often the parts are moved into a new outline by the changes after it.
         if any(edit["action"] in _OUTLINES for edit in edits) and (outside := parts_outside(self._board)):
             self.notes.append(outside)
+        if self._placed and not any(edit["action"] == "place_references" for edit in edits):
+            # Nobody chooses a place for the text, and it is often on top of something then.
+            moved, covered = place_references(
+                self._board, self._board_now(), self._placed, along_parts=self._open_in_editor, only_covered=True,
+            )
+            self._note_covered(covered)
+            if moved:
+                self._forget()
+            if moved := [name for name in moved if name not in covered]:
+                one = len(moved) == 1
+                done[last_placed] += (
+                    f". The reference{'' if one else 's'} of {', '.join(sorted(moved, key=reference_key))} "
+                    f"go{'es' if one else ''} where {'it' if one else 'they'} can be read"
+                )
         return done
 
     # ---------------------------------------------------------- what is known
@@ -243,6 +261,8 @@ class BoardEditor:
         now = (self._board.update_items(footprint) or [footprint])[0]
         self._follow(now)
         self._moved.add(now.id.value)
+        if x is not None or y is not None:
+            self._placed.add(now.id.value)
         if attached:
             ends = "1 track end" if attached == 1 else f"{attached} track ends"
             self.notes.append(f"Tracks do not follow {reference}; {ends} stayed where its pads were.")
@@ -371,10 +391,13 @@ class BoardEditor:
     def _put_references(self, ids: Optional[Set[str]] = None) -> int:
         """Move the references of the parts *ids*, or of all, to where they can be read."""
         self._forget()  # the parts may just have been moved
-        count, covered = place_references(self._board, self._board_now(), ids, along_parts=self._open_in_editor)
-        if covered:
-            self.notes.append(f"No free place was found for the reference{'s' if len(covered) > 1 else ''} {', '.join(covered[:_SHOWN])}.")
-        return count
+        moved, covered = place_references(self._board, self._board_now(), ids, along_parts=self._open_in_editor)
+        self._note_covered(covered)
+        return len(moved)
+
+    def _note_covered(self, references: List[str]) -> None:
+        if references:
+            self.notes.append(f"No free place was found for the reference{'s' if len(references) > 1 else ''} {', '.join(references[:_SHOWN])}.")
 
     def _to_arrange(self, board: PCBBoard, everything: bool) -> List[PCBFootprint]:
         """Return the parts that nobody has placed yet, or all but those that this draft placed."""
@@ -405,11 +428,15 @@ class BoardEditor:
         except KiCadError as exc:
             raise EditError(str(exc)) from None
         # A little farther is better than on top of a track.
-        places = found["places"]
-        place = next((one for one in places if "on_top_of" not in one and one["mm"] < places[0]["mm"] + _DETOUR_MM), places[0])
+        places, detour = found["places"], _DETOUR_MM if "." in str(near) else _DETOUR_AT_PART_MM
+        clear = next((one for one in places if "on_top_of" not in one), None)
+        place = clear if clear and clear["mm"] < places[0]["mm"] + detour else places[0]
         if under := place.get("on_top_of"):
             nets = ", ".join(sorted({net for names in under.values() for net in names if net})) or "no net"
-            self.notes.append(f"{name} lies on top of tracks or vias of {nets}, which have to be moved.")
+            self.notes.append(f"{name} lies on top of tracks or vias of {nets}, which have to be moved." + (
+                f" The closest place without any is x {clear['x']:g}, y {clear['y']:g}, turned to {clear['rotation']:g}°, "
+                f"{clear['mm']:g} mm from {found['near']}." if clear else ""
+            ))
         return place["x"], place["y"], place["rotation"], found["side"], f", {place['mm']:g} mm from {found['near']}"
 
     def _attached(self, footprint: Any) -> int:
@@ -454,6 +481,7 @@ class BoardEditor:
         # KiCad turns a part along when it puts it on the back.
         footprint.orientation = Angle.from_degrees(rotation)
         self._board.update_items(footprint)
+        self._placed.add(footprint.id.value)
         self.notes.append(
             f"{reference or lib_id} is not in the schematic, so updating the board from the schematic can remove it."
         )
@@ -669,6 +697,69 @@ def match_by_reference(board: Any, schematic: Any) -> bool:
             return False
         exchanged |= bool(path) and path not in symbols and _reference(footprint) in references
     return exchanged
+
+
+#: How far apart the parts lie that :func:`copy_known_footprints` puts at the corner of the page, in mm.
+_ASIDE = 10
+
+
+def copy_known_footprints(board: Any, schematic: Any, missing: Mapping[str, Sequence[str]]) -> Dict[str, str]:
+    """Give new parts a copy of the footprint that another part on the board has.
+
+    Many designs came with footprints of a library that is not on this computer.
+    KiCad adds no part with one of those, though the board has the same
+    footprint already.  *missing* has the references of the new parts by the
+    name of their footprint.  The copies belong to the new symbols, so the next
+    update of the board gives them their values and nets.
+
+    Returns:
+        The part whose footprint was copied, by the new one.
+    """
+    from kipy.board_types import Field
+    from kipy.geometry import Angle, Vector2
+
+    models: Dict[str, Any] = {}
+    for footprint in sorted(board.get_footprints(), key=lambda one: (_side(one) != "front", reference_key(_reference(one)))):
+        name = footprint.definition.id
+        models.setdefault(f"{name.library}:{name.name}", footprint)
+    symbols: Dict[str, Any] = {}
+    for symbol in schematic.get_symbols():
+        if symbol.reference not in symbols or symbol.unit < symbols[symbol.reference].unit:
+            symbols[symbol.reference] = symbol
+    copies, copied = [], {}
+    for name, references in missing.items():
+        for reference in references:
+            if (model := models.get(name)) is None or (symbol := symbols.get(reference)) is None:
+                continue
+            copy = type(model)(model.proto)
+            copy.proto.ClearField("id")
+            copy.proto.ClearField("parent")
+            copy.locked = False
+            copy.orientation = Angle.from_degrees(0)
+            copy.position = Vector2.from_xy(len(copies) * _ASIDE * MM, 0)
+            # The fields of the other part, such as its part number, say nothing about this one.
+            own = [item for item in copy.definition.items if not isinstance(item, Field)]
+            for item in own:
+                if "id" in item.proto.DESCRIPTOR.fields_by_name:
+                    item.proto.ClearField("id")
+            copy.definition.items = own
+            field = copy.reference_field
+            text = field.text
+            text.value = reference
+            field.text = text
+            copy.reference_field = field
+            path = copy.proto.symbol_path
+            del path.path[:]
+            # A board names the sheets below the first one only.
+            for part in (*sheet_key(symbol.path).split("/")[1:], symbol.id.value):
+                path.path.add().value = part
+            copies.append(copy)
+            copied[reference] = _reference(model)
+    if copies:
+        created = board.create_items(copies)
+        if back := [footprint for footprint in created if _side(footprint) == "back"]:
+            board.flip_items(back)
+    return copied
 
 
 def _check_locked(items: Sequence[Any]) -> None:

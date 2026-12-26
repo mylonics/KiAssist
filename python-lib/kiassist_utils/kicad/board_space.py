@@ -39,6 +39,8 @@ _PAD_MM = 0.25
 _PLACES = 3
 #: How far to look and in what steps, until there is room.
 _WINDOWS = ((8.0, 0.1), (30.0, 0.25), (250.0, 0.5))
+#: Shares of its size that are tried for a part that fits nowhere.
+_SMALLER = (0.8, 0.65, 0.5, 0.35, 0.2)
 
 
 # --------------------------------------------------------------- geometry
@@ -515,7 +517,9 @@ def free_space(
     beside = here.part or moved
     on = {"front": "F", "back": "B"}.get(side) or (beside.side if beside else "F")
     if part:
-        bodies = _bodies(moved or _library_part(part, project), on, rotation)
+        # Many boards have footprints of a library that is not on this computer.
+        same = moved or next((one for one in board.footprints if one.name == part), None)
+        bodies = _bodies(same or _library_part(part, project), on, rotation)
     else:
         if width <= 0 or height <= 0:
             raise KiCadError("Give part, or width and height in mm.")
@@ -526,9 +530,9 @@ def free_space(
         bodies = bodies[:2]  # turned half way round it needs the same room
     found = _search(board, here, bodies, on, net, moved)
     if not found:
-        size = bodies[0].half
         raise KiCadError(
-            f"There is no room for {part or 'a box'} of {2 * size[0]:.4g} x {2 * size[1]:.4g} mm on the {_SIDES[on]} of the board."
+            f"There is no room for {part or 'a box'} of {_size(bodies[0])} on the {_SIDES[on]} of the board."
+            + _what_fits(board, here, bodies, on, moved)
         )
     answer: Dict[str, Any] = {
         "near": here.name, "side": _SIDES[on], "size": {"width": _mm(2 * bodies[0].half[0]), "height": _mm(2 * bodies[0].half[1])},
@@ -543,6 +547,24 @@ def free_space(
     if not board.outline:
         answer["note"] += " The board has no outline yet, so these places can be outside of it."
     return answer
+
+
+def _size(body: _Body) -> str:
+    return f"{2 * body.half[0]:.3g} x {2 * body.half[1]:.3g} mm"
+
+
+def _what_fits(board: PCBBoard, here: _Place, bodies: Sequence[_Body], side: str, moved: Optional[PCBFootprint]) -> str:
+    """Say where a part that does not fit has room after all: on the other side, or how large the largest place is."""
+    said = ""
+    if not bodies[0].both_sides:
+        said, other = " Nor on the other side.", {"F": "B", "B": "F"}[side]
+        if found := _search(board, here, bodies, other, "", moved):
+            return f" On the {_SIDES[other]} there is room, {found[0]['mm']:g} mm from {here.name}."
+    for share in _SMALLER:
+        boxes = [body._replace(box=tuple(share * end for end in body.box), pads={}) for body in bodies]
+        if found := _search(board, here, boxes, side, "", moved):
+            return f"{said} About {_size(boxes[0])} is the largest that fits, {found[0]['mm']:g} mm from {here.name}."
+    return said
 
 
 def _search(

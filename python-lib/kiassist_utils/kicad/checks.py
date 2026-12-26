@@ -107,6 +107,8 @@ def item_names(snapshot: Snapshot) -> Dict[str, str]:
             names[item.id] = f"label {wrapper.text.value}"
         elif kind in ("Track", "ArcTrack", "Via", "Zone") and getattr(wrapper, "net", None):
             names[item.id] = f"{kind.replace('ArcTrack', 'Track').lower()} on {wrapper.net.name or 'no net'}"
+        elif kind in ("BoardText", "BoardTextBox") and (words := " ".join(str(wrapper.value).split())):
+            names[item.id] = f"the text “{words if len(words) <= 40 else words[:39] + '…'}”"
         else:
             names[item.id] = {"SchematicLine": "wire", "NoConnectMarker": "no-connect mark", "SheetSymbol": "sheet"}.get(kind, kind.lower())
     return names
@@ -347,6 +349,8 @@ def new_and_fixed_on_board(
     if parts:
         before = [replace(issue, key=(issue.key[0], frozenset(_with_new_reference(name, parts) for name in issue.key[1]))) for issue in before]
     added, fixed = new_and_fixed(before, after)
+    # What KiCad does not list any more may only be one of those that it has no room for.
+    fixed = [issue for issue in fixed if issue.key[0] not in getattr(after, "cut_off", ())]
     now, was = open_connections(after, new), Counter()
     for net, number in open_connections(before, old).items():
         was[nets.get(net, net)] += number

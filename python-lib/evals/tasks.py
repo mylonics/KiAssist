@@ -984,6 +984,51 @@ BOARD_BYPASS = Task(
 )
 
 
+def _without_library(text: str) -> str:
+    """Name a library for the capacitors that is not on this computer, as in a design that somebody else drew."""
+    return text.replace("Capacitor_SMD:C_0603_1608Metric", "Their_Parts:C_0603_1608Metric")
+
+
+def _across_r1(outcome: Outcome) -> List[str]:
+    wrong = others_unchanged(outcome) + added_only(outcome, "C", 1) + board_unchanged(outcome) + no_new_issues(outcome)
+    wrong += no_new_issues(outcome, board=True, but="missing connection|unconnected")
+    if wrong:
+        return wrong
+    new, feedback = outcome.added[0], outcome.after.circuit.parts["R1"]
+    if set(new.nets()) != set(feedback.nets()):
+        wrong.append(f"{new.reference} is between {' and '.join(new.nets())}, not across R1.")
+    if "C_0603" not in new.footprint:
+        wrong.append(f"{new.reference} has the footprint {new.footprint or 'nothing'}.")
+    if (placed := outcome.after.board.get(new.reference)) is None:
+        return wrong + [f"{new.reference} is not on the board."]
+    beside = outcome.after.board["R1"]
+    return wrong + within(f"The way from {new.reference} to R1", math.dist((placed.x, placed.y), (beside.x, beside.y)), 0, 5, "mm")
+
+
+def _with_filter(footprint: str, *board: Change) -> Solution:
+    return Solution((
+        sch(_add("cap", "Device:C", "R1", "22pF", footprint), _connect("", "cap.1", "R1.1"), _connect("", "cap.2", "R1.2")),
+        *([pcb({"action": "update_from_schematic"}, *board)] if board else []),
+    ))
+
+
+THEIR_LIBRARY = Task(
+    name="footprint_of_another_library",
+    prompt=(
+        "Please put a 22 pF capacitor across R1, in the same package as C1, and place it on the board next to R1. "
+        "The other parts have to stay where they are."
+    ),
+    start=(
+        _AMPLIFIER,
+        sch(_add("cap", "Device:C", "U1", "100nF", _C0603), _connect("+5V", "cap.1"), _connect("GND", "cap.2")),
+        _UPDATE, pcb(*_ON_BOARD, _move("C1", 108, 96)), ByHand(_without_library), ByHand(_without_library, ".kicad_pcb"),
+    ),
+    score=_across_r1,
+    good=_with_filter("Their_Parts:C_0603_1608Metric", {"action": "move_footprint", "reference": "C2", "near": "R1"}),
+    bad=(_with_filter("Their_Parts:C_0603_1608Metric"), _with_filter("Capacitor_SMD:C_0603_1608Metric", _move("C2", 120, 120))),
+)
+
+
 def _wider(outcome: Outcome) -> List[str]:
     wrong = others_unchanged(outcome) + board_unchanged(outcome) + no_new_issues(outcome, board=True)
     lengths = [
@@ -2317,7 +2362,7 @@ FIXED = Task(
 
 TASKS: Tuple[Task, ...] = (
     BYPASS, DIVIDER, I2C, SMALLER, REGULATOR, FAN, REMOVE, SWAP, SERIES, INSERT, RENAME, EXCHANGE,
-    OTHER_PIN, OWN_SHEET, SHEET_BYPASS, ACROSS, UPDATE, CLOSE, NEAR, BOARD_BYPASS, WIDER, USB,
+    OTHER_PIN, OWN_SHEET, SHEET_BYPASS, ACROSS, UPDATE, CLOSE, NEAR, BOARD_BYPASS, THEIR_LIBRARY, WIDER, USB,
     DATASHEET, NO_DATASHEET, WHO, WHY, DIODE, WHICH, IMPOSSIBLE, ALREADY, ORDERS, CHANGED,
     MANY, ONE_ERROR, FAR_CAPACITORS, FROM_NOTHING,
     PIN_TYPES, NEW_SYMBOL, NEW_FOOTPRINT, LONGER_PADS, PLACE_ALL, REVIEW, FIRMWARE, FILTER,

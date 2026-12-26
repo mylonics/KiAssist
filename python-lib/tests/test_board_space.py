@@ -209,6 +209,23 @@ def test_the_edge_and_keepouts():
         free_space(_board(_outline(40, 30)), "20,15", width=50, height=2)
 
 
+def test_what_does_fit_when_there_is_no_room():
+    """So that nobody has to ask again with one size after the other."""
+    full = _part("U1", 20, 15, ("A",), size=(38, 28))
+    with pytest.raises(KiCadError, match=r"on the front of the board\. On the back there is room, 0 mm from 20, 15\."):
+        free_space(_board(_outline(40, 30), full), "20,15", width=10, height=10)
+    with pytest.raises(KiCadError, match=r"Nor on the other side\. About 32 x 24 mm is the largest that fits, 0 mm from 20, 15\."):
+        free_space(_board(_outline(40, 30)), "20,15", width=40, height=30)
+    with pytest.raises(KiCadError, match=r"on the front of the board\. Nor on the other side\.$"):
+        free_space(_board(_outline(40, 30)), "20,15", width=900, height=900)
+
+
+def test_a_footprint_that_only_the_board_has():
+    """Its library is not on this computer, but another part shows how large it is."""
+    found = free_space(_board(_outline(40, 30), _part("C1", 10, 10)), "30,20", "lib:C1")
+    assert found["places"][0]["mm"] == 0 and found["size"] == {"width": 2, "height": 1}
+
+
 def test_a_box_lies_down_when_it_does_not_fit_upright():
     board = _board(_outline(40, 5))
     assert free_space(board, "20,2.5", width=2, height=10)["places"][0]["size"] == {"width": 10, "height": 2}

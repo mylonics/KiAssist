@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from kiassist_utils.kicad import drafts as drafts_module
+from kiassist_utils.kicad import board_edits, drafts as drafts_module
 from kiassist_utils.kicad.board_edits import BoardEditor
 from kiassist_utils.kicad.drafts import drafts
 from kiassist_utils.kicad.session import KiCadError, windowless
@@ -76,7 +76,9 @@ class TestManyMoves:
         assert "Not completely inside the outline: U1." in drafts.make(str(board), [outline]).notes
         assert not any("outline" in note for note in drafts.make(str(board), [outline, inside]).notes)
 
-    def test_moved_parts_are_followed_without_reading_the_board_again(self, board):
+    def test_moved_parts_are_followed_without_reading_the_board_again(self, board, monkeypatch):
+        # The references are seen to when all parts are in their place.
+        monkeypatch.setattr(board_edits, "place_references", lambda *_args, **_more: ([], []))
         with windowless(board) as kicad:
             editor = BoardEditor(kicad.get_board())
             known = editor._board_now()

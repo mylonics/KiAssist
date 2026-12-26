@@ -36,17 +36,18 @@ class _Place(NamedTuple):
 
 
 def place_references(
-    document: Any, board: PCBBoard, ids: Optional[Collection[str]] = None, along_parts: bool = False,
-) -> Tuple[int, List[str]]:
+    document: Any, board: PCBBoard, ids: Optional[Collection[str]] = None, along_parts: bool = False, only_covered: bool = False,
+) -> Tuple[List[str], List[str]]:
     """Move the visible references of the parts *ids*, or of all parts.
 
     Args:
         document:    The board that is open in KiCad.
         board:       The same as it was read, with every part where it is now.
         along_parts: Only as each part lies.  KiCad 11.0 knows no other angle for a text in a board that is open.
+        only_covered: Leave those that can be read where they are.
 
     Returns:
-        How many were moved, and the references that still lie on top of something.
+        The references that were moved, and those that still lie on top of something.
     """
     from kipy.geometry import Vector2
     from kipy.proto.board.board_types_pb2 import BoardLayer
@@ -77,7 +78,9 @@ def place_references(
             else:
                 texts[side][f"{part.uuid} {field.name}"] = box
         for shape in footprint.definition.shapes:
-            if (side := layers.get(shape.layer, "")) and (area := item_box(shape)):
+            if only_covered and (side := layers.get(shape.layer, "")):
+                drawn[side] += _drawn_line(shape)  # what is inside of a frame can be read
+            elif (side := layers.get(shape.layer, "")) and (area := item_box(shape)):
                 drawn[side].append((area.left / MM, area.top / MM, area.right / MM, area.bottom / MM))
         for text in footprint.definition.texts:
             if (side := layers.get(getattr(text, "layer", None), "")) and type(text).__name__ == "BoardText" and text.value:
@@ -89,6 +92,20 @@ def place_references(
         if side := layers.get(getattr(text, "layer", None), ""):
             if hasattr(text, "attributes") and text.value:
                 texts[side][text.id.value] = _box_of(text)
+
+    if only_covered:
+        now = {part.uuid: (side, _box_of(footprint.reference_field.text)) for footprint, part, side in moving}
+        for entry in list(moving):
+            uuid, side = entry[1].uuid, entry[2]
+            box = now[uuid][1]
+            over = [
+                *pads[side], *drawn[side], *texts[side].values(),
+                *(other for one, (where, other) in now.items() if one != uuid and where == side),
+                *(bodies[side][one] for one in ids or () if one != uuid and one in bodies[side]),
+            ]
+            if not any(_touch(box, one) for one in over):
+                moving.remove(entry)
+                texts[side][uuid] = box
 
     # Small parts have less room around them that is theirs.
     moving.sort(key=lambda entry: _size(bodies[entry[2]][entry[1].uuid]))
@@ -142,7 +159,7 @@ def place_references(
             covered.append(part.reference)
     if moving:
         document.update_items([footprint for footprint, _, _ in moving])
-    return len(moving), covered
+    return [part.reference for _, part, _ in moving], covered
 
 
 def _best(places: List[_Place], texts: Iterable[_Box]) -> _Place:

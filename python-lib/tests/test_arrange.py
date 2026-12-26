@@ -257,10 +257,13 @@ class TestInKiCad:
 
     def test_references_go_off_the_pads(self, path):
         """Two parts are so close that the reference of one is on the other."""
-        drafts.place(drafts.make(str(path), [
+        close = [
             {"action": "move_footprint", "reference": "R1", "x": 150, "y": 125, "rotation": 0},
             {"action": "move_footprint", "reference": "R2", "x": 150, "y": 126.6, "rotation": 0},
-        ]).id)
+        ]
+        # It is seen to at once, unless the draft says itself which references go where.
+        assert not [issue for issue in drafts.make(str(path), close).new_issues if "ilkscreen" in issue.message]
+        drafts.place(drafts.make(str(path), [*close, {"action": "place_references", "references": ["J1"]}]).id)
         draft = drafts.make(str(path), [{"action": "place_references", "references": ["R1", "R2"]}])
         assert draft.sentences == ["Move the references of R1, R2 to free places beside the parts"]
         assert not [issue for issue in draft.new_issues if "ilkscreen" in issue.message]
